@@ -575,8 +575,8 @@ int main(int argc, char **argv) {
     } else if (which == 35) {
         /* the input and charge current limits by the charger's type, at 25 C below 4200 mV */
         const int32_t types[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14, 15, 16, -1};
-        const uint32_t icl[] = {100, 500, 900, 1500, 1000, 1500, 1500, 1500, 1500, 1500, 500, 500, 1000, 500, 500};
-        const uint32_t ichg[] = {100, 500, 900, 2000, 1000, 2000, 2000, 2000, 2000, 2000, 500, 500, 1000, 500, 500};
+        const uint32_t icl[] = {100, 2500, 900, 1500, 1000, 1500, 1500, 1500, 1500, 1500, 500, 500, 1000, 500, 500};
+        const uint32_t ichg[] = {100, 3000, 900, 2000, 1000, 2000, 2000, 2000, 2000, 2000, 500, 500, 1000, 500, 500};
         for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
             charge_latch latch = {-1, false, false, false};
             charge_limits l = {};
@@ -598,7 +598,7 @@ int main(int argc, char **argv) {
         int32_t v = 0;
         fake_now = 1000; answer(1, 0x20002, 0, 5100000); usb_link(false);
         gauge(60, 500, 3600, 6000); check_charger(1, 1, 62, false);
-        answer(1, 0x2000c, 0, 1); check_charger(1, 1, 62, false, 500, 500);         /* a computer's port */
+        answer(1, 0x2000c, 0, 1); check_charger(1, 1, 62, false, 2500, 3000);       /* a computer's port */
         answer(1, 0x2000c, 0, 2); check_charger(1, 1, 62, false, 900, 900);
         answer(1, 0x2000c, 0, 3); check_charger(1, 1, 62, false, 1500, 2000);       /* a charger */
         answer(1, 0x2000c, 0, 10); check_charger(1, 1, 62, false, 500, 3000);       /* PD, no PDO yet */
@@ -706,12 +706,12 @@ int main(int argc, char **argv) {
         fake_now += 5 * NSEC_PER_SEC; replies = {{0x20002, 5000000}, {0x2001, 3}, {0x2000c, 1}, {0x21011, 0}};
         gauge(60, 200, 3600, 6000); check_charger(1, 1, 62, false);
         fake_now += NSEC_PER_SEC; replies = {{0x20002, 5000000}, {0x2001, 7}, {0x2000c, 0}, {0x21011, 0}};
-        check_charger(1, 3, 62, false, 500, 500); assert(battery_soon);
+        check_charger(1, 3, 62, false, 2500, 3000); assert(battery_soon);
         fake_now += NSEC_PER_SEC; replies = {{0x20002, 5100000}, {0x2001, 7}, {0x2000c, 1}, {0x21011, 0}};
         gauge(60, -100, 3600, 6000); check_charger(1, 3, 62, false);
         /* VBUS not answered: no type and the charger disabled decide without MCA_RECENT_NS of the last VBUS */
         fake_now += NSEC_PER_SEC; replies = {{0x2001, 7}, {0x2000c, 0}};
-        check_charger(0, 2, 62, false, 500, 500);
+        check_charger(0, 2, 62, false, 2500, 3000);
         fake_now += NSEC_PER_SEC; replies = {};                              /* nothing answered: the last VBUS */
         check_charger(1, 3, 62, false);
     } else {

@@ -601,7 +601,11 @@ enum xm_charger_type {
  * The input current limit (in_*) and charge current limit (chg_*) in mA by charger type at 5 V, as
  * strategy_buckchg_select_charg_para() takes them from mca_strategy_buckchg_class of MiCode
  * kernel_devicetree mca.dtsi for a CN phone. Quick charge types count as DCP at 5 V, types it does not
- * name take its default (in_sdp, chg_sdp), and PD takes in_pd up to the first PDO's current.
+ * name take its default (in_sdp, chg_sdp, 500 mA each), and PD takes in_pd up to the first PDO's current.
+ * SDP keeps the 2500 mA input and 3000 mA charge current these limits had before the table: iOS here
+ * draws more than in_sdp gives (a Mac's USB-A port on 11-30: 494 mA in, the battery at -261 mA), while
+ * that port gave up to 2.24 A at 4.63 V VBUS under 2500 mA (s2b). The charger's AICL takes the input
+ * current down when VBUS falls to its threshold (MCA 0x2015, 4100 mV); in s2b it settled at 1900..2250 mA.
  */
 #define CHARGE_PD_NO_PDO_MA     500     /* DEFAULT_PD_CURRENT_MA: PD without a PDO current */
 
@@ -611,7 +615,7 @@ struct charge_input {
 
 static const struct charge_input charge_inputs[XM_TYPES] = {
 	{ 100, 100 },           /* unknown: STATEGY_INPUT_DEFAULT_VALUE until the type is known */
-	{ 500, 500 },           /* SDP, a computer's port */
+	{ 2500, 3000 },         /* SDP, a computer's port: not in_sdp, see above */
 	{ 900, 900 },           /* CDP */
 	{ 1500, 2000 },         /* DCP */
 	{ 1000, 1000 },         /* float */
