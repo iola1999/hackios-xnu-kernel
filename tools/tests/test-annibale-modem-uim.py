@@ -87,19 +87,41 @@ int main(void) {
     assert(sim == 99u);
     modem_uim_handle_rx(0x02u, 0x002fu, msg1, sizeof(msg1), &sim);
     assert(sim == 2u && modem_loc_diag.uim_card == 1u && modem_loc_diag.uim_err == 0u);
+    msg1[10] = 2; /* Nonempty primary index outside slot 1's application array. */
+    msg1[11] = 1;
+    modem_uim_handle_rx(0x02u, 0x002fu, msg1, sizeof(msg1), &sim);
+    memcpy(msg1 + 10, card_val, sizeof(card_val));
 
     /* 2. Dual-slot with slot0 having 1 app (aid_len=3, state=2) and slot1 having 1 app (aid_len=2, state=3) */
     uint8_t card_val2[9 + 6 + 17 + 6 + 16] = {
-        0, 0, 0, 0, 0, 0, 0, 0, 2,
+        0, 1, 0xff, 0xff, 2, 1, 0xff, 0xff, 2, /* primary slot 1/app 0; secondary is out of range */
         0, 0, 0, 0, 2, 1,
         1, 2, 0, 0, 0, 0, 3, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0,
-        1, 1, 0, 0, 0, 1,
-        2, 3, 0, 0, 0, 0, 2, 9, 8, 0, 0, 0, 0, 0, 0, 0,
+        1, 4, 0, 0, 0, 1,
+        2, 3, 0, 0, 0, 0, 2, 9, 8, 1, 3, 0, 0, 0, 0, 0,
     };
     uint8_t msg2[3 + sizeof(card_val2)] = { 0x10, sizeof(card_val2), 0 };
     memcpy(msg2 + 3, card_val2, sizeof(card_val2));
     modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim);
     assert(sim == 1u && modem_loc_diag.uim_card == 1u && modem_loc_diag.uim_err == 0u);
+
+    /* A detected app can supply no PIN classification until the relevant state is initialized. */
+    uint8_t *second_card = msg2 + 3 + 9 + 6 + 17;
+    uint8_t *second_app = second_card + 6;
+    second_card[1] = 0;
+    second_app[1] = 1;
+    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim);
+    second_app[9] = 0;
+    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim);
+    second_app[1] = 2;
+    second_app[10] = 1;
+    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim);
+    second_app[1] = 7;
+    second_app[10] = 2;
+    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim);
+    second_app[1] = 5;
+    second_app[10] = 5;
+    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim);
 
     /* 3. GET_SLOTS_STATUS (0x0047): one absent and one present physical slot. */
     uint8_t phys_val[1 + 10 + 10] = {
@@ -166,6 +188,21 @@ def main() -> None:
             print(res.stderr)
             res.check_returncode()
         assert "phys_slot1=(card=2 active=1 logical=2)" in res.stdout
+        lines = res.stdout.splitlines()
+        assert "gw_primary index=unassigned" in res.stdout
+        assert "gw_secondary index=invalid" in res.stdout
+        for index_state, candidate_state in (("unassigned", "unassigned"), ("invalid", "unselected")):
+            assert any(
+                line.endswith(f"gw_primary index={index_state}") and
+                secondary.endswith("gw_secondary index=unassigned") and
+                f"gw_candidate index={candidate_state} slot=1 app=0 type=2 app_st=7" in candidate
+                for line, secondary, candidate in zip(lines, lines[1:], lines[2:])
+            )
+        primary = [line for line in res.stdout.splitlines() if "gw_primary index=valid" in line]
+        assert len(primary) == 6
+        for line, state, pin in zip(primary, (3, 1, 1, 2, 7, 5),
+                                    ("blocked", "unknown", "disabled", "unverified", "verified", "permanent-block")):
+            assert f"slot=1 app=0 type=2 app_st={state}" in line and line.endswith(f"effective_pin={pin}")
         print(res.stdout.strip().splitlines()[-1])
 
 

@@ -7,6 +7,36 @@
 #ifndef _ANNIBALE_MODEM_UIM_INC_
 #define _ANNIBALE_MODEM_UIM_INC_
 
+struct uim_app_diag {
+	bool found;
+	uint8_t type, state, perso, pin1, upin, replaces;
+};
+
+static void
+modem_uim_report_app(const char *role, const char *index_state, uint16_t index,
+    const struct uim_app_diag *app)
+{
+	if (!app->found) {
+		printf("annibale-modem: QMI UIM %s index=%s\n", role, index_state);
+		return;
+	}
+	uint8_t effective = app->replaces == 0 ? app->pin1 : app->replaces == 1 ? app->upin : 0;
+	/* PIN state is independent of the application's current initialization phase. */
+	const char *pin_class;
+	switch (effective) {
+	case 1: pin_class = "unverified"; break;
+	case 2: pin_class = "verified"; break;
+	case 3: pin_class = "disabled"; break;
+	case 4: pin_class = "blocked"; break;
+	case 5: pin_class = "permanent-block"; break;
+	default: pin_class = "unknown"; break;
+	}
+	printf("annibale-modem: QMI UIM %s index=%s slot=%u app=%u type=%u app_st=%u perso=%u "
+	    "pin1=%u upin=%u upin_replaces=%u effective_pin=%s\n", role, index_state,
+	    index >> 8, index & 0xffu, app->type, app->state, app->perso, app->pin1, app->upin,
+	    app->replaces, pin_class);
+}
+
 static void
 modem_uim_parse_card_slots(const uint8_t *cv, uint16_t clen, uint32_t *sim_state_out)
 {
@@ -18,6 +48,11 @@ modem_uim_parse_card_slots(const uint8_t *cv, uint16_t clen, uint32_t *sim_state
 	uint32_t best_sim = 0;
 	uint8_t rep_card = 0, rep_err = 0;
 	bool have_slot = false;
+	uint16_t primary = cv[0] | ((uint16_t)cv[1] << 8);
+	uint16_t secondary = cv[4] | ((uint16_t)cv[5] << 8);
+	uint16_t candidate = 0;
+	struct uim_app_diag primary_app = {0}, secondary_app = {0}, candidate_app = {0};
+	unsigned candidates = 0;
 
 	for (uint8_t s = 0; s < num_slots; s++) {
 		if (off + 6u > clen) {
@@ -39,6 +74,23 @@ modem_uim_parse_card_slots(const uint8_t *cv, uint16_t clen, uint32_t *sim_state
 			if ((size_t)14u + aid_len > (size_t)clen - off) {
 				return;
 			}
+			if (card == 1u && (cv[off] == 1u || cv[off] == 2u)) {
+				uint16_t index = ((uint16_t)s << 8) | a;
+				struct uim_app_diag app = {
+					.found = true, .type = cv[off], .state = ast, .perso = cv[off + 2u],
+					.pin1 = cv[off + 8u + aid_len], .upin = upin, .replaces = cv[off + 7u + aid_len],
+				};
+				if (index == primary) {
+					primary_app = app;
+				}
+				if (index == secondary) {
+					secondary_app = app;
+				}
+				if (++candidates == 1u) {
+					candidate = index;
+					candidate_app = app;
+				}
+			}
 			if (ast == 7u || best_app_st == 0u) {
 				best_app_st = ast;
 			}
@@ -58,6 +110,14 @@ modem_uim_parse_card_slots(const uint8_t *cv, uint16_t clen, uint32_t *sim_state
 		modem_loc_diag.uim_card = rep_card;
 		modem_loc_diag.uim_err = rep_err;
 		*sim_state_out = best_sim;
+		modem_uim_report_app("gw_primary", primary == 0xffffu ? "unassigned" : primary_app.found ? "valid" : "invalid",
+		    primary, &primary_app);
+		modem_uim_report_app("gw_secondary", secondary == 0xffffu ? "unassigned" : secondary_app.found ? "valid" : "invalid",
+		    secondary, &secondary_app);
+		if (!primary_app.found && !secondary_app.found && candidates == 1u) {
+			const char *state = (primary == 0xffffu && secondary == 0xffffu) ? "unassigned" : "unselected";
+			modem_uim_report_app("gw_candidate", state, candidate, &candidate_app);
+		}
 	}
 }
 
