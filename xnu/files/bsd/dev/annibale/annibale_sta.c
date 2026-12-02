@@ -389,8 +389,8 @@ annibale_sta_ask_scan(const struct annibale_sta_scan *what)
 	}
 	/* a scan asked for while a join waits still stands: it is run when the join has had its turn */
 	if (asked_scans_count == ASKED_SCANS_MOST) {
-		asked_scans_head = (asked_scans_head + 1) % ASKED_SCANS_MOST;
-		asked_scans_count--;
+		lck_mtx_unlock(&sta_lock);
+		return EBUSY;
 	}
 	asked_scans[(asked_scans_head + asked_scans_count) % ASKED_SCANS_MOST] = *what;
 	asked_scans_count++;

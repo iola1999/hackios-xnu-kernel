@@ -693,9 +693,11 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 		error = EINVAL;                 /* (nothing of what is asked for is a channel of this radio's) */
 	} else {
 		lck_mtx_lock(&apple80211_lock);
-		bzero(result_readers, sizeof(result_readers));
-		lck_mtx_unlock(&apple80211_lock);
 		error = annibale_sta_ask_scan(what);
+		if (error == 0) {
+			bzero(result_readers, sizeof(result_readers));
+		}
+		lck_mtx_unlock(&apple80211_lock);
 	}
 out:
 	if (asked != NULL) {
