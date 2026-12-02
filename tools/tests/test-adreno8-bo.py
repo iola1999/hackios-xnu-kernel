@@ -52,7 +52,7 @@ CASES = r'''
 enum { NORMAL, BAD_SIZE_0, BAD_SIZE_1, BAD_SIZE_4095, BAD_SIZE_MAX, BAD_SIZE_4G, TABLE_FAIL,
        TWO_LEAVES, PA_ZERO, PA_UNALIGNED, PA_LIMIT, PA_MAX, UNMAP_FOREIGN, RELEASE_FOREIGN, DOUBLE_MAP,
        COMMIT_SYNC, RELEASE_MAPPED, HEALTH, UNMAP_SYNC, CORRUPT_PTE, GMU_TAG, SECURE_TAG,
-       REVERSE_MAP, CHECK_WINDOW, GUARD_ALLOC, GUARD_CHANGED, COHERENT, CURSOR, FIRST_FIT, CENSUS, MODES };
+       REVERSE_MAP, CHECK_WINDOW, GUARD_ALLOC, GUARD_CHANGED, COHERENT, CURSOR, FIRST_FIT, CENSUS, FRAGMENTED_40M, MODES };
 static uint32_t fit_seed = 12345;
 static uint32_t fit_next(void) { fit_seed = fit_seed * 1103515245u + 12345u; return fit_seed >> 8; }
 static vm_offset_t startup_memory;
@@ -203,6 +203,31 @@ int main(int argc, char **argv) {
         assert(kb == range >> 10 && buffers == 2 && held == (2 * (mb + 4096)) >> 20 && runs == 2 && unsaid == 0);
         assert(free_mb == (range - PAGE_SIZE - 2 * (mb + 4096)) >> 20);
         assert(longest == (ADRENO8_GPU_IOVA_END - (c + mb + 4096)) >> 10);
+        release_all(); return 0;
+    }
+    if (mode == FRAGMENTED_40M) {
+        const uint64_t chunk = 32ull << 20, request = 40ull << 20;
+        const uint64_t start = ADRENO8_GPU_IOVA_START + PAGE_SIZE;
+        uint64_t holes[128];
+        unsigned count = 0;
+        for (uint64_t at = start; at + chunk <= ADRENO8_GPU_IOVA_END; at += chunk) {
+            uint64_t addr = bo_reserve(chunk - SMMU_GRANULE);
+            assert(addr == at && count < 128);
+            holes[count++] = addr;
+        }
+        assert(count > BO_WINDOW / chunk);
+        assert(holes[BO_WINDOW / chunk] >= ADRENO8_GPU_IOVA_START + BO_WINDOW);
+        /* Keep both boundary separators so the tail cannot extend the last hole. */
+        for (unsigned i = 1; i + 1 < count; i += 2)
+            assert(adreno8_bo_release(holes[i], chunk - SMMU_GRANULE));
+        uint64_t held = bo_held_bytes;
+        unsigned tables = adreno8_gpu_space.table_count;
+        assert(ADRENO8_GPU_IOVA_END - start - held >= request + SMMU_GRANULE);
+        assert(!bo_reserve(request) && last_refusal == ADRENO8_BO_REFUSE_NO_RANGE);
+        assert(held == bo_held_bytes && tables == adreno8_gpu_space.table_count && !closed);
+        /* Release one live separator; the same request can now use the merged span. */
+        assert(adreno8_bo_release(holes[2], chunk - SMMU_GRANULE));
+        assert(bo_reserve(request) == holes[1] && adreno8_bo_ready() && !closed);
         release_all(); return 0;
     }
     if (mode == FIRST_FIT) {
