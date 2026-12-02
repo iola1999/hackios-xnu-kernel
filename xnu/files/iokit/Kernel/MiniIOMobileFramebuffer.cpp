@@ -169,16 +169,8 @@ swapQueue(void)
 {
 	return gQueue >= 1 && gQueue <= SWAP_QUEUE ? gQueue : 1;
 }
-/*
- * Boot-arg touch_lat=1: a line for every swap handed over ("tl: s ID at US"), every frame copied
- * ("tl: v ID ready US shown US done US": the GPU done with it, the copy beginning at the legacy
- * `shown` field, and the copy done), and every flip the panel was observed taking ("tl: l ID at US
- * frame N source ctl_flush"). All timestamps are microseconds converted from mach_absolute_time.
- * The latch line comes only from CTL_FLUSH reading clear; a timeout produces no latch line.
- * INTF_FRAME_COUNT supplies the refresh count, so host tools need not infer it from elapsed time.
- */
+/* tl: s/v give swap times in microseconds; tl: l gives the observed CTL_FLUSH and frame count. */
 static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
-
 static inline uint32_t
 refreshHz(void)
 {
@@ -319,6 +311,7 @@ public:
 	int32_t         fRowHashGeometry[8];
 	uint64_t        fBandAt;                /* when the frame before came; frames in a row that changed whole, frames unhashed since */
 	uint32_t        fWholeFrames, fUnhashed, fStatUnhashed, fLastChangedRows;
+	uint32_t        fSourceTl;
 	bool            fSingleLayer;           /* this frame is one surface, in the bottom layer */
 	uint32_t        fStatUnchanged;         /* frames with no row changed, not drawn */
 	uint64_t        fStatBandRows;          /* panel rows drawn */
@@ -488,6 +481,8 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	fLock = IOLockAlloc();
 	fSwapLock = IOLockAlloc();
+	fSourceTl = 0;
+	PE_parse_boot_argn("fb_src_tl", &fSourceTl, sizeof(fSourceTl));
 	if (panel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
 		IOLog("MiniIOMobileFramebuffer: no thread to put frames on the panel with\n");
 		return false;
@@ -858,10 +853,11 @@ void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
-	uint64_t began = mach_absolute_time(), nanos, ready, copy_began, drawn;
+	uint64_t began = mach_absolute_time(), nanos, ready, copy_began, drawn, source_begin, source_end;
 	uint32_t layers = 0;
 	MiniIOSurface * recorded = NULL;
-	bool report, cleared_black = false, drew_panel;
+	bool report, cleared_black = false, drew_panel, source_tl = gTouchLat && fSourceTl;
+	uint32_t swap_id = swapWord(swap, SWAP_ID);
 
 	bool unfinished = false, gpu_up = true;
 
@@ -953,9 +949,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	fLastBufSeqBefore = fLastBufSeqAfter = fBufferSeq[flip.ready ? (flip.shown ^ 1) : 0];
 	fLastAllDirty = false;
 	noteLatch(copy_began);
+	source_begin = source_tl ? mach_absolute_time() : 0;
 	showLayers(swap, surfaces, set, report, &layers, &recorded, &cleared_black);
+	source_end = source_tl ? mach_absolute_time() : 0;
 	drew_panel = flip.ready ? flip.drew : (layers != 0 || cleared_black);
-	flip_present(swapWord(swap, SWAP_ID));
+	flip_present(swap_id);
 	drawn = mach_absolute_time();
 	/*
 	 * What a black window is made of, for the batch 8 evidence gap: a surface is on the panel
@@ -1000,7 +998,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    swapWord(swap, SWAP_ID));
 	}
 	if (gTouchLat) {
-		annibale_tl("tl: v %u ready %llu shown %llu done %llu\n", swapWord(swap, SWAP_ID), micros(ready), micros(copy_began),
+		annibale_tl("tl: v %u ready %llu shown %llu done %llu\n", swap_id, micros(ready), micros(copy_began),
 		    micros(drawn));
 	}
 	if (layers != fLayersShown) {
@@ -1077,6 +1075,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fStatSince = 0;
 	}
 	IOLockUnlock(fLock);
+	if (source_tl) { // Use only local values after releasing fLock.
+		annibale_tl("tl: src %u begin %llu end %llu layers %u\n", swap_id, micros(source_begin), micros(source_end), layers);
+	}
 }
 
 /*
