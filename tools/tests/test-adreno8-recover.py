@@ -71,6 +71,17 @@ bool adreno8_translation_walk(struct adreno8_gpu_space *s, uint32_t i, vm_offset
     (void)s;(void)i;(void)m;(void)sz;(void)p; return true;
 }
 
+typedef void *thread_call_param_t;
+typedef void (*thread_call_t)(thread_call_param_t, thread_call_param_t);
+static thread_call_t thread_call_allocate(thread_call_t work, thread_call_param_t arg) {
+    (void)work; (void)arg; abort();
+}
+static void thread_call_enter_delayed(thread_call_t work, uint64_t deadline) {
+    (void)work; (void)deadline; abort();
+}
+static void clock_interval_to_deadline(uint32_t count, uint32_t unit, uint64_t *out) {
+    (void)count; (void)unit; (void)out; abort();
+}
 static uint64_t g_clock_ns;
 static uint64_t mach_absolute_time(void) { return g_clock_ns; }
 static void absolutetime_to_nanoseconds(uint64_t dt, uint64_t *out) { *out = dt; }

@@ -112,6 +112,14 @@ for file, old, new, ctype in tables:
     body = re.search(r"\b" + old + r"\[\]\s*=\s*\{(.*?)\n\};", vendor[file], re.S)[1]
     body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
     body = re.sub(r"\s*\{\s*0\s*\},?\s*$", "", body)
+    if old == "gen8_pwrup_reglist":
+        # Production intentionally adds the four UCHE_CCHE write-through/trap base registers
+        # after the LPAC range, as upstream Linux a8xx_gpu.c hw_init programs them; the
+        # kgsl-style vendor reglist omits them (commit eb9e7ee8).
+        anchor = "GEN8_UCHE_CCHE_LPAC_GMEM_RANGE_MIN_HI"
+        assert body.count(anchor) == 1
+        body = body.replace(anchor, anchor + ",\n\tGEN8_UCHE_CCHE_WRITE_THRU_BASE_LO, GEN8_UCHE_CCHE_WRITE_THRU_BASE_HI,"
+            " GEN8_UCHE_CCHE_TRAP_BASE_LO, GEN8_UCHE_CCHE_TRAP_BASE_HI")
     if old == "gen8_0_0_nonctxt_regs":
         original = "{ GEN8_TPL1_DBG_ECO_CNTL, 0x10100000, BIT(PIPE_NONE) }"
         assert body.count(original) == 1
@@ -140,7 +148,7 @@ source = r'''
 typedef uintptr_t vm_offset_t;
 typedef unsigned int uint;
 struct adreno8_block { const char *name; uint32_t phys, size; vm_offset_t base; };
-struct adreno8_gpu_space { unsigned unused; };
+struct adreno8_gpu_space { unsigned unused; bool is_on; };
 struct adreno8_gpu_space adreno8_gpu_space;
 ''' + block_declarations + f"enum {{ GPU_MAPPING_SIZE = {gpu_size} }};\n" + r'''
 bool adreno8_reset_required;
@@ -152,6 +160,9 @@ bool adreno8_ordinary_ready(void);
 bool adreno8_translation_walk(struct adreno8_gpu_space *, uint32_t, vm_offset_t, uint32_t, uint32_t);
 static unsigned ring_completed, ring_setup_completed;
 static uint32_t raw_nop_asked, empty_powerup_asked;
+void adreno8_hfi_hang_dump(void);
+bool adreno8_gpu8_ifpc;
+static bool adreno8_space_faulted(struct adreno8_gpu_space *space) { (void)space; return false; }
 bool PE_parse_boot_argn(const char *name, void *value, int size)
 {
     assert(size == sizeof(uint32_t));

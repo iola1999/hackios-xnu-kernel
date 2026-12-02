@@ -81,6 +81,7 @@ public:
 	uint32_t                        useCount[2];
 	uint32_t                        purgeable;
 	bool                            traced;         /* made by a program of boot-arg surftrace_of: its ports are said too */
+	uint32_t                        probeCount[4];  /* probe events emitted per kind (MiniIOSurfaceProbe) */
 
 	virtual bool
 	init(void) APPLE_KEXT_OVERRIDE
@@ -88,6 +89,7 @@ public:
 		sharedABI = MINISURF_UNCLAIMED;
 		backing = NULL;
 		backingOffset = backingLength = 0;
+		probeCount[0] = probeCount[1] = probeCount[2] = probeCount[3] = 0;
 		return OSObject::init();
 	}
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
@@ -116,6 +118,16 @@ public:
  * A surface found or made here is held until MiniIOSurfaceDrop().
  */
 MiniIOSurface * MiniIOSurfaceCopy(uint32_t sid);
+/* Events for MiniIOSurfaceProbe(), indexed in MiniIOSurface::probeCount. */
+#define MINISURF_PROBE_CREATE   0
+#define MINISURF_PROBE_LOCK     1
+#define MINISURF_PROBE_UNLOCK   2
+#define MINISURF_PROBE_IMPORT   3
+/*
+ * Boot-arg surfprobe=1: metadata and content samples of large planar video surfaces at
+ * create/lock/unlock/GPU-import time. The object must be held by the caller.
+ */
+void            MiniIOSurfaceProbe(MiniIOSurface * surface, uint32_t event, uint32_t options);
 /*
  * What making and freeing surfaces has cost since this was last asked: how many, microseconds
  * each; how many got memory that was kept from one before.

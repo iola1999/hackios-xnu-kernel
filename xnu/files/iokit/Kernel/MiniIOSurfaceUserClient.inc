@@ -85,6 +85,7 @@ IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
 		}
 	}
 	props->release();
+	MiniIOSurfaceProbe(s, MINISURF_PROBE_CREATE, 0);
 	{
 		char procname[32] = "?";
 
@@ -500,6 +501,8 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 {
 	struct minisurf_client_ref * ref;
 	MiniIOSurface * waitSurface = NULL;
+	MiniIOSurface * probeSurface = NULL;
+	uint32_t probeEvent = unlock ? MINISURF_PROBE_UNLOCK : MINISURF_PROBE_LOCK;
 	uint32_t seed = 0;
 
 	if (!unlock) {
@@ -524,10 +527,18 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 			sh->seed++;
 		}
 		seed = sh->seed;
+		if (probeWanted(ref->surface, probeEvent, options)) {
+			probeSurface = ref->surface;
+			surfaceHold(probeSurface);
+		}
 	}
 	IOLockUnlock(gSurfaceLock);
 	if (ref == NULL) {
 		return kIOReturnNotFound;
+	}
+	if (probeSurface != NULL) {
+		MiniIOSurfaceProbe(probeSurface, probeEvent, options);
+		MiniIOSurfaceDrop(probeSurface);
 	}
 	if (seedOut != 0) {
 		copyout(&seed, seedOut, sizeof(seed));

@@ -883,6 +883,7 @@ AnnibaleGPUUserClient::surfaceBuffer(struct annibale_surface * request, struct g
 		MiniIOSurfaceDrop(s);
 		return kIOReturnSuccess;
 	}
+	MiniIOSurfaceProbe(s, MINISURF_PROBE_IMPORT, 0);
 
 	uint64_t acq = ioLock(io, kAnnibaleSurface);
 	uint64_t inLock = mach_absolute_time();

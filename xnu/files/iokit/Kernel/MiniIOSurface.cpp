@@ -115,19 +115,7 @@ static uint32_t         gSurfaceTraced;                         /* (a tunable is
  */
 static char             gSurfaceTraceOf[32];
 
-/* A line about a traced surface: IOLog lands in the loader's log through
- * console_write, where it outlives the kernel's own, short log. */
-static void
-traceLine(const char * format, ...)
-{
-	char line[256];
-	va_list list;
-
-	va_start(list, format);
-	vsnprintf(line, sizeof(line), format, list);
-	va_end(list);
-	IOLog("%s", line);
-}
+#include "MiniIOSurfaceProbe.inc"
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
@@ -316,22 +304,7 @@ MiniIOSurface::free(void)
 	OSIncrementAtomic(&gSurfacesFreed);
 }
 
-/* How many surfaces were made and freed since this was last asked, and the microseconds each took on average. */
-void
-MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t * freed, uint64_t * freeing, uint32_t * again)
-{
-	uint64_t nanos;
-
-	*again = OSBitAndAtomic(0, &gSurfacesGivenAgain);
-
-	*made = OSBitAndAtomic(0, &gSurfacesMade);
-	*freed = OSBitAndAtomic(0, &gSurfacesFreed);
-	absolutetime_to_nanoseconds(gSurfaceMaking, &nanos);
-	*making = *made ? nanos / NSEC_PER_USEC / *made : 0;
-	absolutetime_to_nanoseconds(gSurfaceFreeing, &nanos);
-	*freeing = *freed ? nanos / NSEC_PER_USEC / *freed : 0;
-	gSurfaceMaking = gSurfaceFreeing = 0;
-}
+#include "MiniIOSurfaceStats.inc"
 
 /* The values changed: a new seed, and how much room a client needs to fetch them. */
 void
@@ -847,14 +820,6 @@ MiniIOSurfaceCopy(uint32_t sid)
 	return s;
 }
 
-/* How many surfaces there are and how much (wired) memory they hold: for the kernel's memory report. */
-extern "C" void
-MiniIOSurfaceUsage(uint32_t * count, uint64_t * bytes)
-{
-	*count = gSurfaceCount;
-	*bytes = gSurfaceBytes;
-}
-
 void
 MiniIOSurfaceDrop(MiniIOSurface * s)
 {
@@ -949,9 +914,13 @@ MiniIOSurfaceStart(IOService * provider)
 
 	gSurfaceLock = IOLockAlloc();
 	gSurfaceKeptLock = IOLockAlloc();
+	gSurfaceProbeLock = IOLockAlloc();
 	minisurfSharedEventInit();
 	if (!PE_parse_boot_arg_str("surftrace_of", gSurfaceTraceOf, sizeof(gSurfaceTraceOf))) {
 		gSurfaceTraceOf[0] = 0;
+	}
+	if (!PE_parse_boot_arg_str("surfprobe_of", gSurfaceProbeOf, sizeof(gSurfaceProbeOf))) {
+		gSurfaceProbeOf[0] = 0;
 	}
 	gSurfaceClearing = thread_call_allocate(surfaceMemoryClear, NULL);
 	root = OSTypeAlloc(IOCoreSurfaceRoot);

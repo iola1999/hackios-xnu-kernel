@@ -152,6 +152,8 @@ struct MiniIOSurface {
     struct Shared { uint32_t seed = 0; } state;
     Shared *shared() { return &state; }
 };
+enum { MINISURF_PROBE_IMPORT = 3 };
+static void MiniIOSurfaceProbe(MiniIOSurface *, uint32_t, uint32_t) {}
 static MiniIOSurface *surface_lookup;
 static MiniIOSurface *MiniIOSurfaceCopy(uint32_t) {
     if (surface_lookup) ++surface_lookup->held;

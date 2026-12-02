@@ -68,6 +68,35 @@ typedef uintptr_t vm_offset_t;
 #define GMU_GMU2HOST_CLR 8
 #define GMU_FW_INIT_RESULT 12
 #define GMU_FW_FAILED 0xe00
+#define GMU_ALWAYS_ON_HI 16
+#define GMU_ALWAYS_ON_LO 20
+#define GMU_GMU2HOST_MASK 24
+#define ADRENO8_HFI_INTID 0
+/* The IRQ-driven wait machinery is compiled in but never armed: the boot-arg parse
+ * fails and the GIC attach refuses, so waits keep the 200 us poll path. */
+static void adreno8_sleep_us(uint32_t us);
+void annibale_tl(const char *format, ...) { (void)format; }
+bool adreno8_context_record_fault(uint32_t ctx, uint32_t ts, uint32_t err) { (void)ctx; (void)ts; (void)err; return false; }
+void adreno8_gpu_hang_dump(void) {}
+typedef void *event_t;
+typedef int kern_return_t;
+#define KERN_SUCCESS 0
+#define THREAD_UNINT 0
+#define THREAD_AWAKENED 0
+#define THREAD_CONTINUE_NULL 0
+#define NSEC_PER_USEC 1000u
+#define NSEC_PER_MSEC 1000000u
+static int PE_parse_boot_argn(const char *name, void *value, size_t size) { (void)name; (void)value; (void)size; return 0; }
+static void thread_wakeup(event_t e) { (void)e; }
+static void thread_block(int c) { (void)c; }
+static void clear_wait(void *t, int r) { (void)t; (void)r; }
+static void *current_thread(void) { return NULL; }
+static void assert_wait_timeout(event_t e, int i, uint32_t m, uint64_t u) { (void)e; (void)i; (void)m; (void)u; }
+static void delay_for_interval(uint32_t interval, uint32_t scale) { (void)scale; adreno8_sleep_us(interval); }
+static void gic_v3_spi_mask(uint32_t intid) { (void)intid; }
+static kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *, uint32_t), void *ctx) {
+    (void)intid; (void)edge; (void)handler; (void)ctx; return 1;
+}
 #define SECURE_MODE_TRANSLATION_B 4u
 static struct { vm_offset_t base; } adreno8_gmu;
 static vm_offset_t adreno8_hfi_view_table, adreno8_hfi_view_cmd, adreno8_hfi_view_resp, adreno8_hfi_view_debug;
