@@ -149,6 +149,71 @@ modem_uim_parse_phys_slots(const uint8_t *sv, uint16_t slen)
 	return off == slen;
 }
 
+static void
+modem_uim_report_slot_flags(uint16_t msg_id, const char *name, const uint8_t *val, uint16_t len,
+    uint8_t max_slots, const char *zero, const char *one)
+{
+	if (val == NULL || len == 0u || val[0] > max_slots || len != 1u + val[0]) {
+		printf("annibale-modem: QMI UIM aux msg=0x%x %s=%s len=%u\n", msg_id, name,
+		    val == NULL ? "absent" : "malformed", len);
+		return;
+	}
+	if (val[0] == 0u) {
+		printf("annibale-modem: QMI UIM aux msg=0x%x %s=empty\n", msg_id, name);
+	}
+	for (uint8_t slot = 0; slot < val[0]; slot++) {
+		uint8_t flag = val[1u + slot];
+		printf("annibale-modem: QMI UIM aux msg=0x%x %s slot=%u state=%s\n", msg_id, name, slot,
+		    flag == 0u ? zero : flag == 1u ? one : "invalid-value");
+	}
+}
+
+static void
+modem_uim_report_card_aux(uint16_t msg_id, bool indication, const uint8_t *tlvs, uint16_t tlv_len,
+    const uint8_t *legacy, uint16_t legacy_len)
+{
+	/* Check framing and recognized singleton TLVs before reporting auxiliary state. */
+	uint8_t seen = 0;
+	size_t off = 0;
+	while (off + 3u <= tlv_len) {
+		uint8_t type = tlvs[off];
+		uint16_t len = tlvs[off + 1u] | ((uint16_t)tlvs[off + 2u] << 8);
+		if (len > tlv_len - off - 3u) {
+			break;
+		}
+		/* Both IDL layouts use a contiguous range for known optional TLVs. */
+		uint8_t bit = 0;
+		if (type >= 0x10u && type <= (indication ? 0x12u : 0x15u)) {
+			bit = 1u << (type - 0x10u);
+		} else if (!indication && type == 0x02u) {
+			bit = 1u << 6;
+		}
+		if ((seen & bit) != 0u) {
+			printf("annibale-modem: QMI UIM aux msg=0x%x tlv_stream=duplicate type=0x%x\n", msg_id, type);
+			return;
+		}
+		seen |= bit;
+		off += 3u + len;
+	}
+	if (off != tlv_len) {
+		printf("annibale-modem: QMI UIM aux msg=0x%x tlv_stream=malformed\n", msg_id);
+		return;
+	}
+
+	uint16_t extended_len = 0, validity_len = 0, busy_len = 0;
+	/* The legacy Qualcomm UIM IDL assigns different optional TLV IDs to responses and indications. */
+	const uint8_t *extended = annibale_qmi_find_tlv(tlvs, tlv_len, indication ? 0x12u : 0x13u, &extended_len);
+	const uint8_t *validity = annibale_qmi_find_tlv(tlvs, tlv_len, indication ? 0x11u : 0x12u, &validity_len);
+	printf("annibale-modem: QMI UIM aux msg=0x%x idl=legacy card_status=%s len=%u extended=%s len=%u\n",
+	    msg_id, legacy == NULL ? "absent" : "present", legacy_len,
+	    extended == NULL ? "absent" : "present", extended_len);
+	modem_uim_report_slot_flags(msg_id, "card_validity", validity, validity_len, 2u, "unknown", "valid");
+	if (!indication) {
+		const uint8_t *busy = annibale_qmi_find_tlv(tlvs, tlv_len, 0x15u, &busy_len);
+		modem_uim_report_slot_flags(msg_id, "sim_busy", busy, busy_len, 5u, "not-busy", "busy");
+	}
+}
+
 static bool
 modem_uim_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len,
     uint32_t *sim_state_out)
@@ -177,6 +242,7 @@ modem_uim_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uin
 	if (physical) {
 		return modem_uim_parse_phys_slots(status, vlen) && indication;
 	}
+	modem_uim_report_card_aux(msg_id, indication, tlvs, tlv_len, status, vlen);
 	modem_uim_parse_card_slots(status, vlen, sim_state_out);
 	return false;
 }

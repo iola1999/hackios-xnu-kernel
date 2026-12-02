@@ -162,6 +162,40 @@ int main(void) {
         modem_uim_handle_rx(0x02u, 0x0047u, msg3, n, &sim);
     }
 
+    /* These auxiliary TLVs must not update SIM state by themselves. */
+    const uint8_t aux_reply[] = {
+        0x02, 4, 0, 0, 0, 0, 0,
+        0x11, 3, 0, 2, 1, 1, /* hot-swap: not card validity */
+        0x12, 3, 0, 2, 1, 0,
+        0x13, 4, 0, 'T', 'E', 'S', 'T', /* opaque extension */
+        0x15, 4, 0, 3, 0, 1, 0xff,
+    };
+    const uint8_t aux_ind[] = {
+        0x11, 3, 0, 2, 0, 1,
+        0x12, 0, 0, /* present, zero-length extension */
+        0x15, 2, 0, 1, 1, /* busy is not defined on indications in this IDL */
+    };
+    const uint8_t aux_bad[] = {
+        0x02, 4, 0, 0, 0, 0, 0,
+        0x12, 0, 0,
+        0x15, 2, 0, 2, 1, /* count exceeds payload */
+    };
+    const uint8_t aux_empty[] = { 0x11, 1, 0, 0 };
+    const uint8_t aux_truncated[] = { 0x11, 3, 0, 2, 0 };
+    const uint8_t aux_duplicate[] = {
+        0x02, 4, 0, 0, 0, 0, 0,
+        0x15, 2, 0, 1, 0,
+        0x15, 2, 0, 1, 1,
+    };
+    sim = 42;
+    modem_uim_handle_rx(0x02u, 0x002fu, aux_reply, sizeof(aux_reply), &sim);
+    modem_uim_handle_rx(0x04u, 0x0032u, aux_ind, sizeof(aux_ind), &sim);
+    modem_uim_handle_rx(0x02u, 0x002fu, aux_bad, sizeof(aux_bad), &sim);
+    modem_uim_handle_rx(0x04u, 0x0032u, aux_empty, sizeof(aux_empty), &sim);
+    modem_uim_handle_rx(0x04u, 0x0032u, aux_truncated, sizeof(aux_truncated), &sim);
+    modem_uim_handle_rx(0x02u, 0x002fu, aux_duplicate, sizeof(aux_duplicate), &sim);
+    assert(sim == 42u && status_queries == 1u);
+
     printf("PASS: annibale_modem_uim multi-slot 0x002e/0x002f/0x0032/0x0047 (ASan+UBSan)\n");
     return 0;
 }
@@ -203,6 +237,28 @@ def main() -> None:
         for line, state, pin in zip(primary, (3, 1, 1, 2, 7, 5),
                                     ("blocked", "unknown", "disabled", "unverified", "verified", "permanent-block")):
             assert f"slot=1 app=0 type=2 app_st={state}" in line and line.endswith(f"effective_pin={pin}")
+        for diag in (
+            "0x2f idl=legacy card_status=absent len=0 extended=present len=4",
+            "0x32 idl=legacy card_status=absent len=0 extended=present len=0",
+            "0x2f card_validity slot=0 state=valid",
+            "0x2f card_validity slot=1 state=unknown",
+            "0x32 card_validity slot=0 state=unknown",
+            "0x32 card_validity slot=1 state=valid",
+            "0x32 card_validity=empty",
+            "0x32 tlv_stream=malformed",
+            "0x2f tlv_stream=duplicate type=0x15",
+            "0x2f card_validity=absent len=0",
+            "0x2f card_validity=malformed len=0",
+            "0x2f sim_busy slot=0 state=not-busy",
+            "0x2f sim_busy slot=1 state=busy",
+            "0x2f sim_busy slot=2 state=invalid-value",
+            "0x2f sim_busy=malformed len=2",
+        ):
+            assert f"QMI UIM aux msg={diag}" in res.stdout, diag
+        assert sum("QMI UIM aux msg=0x2f sim_busy slot=0 " in line for line in lines) == 1
+        assert "QMI UIM aux msg=0x32 sim_busy" not in res.stdout
+        assert "QMI UIM aux msg=0x47" not in res.stdout
+        assert "TEST" not in res.stdout
         print(res.stdout.strip().splitlines()[-1])
 
 
