@@ -112,11 +112,15 @@ static void push_psc(uint32_t sid)
 	size_t n; uint8_t *data = read_blob(psc_path, &n); put32(data + 4, sid);
 	push_message(data, n); free(data);
 }
+static uint32_t last_close_id;
 static void firmware_packet(uint32_t sid, const uint8_t *p)
 {
 	uint32_t type = get32(p + 4), port = get32(p + 16), id = get32(p + 20);
 	if (type == 0x01000006u) reply(sid, type, id, port, port == stop_port ? stop_mode : 0);
-	if (type == 0x01000004u) reply(sid, type, id, port, close_mode);
+	if (type == 0x01000004u) {
+		last_close_id = id;
+		reply(sid, type, id, port, close_mode);
+	}
 	if (type == 0x01000007u && drain_auto_ack) reply(sid, type, id, port, 0);
 	if (type == 0x01000008u && get32(p) >= 36u && get32(p + 32) == 0x01000007u) reply(sid, type, id, port, 0);
 #ifdef IRIS_LEGACY_WIRE
@@ -318,6 +322,38 @@ static void caller_check(struct iris_session *s, const char *name)
 	assert(s->active && s->owner_pid == 101 && s->bitstream.kva && free_calls == 0);
 	struct iris_session_params next = { .codec_type = 1, .width = 640, .height = 480 };
 	assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&next, 0, &p) == 0 && next.session_id == 2);
+}
+static void close_timeout_reuse_check(struct iris_session *s)
+{
+	memset(s, 0, sizeof(*s));
+	struct proc p = {101};
+	struct iris_session_params sp = { .codec_type = 1, .width = 640, .height = 480 };
+	assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&sp, 0, &p) == 0);
+	uint32_t sid = sp.session_id, wire_sid = s->wire_session_id;
+	push_psc(wire_sid);
+	assert(iris_receive(s, NULL) == 1 && s->started_ports == 6);
+	close_mode = 6;
+	assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sid, 0, &p) == ETIMEDOUT);
+	assert(s->active && s->opened && s->started_ports == 0 && !s->error && free_attempts == 0);
+	uint32_t timed_out_id = last_close_id;
+
+	/* The delayed reply belongs to attempt one, even with the same wire session. */
+	reply(wire_sid, HFI_CMD_CLOSE, timed_out_id, HFI_PORT_NONE, 0);
+	assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sid, 0, &p) == ETIMEDOUT);
+	assert(last_close_id != timed_out_id && s->active && s->opened && free_attempts == 0);
+	close_mode = 0;
+	assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sid, 0, &p) == 0);
+	assert(!s->active && free_calls == 11);
+	assert(count_type(HFI_CMD_STOP, HFI_PORT_BITSTREAM) == 1 && count_type(HFI_CMD_STOP, HFI_PORT_RAW) == 1);
+	assert(count_type(HFI_CMD_CLOSE, HFI_PORT_NONE) == 3);
+
+	sp.session_id = 0;
+	assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&sp, 0, &p) == 0);
+	assert(sp.session_id == sid && s->wire_session_id != wire_sid && !s->closing && !s->error);
+	push_psc(s->wire_session_id);
+	assert(iris_receive(s, NULL) == 1 && s->started_ports == 6);
+	assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sid, 0, &p) == 0);
+	assert(!s->active && free_calls == 22);
 }
 static void drain_check(struct iris_session *s, const char *name)
 {
@@ -802,6 +838,7 @@ int main(int argc, char **argv)
 	}
 #ifndef IRIS_LEGACY_WIRE
 	else if (strncmp(name, "buffer-", 7) == 0) return_check(s, name);
+	else if (strcmp(name, "close-timeout-reuse") == 0) close_timeout_reuse_check(s);
 	else if (strncmp(name, "stop-", 5) == 0 || strncmp(name, "close-", 6) == 0 || strcmp(name, "tlb-failure") == 0) {
 		if (strstr(name, "caller")) caller_check(s, name); else close_check(s, name);
 	}
