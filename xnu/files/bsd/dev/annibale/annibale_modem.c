@@ -797,11 +797,14 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		break;
 	}
 	case SLOT_VOICE:
-		modem_voice_handle_rx(msg_id, tlvs, tlv_len, &modem_status.call_state);
+		if (from_node == qmi_slots[SLOT_VOICE].node && from_port == qmi_slots[SLOT_VOICE].port) {
+			modem_voice_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &modem_status.call_state);
+		}
 		break;
 	case SLOT_WMS:
-		modem_wms_handle_rx(qmi_flags, msg_id, tlvs, tlv_len,
-		    &modem_status.sms_received, &modem_status.sms_sent);
+		if (from_node == qmi_slots[SLOT_WMS].node && from_port == qmi_slots[SLOT_WMS].port) {
+			modem_wms_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &modem_status.sms_received, &modem_status.sms_sent);
+		}
 		break;
 	case SLOT_LOC: {
 		bool rev_done = false, retry_min = false;
@@ -842,7 +845,8 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 
 	(void)svc_version;
 	(void)instance;
-	if (slot_idx >= SLOT_COUNT || (slot_idx == SLOT_WDS && node != QRTR_NODE_MPSS)) {
+	if (slot_idx >= SLOT_COUNT ||
+	    ((slot_idx == SLOT_WDS || slot_idx == SLOT_VOICE || slot_idx == SLOT_WMS) && node != QRTR_NODE_MPSS)) {
 		return;
 	}
 	lck_mtx_lock(&modem_lock);
@@ -902,12 +906,10 @@ modem_voice_action(const struct annibale_modem_voice_cmd *cmd)
 		tlv[1] = (uint8_t)nlen;
 		tlv[2] = 0x00;
 		memcpy(tlv + 3, cmd->number, nlen);
-		modem_status.call_state = 1;
 		printf("annibale-modem: initiating voice dial (number=***)\n");
 		return modem_qmi_send(SLOT_VOICE, QMI_VOICE_DIAL_CALL, tlv, (uint16_t)(3 + nlen));
 	} else if (cmd->action == 2 || cmd->action == 3) {
 		uint8_t tlv[4] = { 0x01, 0x01, 0x00, cmd->call_id ? cmd->call_id : 1 };
-		modem_status.call_state = cmd->action == 2 ? 3 : 0;
 		return modem_qmi_send(SLOT_VOICE, cmd->action == 2 ? QMI_VOICE_ANSWER_CALL : QMI_VOICE_END_CALL,
 		    tlv, sizeof(tlv));
 	}
@@ -923,7 +925,7 @@ modem_sms_send(const struct annibale_modem_sms_cmd *sms)
 	if (sms == NULL || sms->pdu_len == 0 || sms->pdu_len > sizeof(sms->pdu)) {
 		return EINVAL;
 	}
-	plen = 4 + sms->pdu_len;
+	plen = 3 + sms->pdu_len;
 	tlv[0] = 0x01;
 	tlv[1] = (uint8_t)(plen & 0xff);
 	tlv[2] = (uint8_t)(plen >> 8);

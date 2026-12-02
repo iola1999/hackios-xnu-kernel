@@ -155,7 +155,7 @@ svc_host_src = re.sub(r'__asm__ volatile\("dc civac, %0"[^;]*\);', 'host_cachecl
 svc_host_src = svc_host_src.replace('__asm__ volatile("dmb ishld" ::: "memory");', '')
 svc_host_src = svc_host_src.replace('__builtin_arm_dsb(0xf);', 'host_dsb_count++;')
 
-harness = rf'''
+harness = modem_src[modem_src.index("#define QMI_VOICE_DIAL_CALL"):modem_src.index("#define QMI_UIM_EVENT_REG")] + rf'''
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -985,11 +985,9 @@ static void test_modem_qmi_services(void) {{
         assert(sms_rx == 1u);
 
         uint32_t call_st = 0;
-        const uint8_t voice_ind[] = {{ 0x01u, 0x03u, 0x00u, 0x00u, 0x00u, 0x02u }};
-        modem_voice_handle_rx(0x002eu, voice_ind, (uint16_t)sizeof(voice_ind), &call_st);
+        const uint8_t voice_ind[] = {{ 1, 8, 0, 1, 1, 2, 0, 2, 4, 0, 0 }};
+        modem_voice_handle_rx(0x04u, QMI_VOICE_ALL_CALL_STATUS_IND, voice_ind, sizeof(voice_ind), &call_st);
         assert(call_st == 2u);
-        modem_voice_handle_rx(0x0021u, NULL, 0u, &call_st);
-        assert(call_st == 0u);
     }}
 
     /* 6g. QMI_LOC GET_SUPPORTED_MSGS/FIELDS, INFORM_CLIENT_REV, REG_EVENTS fallback, & indications. */

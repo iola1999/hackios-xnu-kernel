@@ -997,23 +997,49 @@ modem_wms_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uin
 		svc_qmi_read_result(tlvs, tlv_len, &res, &err);
 		printf("annibale-modem: QMI WMS SET_EVENT_REPORT rsp res=%u err=%u\n", res, err);
 	} else if (msg_id == 0x0020u /* QMI_WMS_RAW_SEND */ && qmi_flags == 0x02u) {
-		(*sms_tx_out)++;
+		uint16_t result, error;
+
+		if (svc_qmi_read_result(tlvs, tlv_len, &result, &error)) {
+			if (result == 0) {
+				(*sms_tx_out)++;
+			} else {
+				printf("annibale-modem: QMI WMS RAW_SEND error=%u\n", error);
+			}
+		}
 	}
 }
 
 static void
-modem_voice_handle_rx(uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len, uint32_t *call_state_out)
+modem_voice_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len,
+    uint32_t *call_state_out)
 {
-	if (msg_id == 0x002eu || msg_id == 0x0020u || msg_id == 0x0021u || msg_id == 0x0022u) {
+	if (qmi_flags == 0x04u && msg_id == QMI_VOICE_ALL_CALL_STATUS_IND) {
+		const unsigned call_info_size = 7;
+		const uint8_t call_ended = 0x09u;
 		uint16_t len = 0;
-		const uint8_t *v = annibale_qmi_find_tlv(tlvs, tlv_len, 0x01u, &len);
-		if (msg_id == 0x0021u) {
-			*call_state_out = 0;
-		} else if (v != NULL && len >= 3u) {
-			*call_state_out = v[2];
+		const uint8_t *calls = annibale_qmi_find_tlv(tlvs, tlv_len, 0x01u, &len);
+		uint32_t state = 0;
+
+		if (calls == NULL || len == 0 || len != 1u + calls[0] * call_info_size) {
+			return;
 		}
-		printf("annibale-modem: QMI Voice msg=0x%04x call_state=%u peer=***\n",
-		    msg_id, *call_state_out);
+		for (unsigned i = 0; i < calls[0]; i++) {
+			uint8_t call_state = calls[2u + i * call_info_size];
+
+			if (call_state != 0 && call_state != call_ended) {
+				state = call_state;
+				break;
+			}
+		}
+		*call_state_out = state;
+		printf("annibale-modem: QMI Voice call_state=%u\n", state);
+	} else if (qmi_flags == 0x02u &&
+	    (msg_id == QMI_VOICE_DIAL_CALL || msg_id == QMI_VOICE_END_CALL || msg_id == QMI_VOICE_ANSWER_CALL)) {
+		uint16_t result, error;
+
+		if (svc_qmi_read_result(tlvs, tlv_len, &result, &error)) {
+			printf("annibale-modem: QMI Voice msg=0x%04x result=%u error=%u\n", msg_id, result, error);
+		}
 	}
 }
 
