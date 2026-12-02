@@ -714,7 +714,12 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 	lck_mtx_lock(&modem_lock);
 	switch (slot_idx) {
 	case SLOT_UIM:
-		modem_uim_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &modem_status.sim_state);
+		if (from_node == qmi_slots[SLOT_UIM].node && from_port == qmi_slots[SLOT_UIM].port &&
+		    modem_uim_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &modem_status.sim_state) && modem_bb_arg == 0) {
+			if (modem_qmi_send(SLOT_UIM, QMI_UIM_GET_CARD_STATUS, NULL, 0) != 0) {
+				qmi_slots[SLOT_UIM].queried = false;
+			}
+		}
 		break;
 	case SLOT_DMS: {
 		static bool uim_requeried_online;
@@ -846,7 +851,7 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 	(void)svc_version;
 	(void)instance;
 	if (slot_idx >= SLOT_COUNT ||
-	    ((slot_idx == SLOT_WDS || slot_idx == SLOT_VOICE || slot_idx == SLOT_WMS) && node != QRTR_NODE_MPSS)) {
+	    ((slot_idx == SLOT_UIM || slot_idx == SLOT_WDS || slot_idx == SLOT_VOICE || slot_idx == SLOT_WMS) && node != QRTR_NODE_MPSS)) {
 		return;
 	}
 	lck_mtx_lock(&modem_lock);

@@ -7,6 +7,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 UIM_INC = ROOT / "xnu/files/bsd/dev/annibale/annibale_modem_uim.inc"
+MODEM = UIM_INC.with_name("annibale_modem.c")
 
 HARNESS = r"""
 #include <assert.h>
@@ -50,6 +51,26 @@ svc_qmi_read_result(const uint8_t *tlvs, uint16_t tlv_len, uint16_t *res, uint16
 
 __UIM_INC__
 
+enum { SLOT_UIM, QMI_UIM_GET_CARD_STATUS = 0x002f };
+static struct { uint32_t node, port; bool queried; } qmi_slots[] = { { 0, 10, true } };
+static struct { uint32_t sim_state; } modem_status;
+static uint32_t modem_bb_arg, status_queries;
+
+static int modem_qmi_send(unsigned slot, uint16_t message, const void *tlvs, unsigned size)
+{
+    assert(slot == SLOT_UIM && message == QMI_UIM_GET_CARD_STATUS && tlvs == NULL && size == 0);
+    status_queries++;
+    return 0;
+}
+
+static void deliver_slot_event(uint32_t from_node, uint32_t from_port, uint8_t qmi_flags,
+                               uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len)
+{
+    switch (SLOT_UIM) {
+__UIM_DISPATCH__
+    }
+}
+
 int main(void) {
     uint32_t sim = 99u;
 
@@ -62,6 +83,8 @@ int main(void) {
     };
     uint8_t msg1[7 + 3 + sizeof(card_val)] = { 0x02, 4, 0, 0, 0, 0, 0, 0x10, sizeof(card_val), 0 };
     memcpy(msg1 + 10, card_val, sizeof(card_val));
+    modem_uim_handle_rx(0x04u, 0x002fu, msg1, sizeof(msg1), &sim);
+    assert(sim == 99u);
     modem_uim_handle_rx(0x02u, 0x002fu, msg1, sizeof(msg1), &sim);
     assert(sim == 2u && modem_loc_diag.uim_card == 1u && modem_loc_diag.uim_err == 0u);
 
@@ -78,15 +101,32 @@ int main(void) {
     modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim);
     assert(sim == 1u && modem_loc_diag.uim_card == 1u && modem_loc_diag.uim_err == 0u);
 
-    /* 3. GET_SLOTS_STATUS (0x0047): 2 physical slots, slot0 absent, slot1 present with 10B iccid */
-    uint8_t phys_val[1 + 4 + 14] = {
+    /* 3. GET_SLOTS_STATUS (0x0047): one absent and one present physical slot. */
+    uint8_t phys_val[1 + 10 + 10] = {
         2,
-        1, 1, 1, 0,
-        2, 1, 2, 10, 0x98, 0x68, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        1, 0, 0, 0, 1, 0, 0, 0, 1, 0,
+        2, 0, 0, 0, 1, 0, 0, 0, 2, 0,
     };
     uint8_t msg3[7 + 3 + sizeof(phys_val)] = { 0x02, 4, 0, 0, 0, 0, 0, 0x10, sizeof(phys_val), 0 };
     memcpy(msg3 + 10, phys_val, sizeof(phys_val));
-    modem_uim_handle_rx(0x02u, 0x0047u, msg3, sizeof(msg3), &sim);
+    deliver_slot_event(0, 10, 0x02u, 0x0047u, msg3, sizeof(msg3));
+    assert(status_queries == 0u);
+    deliver_slot_event(0, 11, 0x04u, 0x0048u, msg3 + 7, sizeof(msg3) - 7u);
+    assert(status_queries == 0u);
+    deliver_slot_event(0, 10, 0x04u, 0x0048u, msg3 + 7, sizeof(msg3) - 7u);
+    assert(status_queries == 1u && modem_status.sim_state == 0u);
+    deliver_slot_event(0, 10, 0x04u, 0x0048u, msg3 + 7, sizeof(msg3) - 8u);
+    assert(status_queries == 1u);
+    modem_bb_arg = 1;
+    deliver_slot_event(0, 10, 0x04u, 0x0048u, msg3 + 7, sizeof(msg3) - 7u);
+    assert(status_queries == 1u);
+
+    const uint8_t incomplete_card[] = { 0x10, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0 };
+    modem_uim_handle_rx(0x04u, 0x0032u, incomplete_card, sizeof(incomplete_card), &sim);
+    assert(sim == 1u);
+    const uint8_t removed_card[] = { 0x10, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+    modem_uim_handle_rx(0x04u, 0x0032u, removed_card, sizeof(removed_card), &sim);
+    assert(sim == 0u);
 
     /* 4. EVENT_REG (0x002e) response */
     uint8_t msg4[7] = { 0x02, 4, 0, 0, 0, 0, 0 };
@@ -107,7 +147,10 @@ int main(void) {
 
 
 def main() -> None:
-    code = HARNESS.replace("__UIM_INC__", UIM_INC.read_text())
+    modem = MODEM.read_text()
+    offset = modem.index("\tcase SLOT_UIM:\n")
+    dispatch = modem[offset:modem.index("\tcase SLOT_DMS:", offset)]
+    code = HARNESS.replace("__UIM_INC__", UIM_INC.read_text()).replace("__UIM_DISPATCH__", dispatch)
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / "test_modem_uim.c"
         exe = Path(td) / "test_modem_uim"
@@ -118,7 +161,11 @@ def main() -> None:
              str(src), "-o", str(exe)],
             check=True,
         )
-        res = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+        res = subprocess.run([str(exe)], capture_output=True, text=True)
+        if res.returncode != 0:
+            print(res.stderr)
+            res.check_returncode()
+        assert "phys_slot1=(card=2 active=1 logical=2)" in res.stdout
         print(res.stdout.strip().splitlines()[-1])
 
 

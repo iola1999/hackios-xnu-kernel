@@ -472,8 +472,106 @@ def run_feeder_test():
             print(res.stdout.strip())
 
 
+INIT_HARNESS = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#define say(...) ((void)0)
+#define LCK_GRP_ATTR_NULL 0
+#define LCK_ATTR_NULL 0
+#define Z_WAITOK 0
+#define Z_ZERO 0
+#define KERN_SUCCESS 0
+#ifndef __DEVOLATILE
+#define __DEVOLATILE(type, value) ((type)(uintptr_t)(value))
+#endif
+typedef int thread_t;
+static int lock_storage;
+static void *audio_lock_grp, *audio_spin_lock, *cmd_oob_lock, *ring_storage;
+static uint32_t reach_sync_mode;
+static uint64_t buffer_pa, dsp_address;
+static uint8_t dma[BUFFER_BYTES];
+static volatile uint8_t *reach_buffer;
+static bool has_speaker_arg;
+static uint32_t speaker_arg;
+static unsigned locks, adsp, smmu, maps, rings, guard, pins, amps, events, sinks, threads;
+
+static bool PE_parse_boot_argn(const char *name, void *value, unsigned size) {
+    if (strcmp(name, "annibale_speaker")) return false;
+    assert(size == sizeof(speaker_arg));
+    if (!has_speaker_arg) return false;
+    memcpy(value, &speaker_arg, size);
+    return true;
+}
+static void *lck_grp_alloc_init(const char *n, int a) {
+    (void)n; (void)a; locks++; return &lock_storage;
+}
+static void *lck_spin_alloc_init(void *g, int a) { (void)a; return g; }
+static void *lck_mtx_alloc_init(void *g, int a) { (void)a; return g; }
+static void annibale_adsp_init(void) { adsp++; }
+static bool smmu_configure_bypass(uint32_t s) { (void)s; smmu++; return true; }
+static void *ml_io_map_wcomb(uint64_t p, unsigned n) {
+    assert(p == LOWDMA_AUDIO_PA && n == sizeof(dma)); maps++; return dma;
+}
+static void *kalloc_data(unsigned n, int flags) {
+    (void)n; (void)flags; rings++; return dma;
+}
+static void annibale_guard_configure(bool b, unsigned n) { (void)b; (void)n; guard++; }
+static void annibale_guard_attenuation(unsigned n) { (void)n; guard++; }
+static void configure_i2s_pins(void) { pins++; }
+static bool annibale_audio_amp_probe(void) { amps++; return true; }
+static void reach_gpr_event(void) {}
+static void reach_audio_sink(void) {}
+static void reach_feeder_thread(void) {}
+static void annibale_adsp_set_gpr_event(void (*fn)(void)) { assert(fn == reach_gpr_event); events++; }
+static void annibale_audio_set_sink(const char *n, void (*fn)(void)) {
+    assert(!strcmp(n, "annibale-reach") && fn == reach_audio_sink); sinks++;
+}
+static int kernel_thread_start(void (*fn)(void), void *arg, thread_t *t) {
+    assert(fn == reach_feeder_thread && arg == NULL); *t = 1; threads++; return KERN_SUCCESS;
+}
+static void thread_set_thread_name(thread_t t, const char *n) { (void)t; (void)n; }
+static void thread_deallocate(thread_t t) { (void)t; }
+
+INIT_FUNCTION
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    has_speaker_arg = strcmp(argv[1], "default") != 0;
+    speaker_arg = strcmp(argv[1], "off") != 0;
+    unsigned want = !has_speaker_arg || speaker_arg;
+    annibale_audio_reach_init();
+    assert(locks == want && adsp == want && smmu == 3 * want && maps == want && rings == want);
+    assert(guard == 2 * want && pins == want && amps == want && events == want && sinks == want && threads == want);
+    return 0;
+}
+'''
+
+
+def run_init_test():
+    defines = "\n".join(line for line in reach_text.splitlines() if line.startswith(tuple(
+        f"#define {name} " for name in (
+            "AUDIO_STREAM", "AUDIO_STREAM_ALT1", "AUDIO_STREAM_ALT2", "LOWDMA_AUDIO_PA",
+            "BUFFER_BYTES", "PERIOD_FRAMES", "RING_FRAMES", "CHANNELS", "SLOTS",
+        )
+    )))
+    src = defines + "\n" + INIT_HARNESS.replace("INIT_FUNCTION", extract_function(reach_text, 'annibale_audio_reach_init'))
+    with tempfile.TemporaryDirectory(prefix='speaker-init-test-') as td:
+        c_path = Path(td) / 'test.c'
+        bin_path = Path(td) / 'test'
+        c_path.write_text(src)
+        subprocess.run(['clang', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                        str(c_path), '-o', str(bin_path)], check=True)
+        for mode in ('off', 'default', 'on'):
+            subprocess.run([str(bin_path), mode], check=True)
+        print('PASS: speaker disable skips hardware, sink and feeder; default and explicit enable initialize normally')
+
+
 def main():
     print("=== Running AudioReach Routing & Timing Host Unit Tests ===")
+    run_init_test()
     run_amp_test()
     run_graph_test()
     run_feeder_test()

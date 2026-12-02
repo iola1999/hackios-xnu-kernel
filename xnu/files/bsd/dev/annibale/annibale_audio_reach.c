@@ -1101,6 +1101,15 @@ configure_i2s_pins(void)
 void
 annibale_audio_reach_init(void)
 {
+	uint32_t speaker = 1;
+
+	/* The feeder powers the amplifiers for calibration before iOS submits PCM. */
+	(void)PE_parse_boot_argn("annibale_speaker", &speaker, sizeof(speaker));
+	if (speaker == 0) {
+		say("built-in speaker disabled by annibale_speaker=0\n");
+		return;
+	}
+
 	say("initializing ADSP AudioReach & LPASS subsystem...\n");
 
 	if (audio_lock_grp == NULL) {
