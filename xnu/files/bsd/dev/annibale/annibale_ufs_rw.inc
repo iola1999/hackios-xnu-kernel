@@ -790,14 +790,14 @@ extern void annibale_spmi_unlock(void);
 extern void PESetUTCTimeOfDay(clock_sec_t secs, clock_usec_t usecs);
 extern void clock_initialize_calendar(void);
 
-static uint32_t
-ufs_spmi_rtc_seconds(void)
+static bool
+ufs_spmi_rtc_seconds(uint32_t *seconds)
 {
-	if (!annibale_platform_is_annibale()) return 0;
+	if (!annibale_platform_is_annibale()) return false;
 	vm_offset_t core = ml_io_map(0x0c400000UL, 0x3000UL);
 	vm_offset_t obsrv = ml_io_map(0x0c440000UL, 0x80000UL);
-	if (core == 0 || obsrv == 0) return 0;
-	if ((*(volatile uint32_t *)core & 0xf0000000u) < 0x70000000u) return 0;
+	if (core == 0 || obsrv == 0) return false;
+	if ((*(volatile uint32_t *)core & 0xf0000000u) < 0x70000000u) return false;
 	uint32_t max_ch = *(volatile uint32_t *)(core + 4) & 0x7ffu;
 	if (max_ch == 0 || max_ch > 1024u) max_ch = 1024u;
 	uint32_t rtc_ch = max_ch;
@@ -809,20 +809,21 @@ ufs_spmi_rtc_seconds(void)
 			if (ppid == 0x061u) break;
 		}
 	}
-	if (rtc_ch >= max_ch) return 0;
+	if (rtc_ch >= max_ch) return false;
 	vm_offset_t ch = obsrv + 0x20UL * rtc_ch;
-	uint32_t rdata = 0, st = 0;
+	uint32_t st = 0;
 	annibale_spmi_lock();
 	*(volatile uint32_t *)(ch + 0x00) = (13u << 27) | (0x48u << 4) | 3u;
 	for (unsigned i = 0; i < 4000; i++) {
 		st = *(volatile uint32_t *)(ch + 0x08);
 		if (st & 1u) break;
 	}
-	if ((st & 0xfu) == 1u) {
-		rdata = *(volatile uint32_t *)(ch + 0x18);
+	bool ok = (st & 0xfu) == 1u;
+	if (ok) {
+		*seconds = *(volatile uint32_t *)(ch + 0x18);
 	}
 	annibale_spmi_unlock();
-	return rdata;
+	return ok;
 }
 
 static uint32_t
@@ -914,13 +915,17 @@ annibale_ufs_sync_rtc(void)
 			uint64_t ats_ms = 0;
 			if (ats_blk != 0 && annibale_ufs_part_read("persist", (uint64_t)ats_blk * 4096ULL, &ats_ms, 8) == 0 &&
 			    ats_ms > 1700000000000ULL) {
-				uint32_t rtc_secs = ufs_spmi_rtc_seconds();
-				clock_sec_t utc_sec = (clock_sec_t)(ats_ms / 1000ULL + (uint64_t)rtc_secs);
-				clock_usec_t utc_usec = (clock_usec_t)((ats_ms % 1000ULL) * 1000ULL);
-				PESetUTCTimeOfDay(utc_sec, utc_usec);
-				clock_initialize_calendar();
-				printf("ufs: RTC synced: PMK8550=%u s, persist /time/ats=%llu ms -> UTC %lu.%06u\n",
-				    rtc_secs, ats_ms, (unsigned long)utc_sec, (unsigned)utc_usec);
+				uint32_t rtc_secs;
+				if (ufs_spmi_rtc_seconds(&rtc_secs)) {
+					clock_sec_t utc_sec = (clock_sec_t)(ats_ms / 1000ULL + (uint64_t)rtc_secs);
+					clock_usec_t utc_usec = (clock_usec_t)((ats_ms % 1000ULL) * 1000ULL);
+					PESetUTCTimeOfDay(utc_sec, utc_usec);
+					clock_initialize_calendar();
+					printf("ufs: RTC synced: PMK8550=%u s, persist /time/ats=%llu ms -> UTC %lu.%06u\n",
+					    rtc_secs, ats_ms, (unsigned long)utc_sec, (unsigned)utc_usec);
+				} else {
+					printf("ufs: PMK8550 RTC read failed; retaining the platform clock\n");
+				}
 			}
 		}
 	}

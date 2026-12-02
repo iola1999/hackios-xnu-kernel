@@ -7,6 +7,8 @@ import tempfile
 
 SOURCE = Path(__file__).resolve().parents[2] / "xnu/files/bsd/dev/annibale/annibale_ufs_rw.inc"
 code = SOURCE.read_text()
+rtc = code[code.index("\n\n", code.index("extern void clock_initialize_calendar(void);")):
+           code.index("static uint32_t\nufs_ext4_block0(")]
 sync = code[code.index("static void\nannibale_ufs_sync_rtc("):
             code.index("static const struct bdevsw ufs_bdevsw")]
 
@@ -85,7 +87,29 @@ static uint32_t ufs_ext4_block0(uint32_t ino, uint32_t inodes_per_group,
     return 8;
 }
 
-static uint32_t ufs_spmi_rtc_seconds(void) { return 120; }
+typedef uintptr_t vm_offset_t;
+static uint32_t arb_core[0x3000 / 4], arb_obsrv[0x40 / 4];
+static unsigned spmi_reads;
+
+static bool annibale_platform_is_annibale(void) { return true; }
+
+static vm_offset_t ml_io_map(vm_offset_t addr, size_t size)
+{
+    if (addr == 0x0c400000UL) {
+        assert(size == 0x3000UL);
+        return (vm_offset_t)arb_core;
+    }
+    assert(addr == 0x0c440000UL && size == 0x80000UL);
+    return (vm_offset_t)arb_obsrv;
+}
+
+static void annibale_spmi_lock(void) { spmi_reads++; }
+static void annibale_spmi_unlock(void)
+{
+    assert(arb_obsrv[(0x20 + 0x00) / 4] == 0x68000483);
+}
+
+@RTC@
 
 static void PESetUTCTimeOfDay(clock_sec_t secs, clock_usec_t usecs)
 {
@@ -101,27 +125,46 @@ static void clock_initialize_calendar(void)
 
 @SYNC@
 
-static void expect(const char *argument, clock_sec_t secs, clock_usec_t usecs, unsigned part_reads)
+static void expect(const char *argument, clock_sec_t secs, clock_usec_t usecs,
+    unsigned part_reads, unsigned rtc_reads, unsigned updates)
 {
     supplied_epoch = argument;
-    utc_sec = 0;
+    utc_sec = 1;
     utc_usec = 0;
     reads = 0;
+    spmi_reads = 0;
     calendar_calls = 0;
     annibale_ufs_sync_rtc();
     assert(utc_sec == secs && utc_usec == usecs);
-    assert(reads == part_reads && calendar_calls == 1);
+    assert(reads == part_reads && spmi_reads == rtc_reads && calendar_calls == updates);
 }
 
 int main(void)
 {
-    expect("1801929600", 1801929600UL, 0, 0);
-    expect("4102444799", 4102444799UL, 0, 0);
+    arb_core[0] = 0x70000000;
+    arb_core[1] = 2;
+    arb_core[0x2000 / 4] = 0x06000;
+    arb_core[0x2004 / 4] = 0x06100;
+    arb_obsrv[(0x20 + 0x08) / 4] = 1;
+    arb_obsrv[(0x20 + 0x18) / 4] = 120;
+
+    expect("1801929600", 1801929600UL, 0, 0, 0, 1);
+    expect("4102444799", 4102444799UL, 0, 0, 0, 1);
     const char *fallback[] = { NULL, "", "1", "-800000000", "1801929600x", "18019296000",
         "1801929600000000000000", "1699999999", "4102444800" };
     for (unsigned i = 0; i < sizeof(fallback) / sizeof(fallback[0]); i++) {
-        expect(fallback[i], 1800000120UL, 123000, 2);
+        expect(fallback[i], 1800000120UL, 123000, 2, 1, 1);
     }
+
+    arb_obsrv[(0x20 + 0x18) / 4] = 0;
+    expect(NULL, 1800000000UL, 123000, 2, 1, 1);
+    arb_obsrv[(0x20 + 0x18) / 4] = 120;
+    arb_obsrv[(0x20 + 0x08) / 4] = 0; /* timeout */
+    expect(NULL, 1, 0, 2, 1, 0);
+    arb_obsrv[(0x20 + 0x08) / 4] = 5; /* command done with error */
+    expect(NULL, 1, 0, 2, 1, 0);
+    arb_core[0x2000 / 4] = arb_core[0x2004 / 4] = 0; /* channel missing */
+    expect(NULL, 1, 0, 2, 0, 0);
     return 0;
 }
 """
@@ -130,8 +173,8 @@ with tempfile.TemporaryDirectory(prefix="ufs-rtc-") as directory:
     scratch = Path(directory)
     source = scratch / "test.c"
     binary = scratch / "test"
-    source.write_text(HARNESS.replace("@SYNC@", sync))
+    source.write_text(HARNESS.replace("@RTC@", rtc).replace("@SYNC@", sync))
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-format",
                     "-fsanitize=address,undefined", str(source), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True, stdout=subprocess.DEVNULL)
-print("RTC: valid host epoch precedes RTC and persist, invalid or absent input uses RTC and persist")
+print("RTC: host epoch takes priority; only successful PMIC reads apply the persist offset")
