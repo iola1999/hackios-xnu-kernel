@@ -130,7 +130,7 @@ IOS_HARNESS = r"""
 #include <stdlib.h>
 #include <string.h>
 
-#define BT_RING        (16u << 10)
+@BT_RING_DEFINE@
 #define IBS_WAKE_ACK   0xfc
 #define IBS_WAKE_IND   0xfd
 #define IBS_SLEEP_IND  0xfe
@@ -158,7 +158,7 @@ struct edit { uint32_t at; uint8_t value; };
 
 static uint8_t bt_ring_mem[BT_RING];
 static uint8_t *bt_ring = bt_ring_mem;
-static uint32_t bt_ring_in, bt_ring_out, bt_rx_lost;
+static uint32_t bt_ring_in, bt_ring_out, bt_ring_staged;
 static lck_mtx_t bt_ring_lock_obj;
 static lck_mtx_t *bt_ring_lock = &bt_ring_lock_obj;
 static struct selinfo bt_sel;
@@ -200,12 +200,6 @@ static errno_t kern_nexus_get_pbufpool(kern_nexus_t nx, kern_pbufpool_t *tx, ker
 }
 static void AnnibaleBTGetAddress(uint8_t out[6]) { memcpy(out, mock_bd_addr, 6); }
 
-static uint32_t bt_ring_used(void) { return bt_ring_in - bt_ring_out; }
-static void bt_ring_put_byte(uint8_t b) {
-    if (bt_ring_used() < BT_RING) bt_ring[bt_ring_in++ % BT_RING] = b;
-    else bt_rx_lost++;
-}
-
 @IOS_FUNCS@
 @NVM_EDITS@
 
@@ -226,14 +220,61 @@ int main(void) {
     assert(btsk_up == 0 && btsk_rx_pp == NULL && btsk_active_ch == NULL);
 
     /* 2. H4 ACL full 16-bit length (4096 bytes = 0x1000) preserves embedded IBS bytes. */
-    bt_ring_in = bt_ring_out = bt_rx_lost = 0;
+    bt_ring_in = bt_ring_staged = bt_ring_out = 0;
     mock_uart_rx[0] = 0x02; mock_uart_rx[1] = 0x40; mock_uart_rx[2] = 0x20;
     mock_uart_rx[3] = 0x00; mock_uart_rx[4] = 0x10; /* 4096 bytes */
     memset(mock_uart_rx + 5, 0xfd, 4096); /* IBS_WAKE_IND inside ACL payload */
     mock_uart_rx_len = 5u + 4096u;
     mock_uart_writes = 0;
     bt_ring_fill();
-    assert(bt_ring_used() == 4101u && bt_rx_lost == 0 && mock_uart_writes == 0);
+    assert(bt_ring_used() == 4101u && mock_uart_writes == 0);
+
+    /* A normal ACL arrives in two UART reads, with a local command reply between them. */
+    const uint8_t acl[] = {0x02, 0x40, 0x20, 0x06, 0, 1, 2, 3, 4, 5, 6};
+    const uint8_t local[] = {0x01, 0x5b, 0x0c, 0x01, 0x01};
+    bt_ring_in = bt_ring_staged = bt_ring_out = BT_RING - 4;
+    memcpy(mock_uart_rx, acl, 6);
+    mock_uart_rx_len = 6;
+    bt_ring_fill();
+    assert(bt_ring_used() == 0);
+    assert(bt_answer_vendor(local, sizeof(local)) == 1 && bt_ring_used() == 7);
+    memcpy(mock_uart_rx, acl + 6, sizeof(acl) - 6);
+    mock_uart_rx_len = sizeof(acl) - 6;
+    bt_ring_fill();
+    assert(bt_ring_used() == 7 + sizeof(acl));
+    assert(bt_ring[bt_ring_out % BT_RING] == 4);
+    for (unsigned i = 0; i < sizeof(acl); i++)
+        assert(bt_ring[(bt_ring_out + 7 + i) % BT_RING] == acl[i]);
+
+    /* Preserve the unread UART tail while the complete-frame ring has no room. */
+    bt_ring_in = bt_ring_staged = BT_RING - 2;
+    bt_ring_out = 0;
+    memcpy(mock_uart_rx, acl, sizeof(acl)); mock_uart_rx_len = sizeof(acl);
+    bt_ring_fill();
+    assert(mock_uart_rx_len == sizeof(acl) - 2 && bt_ring_in == BT_RING - 2);
+    int queue_result = bt_answer_vendor(local, sizeof(local));
+    assert(queue_result == -ENOBUFS);
+    bt_ring_out = bt_ring_in;
+    bt_ring_fill();
+    assert(mock_uart_rx_len == 0 && bt_ring_used() == sizeof(acl));
+    for (unsigned i = 0; i < sizeof(acl); i++)
+        assert(bt_ring[(bt_ring_out + i) % BT_RING] == acl[i]);
+
+    /* The largest H4 ACL frame may arrive over many separate UART reads. */
+    bt_ring_in = bt_ring_staged = bt_ring_out = UINT32_MAX - 3;
+    const uint8_t max_header[] = {2, 0x40, 0x20, 0xff, 0xff};
+    memcpy(mock_uart_rx, max_header, sizeof(max_header));
+    mock_uart_rx_len = sizeof(max_header);
+    bt_ring_fill();
+    for (uint32_t remain = UINT16_MAX; remain != 0; ) {
+        uint32_t bytes = remain < sizeof(mock_uart_rx) ? remain : sizeof(mock_uart_rx);
+        memset(mock_uart_rx, 0x35, bytes);
+        mock_uart_rx_len = bytes;
+        bt_ring_fill();
+        assert(mock_uart_rx_len == 0);
+        remain -= bytes;
+        assert(bt_ring_used() == (remain ? 0u : 5u + UINT16_MAX));
+    }
 
     /* 3. bt_answer_vendor framing guard: 512-byte chunk not swallowed; exact command answered. */
     uint8_t chunk[512];
@@ -243,7 +284,7 @@ int main(void) {
     assert(bt_answer_vendor(chunk, 10u));
 
     /* 4. 0xFC48 failure returns true (prevents double-send to UART) and queues error event. */
-    bt_ring_in = bt_ring_out = 0;
+    bt_ring_in = bt_ring_out = bt_ring_staged = 0;
     uint8_t baud_cmd[5] = { 0x01, 0x48, 0xfc, 0x01, 0x0e };
     mock_uart_write_ok = false; mock_uart_writes = 0;
     assert(bt_answer_vendor(baud_cmd, sizeof(baud_cmd)));
@@ -263,7 +304,7 @@ int main(void) {
         assert(edits[2 + b].value == mock_bd_addr[5 - b]);
     }
 
-    puts("PASS: BT Skywalk session isolation, 16-bit ACL, vendor framing, 0xFC48 & BD_ADDR (ASan+UBSan)");
+    puts("PASS: Skywalk sessions, fragmented/max ACL, ring backpressure, local completions, 0xFC48 & BD_ADDR (ASan+UBSan)");
     return 0;
 }
 """
@@ -287,10 +328,12 @@ def main() -> int:
         defines = rx_bytes.group(0) + "\n" + defines
     source = HARNESS.replace("@DEFINES@", defines).replace("@FUNCTION@", cut_function(text, "hci_event"))
     ios_text = IOS_C.read_text()
+    ring_define = re.search(r"^#define BT_RING\s+.*$", ios_text, re.M).group(0)
     ios_funcs = "\n".join(cut_function(ios_text, fn) for fn in (
-        "bt_ring_fill", "bt_uart_send_locked", "btsk_pre_connect", "btsk_connected",
+        "bt_ring_used", "bt_finish_wire_frame", "bt_insert_reply", "bt_ring_fill",
+        "bt_uart_send_locked", "btsk_pre_connect", "btsk_connected",
         "btsk_pre_disconnect", "btsk_disconnected", "bt_answer_vendor"))
-    ios_source = IOS_HARNESS.replace("@IOS_FUNCS@", ios_funcs).replace("@NVM_EDITS@", cut_function(text, "nvm_edits"))
+    ios_source = IOS_HARNESS.replace("@BT_RING_DEFINE@", ring_define).replace("@IOS_FUNCS@", ios_funcs).replace("@NVM_EDITS@", cut_function(text, "nvm_edits"))
     with tempfile.TemporaryDirectory() as td:
         c = Path(td) / "bt_hci_event.c"
         exe = Path(td) / "bt_hci_event"

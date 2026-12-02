@@ -38,13 +38,15 @@ extern void AnnibaleBTSetAddress(const uint8_t *address);
 
 SYSCTL_DECL(_kern_annibale);
 
-#define BT_RING                 (16u << 10)
+/* One complete H4 ACL frame can carry 65535 payload bytes and a five-byte header. */
+#define BT_RING                 (128u << 10)
 #define IBS_WAKE_ACK            0xfc
 #define IBS_WAKE_IND            0xfd
 #define IBS_SLEEP_IND           0xfe
 
 static uint8_t *bt_ring;
-static uint32_t bt_ring_in, bt_ring_out, bt_rx_lost;
+/* [out, in) is readable; [in, staged) is the controller's unfinished H4 frame. */
+static uint32_t bt_ring_in, bt_ring_out, bt_ring_staged;
 static lck_mtx_t *bt_ring_lock;
 static struct selinfo bt_sel;
 static int bt_serving;
@@ -70,13 +72,65 @@ bt_ring_used(void)
 }
 
 static void
-bt_ring_put_byte(uint8_t b)
+bt_finish_wire_frame(void)
 {
-	if (bt_ring_used() < BT_RING) {
-		bt_ring[bt_ring_in++ % BT_RING] = b;
-	} else {
-		bt_rx_lost++;
+	uint32_t start = bt_ring_in, n = bt_ring_staged - start;
+	static const uint8_t supported[] = { 0x04, 0x0e, 0x44, 0x01, 0x02, 0x10, 0x00 };
+
+	/* The local responder supplies Read/Write Default Erroneous Data Reporting.
+	 * Advertise them in the controller's supported-command event only. */
+	if (n == 3 + 0x44) {
+		unsigned i = 0;
+		while (i < sizeof(supported) && bt_ring[(start + i) % BT_RING] == supported[i]) {
+			i++;
+		}
+		if (i == sizeof(supported)) {
+			bt_ring[(start + sizeof(supported) + 18) % BT_RING] |= 0x0c;
+		}
 	}
+	/* Frame diagnostics use H4 headers, never bytes from an ACL payload. */
+	static uint32_t said_refused, said_adv, said_acl;
+	uint8_t p[7];
+	if (n >= sizeof(p)) {
+		for (unsigned i = 0; i < sizeof(p); i++) {
+			p[i] = bt_ring[(start + i) % BT_RING];
+		}
+		if (p[0] == 4 && p[1] == 0x0e && p[6] != 0 && said_refused++ < 40) {
+			bt_say("bt: the chip refuses command %#06x: status %#x\n", p[4] | p[5] << 8, p[6]);
+		} else if (p[0] == 4 && p[1] == 0x0f && p[3] != 0 && said_refused++ < 40) {
+			bt_say("bt: the chip refuses command %#06x (status event): %#x\n", p[5] | p[6] << 8, p[3]);
+		} else if (p[0] == 4 && p[1] == 0x3e && p[3] == 2 && said_adv++ < 8) {
+			bt_say("bt: LE advertising report to bluetoothd (%u bytes)\n", p[2]);
+		} else if (p[0] == 4 && p[1] == 0x3e && (p[3] == 1 || p[3] == 0x0a) && p[4] == 0) {
+			bt_say("bt: LE connection established with peripheral (subevent %#x, handle %#x)\n",
+			    p[3], p[5] | p[6] << 8);
+		} else if (p[0] == 2 && said_acl++ < 20) {
+			bt_say("bt: ACL data packet (handle %#x, length %u)\n", (p[1] | p[2] << 8) & 0xfff, p[3] | p[4] << 8);
+		}
+	}
+	bt_ring_in = bt_ring_staged;
+}
+
+/* Called with the ring lock. A complete local event can precede an incomplete wire
+ * frame, even when the header or payload of that frame straddles the ring end. */
+static int
+bt_insert_reply(const uint8_t *reply, uint32_t length)
+{
+	uint32_t staged = bt_ring_staged - bt_ring_in;
+
+	if (BT_RING - (bt_ring_staged - bt_ring_out) < length) {
+		return -ENOBUFS;
+	}
+	for (uint32_t i = staged; i != 0; i--) {
+		uint32_t pos = bt_ring_in + i - 1;
+		bt_ring[(pos + length) % BT_RING] = bt_ring[pos % BT_RING];
+	}
+	for (uint32_t i = 0; i < length; i++) {
+		bt_ring[(bt_ring_in + i) % BT_RING] = reply[i];
+	}
+	bt_ring_in += length;
+	bt_ring_staged += length;
+	return 1;
 }
 
 /*
@@ -88,7 +142,7 @@ static void
 bt_ring_fill(void)
 {
 	static uint8_t h4_type;
-	static uint32_t h4_hdr_pos, h4_hdr_need, h4_rem, h4_len_lo;
+	static uint32_t h4_hdr_pos, h4_rem, h4_len_lo;
 	static uint32_t ibs_said;
 	uint32_t have = 0;
 	const uint8_t *rx;
@@ -96,16 +150,19 @@ bt_ring_fill(void)
 
 	(void)annibale_bt_uart_poll();
 	rx = annibale_bt_uart_rx(&have);
-	for (uint32_t i = 0; i < have; i++) {
-		uint8_t b = rx[i];
+	uint32_t consumed = 0;
+	while (consumed < have && bt_ring_staged - bt_ring_out < BT_RING) {
+		uint8_t b = rx[consumed++];
 
 		if (h4_rem != 0) {
-			bt_ring_put_byte(b);
-			h4_rem--;
+			bt_ring[bt_ring_staged++ % BT_RING] = b;
+			if (--h4_rem == 0) {
+				bt_finish_wire_frame();
+			}
 			continue;
 		}
 		if (h4_type != 0) {
-			bt_ring_put_byte(b);
+			bt_ring[bt_ring_staged++ % BT_RING] = b;
 			h4_hdr_pos++;
 			if (h4_type == 0x04 && h4_hdr_pos == 2) {
 				h4_rem = b;
@@ -118,6 +175,9 @@ bt_ring_fill(void)
 			} else if (h4_type == 0x03 && h4_hdr_pos == 3) {
 				h4_rem = b;
 				h4_type = 0;
+			}
+			if (h4_type == 0 && h4_rem == 0) {
+				bt_finish_wire_frame();
 			}
 			continue;
 		}
@@ -141,19 +201,17 @@ bt_ring_fill(void)
 			continue;
 		}
 		if (b == 0x04 || b == 0x02 || b == 0x03) {
-			bt_ring_put_byte(b);
+			bt_ring[bt_ring_staged++ % BT_RING] = b;
 			h4_type = b;
 			h4_hdr_pos = 0;
-			h4_hdr_need = b == 0x04 ? 2 : (b == 0x02 ? 4 : 3);
-			(void)h4_hdr_need;
 			continue;
 		}
 		if (ibs_said++ < 8) {
 			bt_say("bt: dropped non-H4 byte %#04x at packet boundary\n", b);
 		}
 	}
-	if (have != 0) {
-		annibale_bt_uart_take(have);
+	if (consumed != 0) {
+		annibale_bt_uart_take(consumed);
 	}
 	if (send_wake_ack) {
 		uint8_t ack = IBS_WAKE_ACK;
@@ -193,8 +251,8 @@ static uint32_t btsk_said;
 
 #define BTSK_SAY(...) do { if (btsk_said++ < 40) bt_say("btsk: " __VA_ARGS__); } while (0)
 
-static void bt_ios_put(const uint8_t *p, uint32_t n);
-static uint32_t bt_ios_take(uint8_t *p, uint32_t most);
+static errno_t bt_ios_put(const uint8_t *p, uint32_t n);
+static uint32_t bt_ring_peek(uint8_t *p, uint32_t most);
 
 static errno_t
 btsk_dom_init(kern_nexus_domain_provider_t domprov __unused)
@@ -306,6 +364,7 @@ btsk_sync_tx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
     uint32_t flags __unused)
 {
 	kern_channel_slot_t ts, last = NULL;
+	errno_t error = 0;
 
 	for (ts = kern_channel_get_next_slot(ring, NULL, NULL); ts != NULL; ts = kern_channel_get_next_slot(ring, ts, NULL)) {
 		kern_packet_t ph = kern_channel_slot_get_packet(ring, ts);
@@ -316,7 +375,14 @@ btsk_sync_tx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
 			uint32_t len = kern_buflet_get_data_length(buf), off = kern_buflet_get_data_offset(buf);
 
 			if (base != NULL && len != 0) {
-				bt_ios_put(base + off, len);
+				error = bt_ios_put(base + off, len);
+				if (error) {
+					/* A timed-out UART transfer may already have sent a prefix. */
+					if (error == EIO) {
+						last = ts;
+					}
+					break;
+				}
 			}
 		}
 		last = ts;
@@ -324,7 +390,7 @@ btsk_sync_tx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
 	if (last != NULL) {
 		kern_channel_advance_slot(ring, last);
 	}
-	return 0;
+	return error;
 }
 
 static errno_t
@@ -349,18 +415,17 @@ btsk_sync_rx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
 		buf = kern_packet_get_next_buflet(ph, NULL);
 		base = buf != NULL ? kern_buflet_get_data_address(buf) : NULL;
 		room = (uint32_t)MIN(btsk_bufsz, 1024ull);
-		n = base != NULL ? bt_ios_take(base, room) : 0;
-		if (n == 0) {
+		lck_mtx_lock(bt_ring_lock);
+		n = base != NULL ? bt_ring_peek(base, room) : 0;
+		if (n == 0 || kern_buflet_set_data_offset(buf, 0) != 0 ||
+		    kern_buflet_set_data_length(buf, (uint16_t)n) != 0 ||
+		    kern_packet_finalize(ph) != 0 || kern_channel_slot_attach_packet(ring, rs, ph) != 0) {
+			lck_mtx_unlock(bt_ring_lock);
 			kern_pbufpool_free(btsk_rx_pp, ph);
 			break;
 		}
-		(void)kern_buflet_set_data_offset(buf, 0);
-		(void)kern_buflet_set_data_length(buf, (uint16_t)n);
-		(void)kern_packet_finalize(ph);
-		if (kern_channel_slot_attach_packet(ring, rs, ph) != 0) {
-			kern_pbufpool_free(btsk_rx_pp, ph);
-			break;
-		}
+		bt_ring_out += n;
+		lck_mtx_unlock(bt_ring_lock);
 		last = rs;
 	}
 	if (last != NULL) {
@@ -461,7 +526,7 @@ btsk_start(void)
 static kern_ctl_ref bt_kctl;
 static uint32_t bt_kctl_unit;
 static volatile int bt_kctl_up;
-static bool bt_answer_vendor(const uint8_t *packet, uint32_t n);
+static int bt_answer_vendor(const uint8_t *packet, uint32_t n);
 
 static errno_t
 bt_kctl_connect(kern_ctl_ref ref __unused, struct sockaddr_ctl *sac, void **unitinfo)
@@ -501,18 +566,18 @@ bt_kctl_send(kern_ctl_ref ref __unused, u_int32_t unit __unused, void *unitinfo 
 	size_t n = mbuf_pkthdr_len(m);
 
 	if (n > sizeof(buf)) {
-		n = sizeof(buf);
+		mbuf_freem(m);
+		return EMSGSIZE;
 	}
-	if (mbuf_copydata(m, 0, n, buf) == 0 && n != 0) {
+	errno_t error = mbuf_copydata(m, 0, n, buf);
+	if (error == 0 && n != 0) {
 		if (said++ < 24) {
 			annibale_bt_hex("iOS sends (socket)", buf, (uint32_t)(n < 16 ? n : 16));
 		}
-		if (!bt_answer_vendor(buf, (uint32_t)n)) {
-			(void)bt_uart_send_locked(buf, (uint32_t)n);
-		}
+		error = bt_ios_put(buf, (uint32_t)n);
 	}
 	mbuf_freem(m);
-	return 0;
+	return error;
 }
 
 static errno_t
@@ -571,97 +636,41 @@ bt_kctl_register(void)
 
 /* ---- H4 stream & vendor command responder -------------------------------------------------- */
 
-static void
+static errno_t
 bt_ios_put(const uint8_t *p, uint32_t n)
 {
 	if (!__atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE)) {
-		return;
+		return ENXIO;
 	}
 	static uint32_t said;
 
 	if (said++ < 120) {
 		annibale_bt_hex("iOS sends (channel)", p, n < 16 ? n : 16);
 	}
-	if (!bt_answer_vendor(p, n)) {
-		(void)bt_uart_send_locked(p, n);
+	int handled = bt_answer_vendor(p, n);
+	if (handled != 0) {
+		return handled < 0 ? -handled : 0;
 	}
+	return bt_uart_send_locked(p, n) ? 0 : EIO;
 }
 
 static uint32_t
-bt_ios_take(uint8_t *p, uint32_t most)
+bt_ring_peek(uint8_t *p, uint32_t most)
 {
-	uint32_t n = 0;
+	uint32_t n = MIN(most, bt_ring_used());
+	uint32_t first = MIN(n, BT_RING - bt_ring_out % BT_RING);
 
-	if (bt_ring_lock == NULL) {
-		return 0;
-	}
-	lck_mtx_lock(bt_ring_lock);
-	while (n < most && bt_ring_used() != 0) {
-		p[n++] = bt_ring[bt_ring_out++ % BT_RING];
-	}
-	lck_mtx_unlock(bt_ring_lock);
-	{
-		static uint32_t said_refused, said_adv;
-
-		for (uint32_t i = 0; i + 7 <= n; i++) {
-			if (p[i] == 0x04 && p[i + 1] == 0x0e && p[i + 6] != 0 && said_refused < 40) {
-				said_refused++;
-				bt_say("bt: the chip refuses command %#06x: status %#x\n", p[i + 4] | p[i + 5] << 8, p[i + 6]);
-			} else if (p[i] == 0x04 && p[i + 1] == 0x0f && p[i + 3] != 0 && said_refused < 40) {
-				said_refused++;
-				bt_say("bt: the chip refuses command %#06x (status event): %#x\n", p[i + 5] | p[i + 6] << 8, p[i + 3]);
-			} else if (p[i] == 0x04 && p[i + 1] == 0x3e && p[i + 3] == 0x02 && i + 11 <= n && said_adv < 8) {
-				said_adv++;
-				bt_say("bt: LE advertising report to bluetoothd (%02x:%02x:%02x:xx:xx:xx, %u bytes)\n",
-				    p[i + 11], p[i + 10], p[i + 9], p[i + 2]);
-			} else if (p[i] == 0x04 && p[i + 1] == 0x3e && (p[i + 3] == 0x01 || p[i + 3] == 0x0a)) {
-				bt_say("bt: LE connection established with peripheral (subevent %#x, handle %#x)\n",
-				    p[i + 3], p[i + 4] | p[i + 5] << 8);
-			} else if (p[i] == 0x02 && i + 5 <= n) {
-				static uint32_t said_acl;
-				if (said_acl++ < 20) {
-					bt_say("bt: ACL data packet (handle %#x, length %u)\n",
-					    (p[i + 1] | p[i + 2] << 8) & 0x0fff, p[i + 3] | p[i + 4] << 8);
-				}
-			}
-		}
-	}
-	/*
-	 * Patch the Read Local Supported Commands answer (04 0e 44 01 02 10 00, then 64 octets): set bits 2 and 3 of
-	 * octet 18 (Read/Write Default Erroneous Data Reporting), which bluetoothd requires ("status 628") and which
-	 * bt_answer_vendor answers locally.
-	 */
-	{
-		static const uint8_t head[7] = { 0x04, 0x0e, 0x44, 0x01, 0x02, 0x10, 0x00 };
-		static uint32_t matched, after;
-
-		for (uint32_t i = 0; i < n; i++) {
-			if (after != 0) {
-				if (after == 19) {
-					p[i] |= 0x0c;
-					bt_say("bt: supported commands: octet 18 now %#x (erroneous data reporting answered here)\n", p[i]);
-					after = 0;
-				} else {
-					after++;
-				}
-				continue;
-			}
-			matched = p[i] == head[matched] ? matched + 1 : (p[i] == head[0] ? 1 : 0);
-			if (matched == sizeof(head)) {
-				matched = 0;
-				after = 1;
-			}
-		}
-	}
+	memcpy(p, bt_ring + bt_ring_out % BT_RING, first);
+	memcpy(p + first, bt_ring, n - first);
 	return n;
 }
 
-static bool
+static int
 bt_answer_vendor(const uint8_t *packet, uint32_t n)
 {
 	static uint32_t pass = 0xffffffffu;
 	static uint32_t bt_vsc_answered;
-	const uint8_t event[7] = { 0x04, 0x0e, 0x04, 0x01, packet[1], packet[2], 0x00 };
+	int result;
 
 	if (pass == 0xffffffffu) {
 		uint32_t answer = 1;
@@ -674,6 +683,7 @@ bt_answer_vendor(const uint8_t *packet, uint32_t n)
 	if (pass || n < 4 || packet[0] != 0x01 || n != 4u + packet[3]) {
 		return false;
 	}
+	const uint8_t event[7] = { 0x04, 0x0e, 0x04, 0x01, packet[1], packet[2], 0x00 };
 	if ((packet[2] & 0xfc) != 0xfc) {
 		/*
 		 * 0x204a (HCI_LE_Read_Periodic_Advertiser_List_Size) is in Bluetooth 5.0 Table 3.2 (Extended
@@ -722,13 +732,11 @@ bt_answer_vendor(const uint8_t *packet, uint32_t n)
 			bt_say("bt: stop: failed to transmit 0xFC48 command to chip\n");
 			const uint8_t ev_err[7] = { 0x04, 0x0e, 0x04, 0x01, 0x48, 0xfc, 0x12 };
 			lck_mtx_lock(bt_ring_lock);
-			for (unsigned i = 0; i < sizeof(ev_err); i++) {
-				bt_ring_put_byte(ev_err[i]);
-			}
+			result = bt_insert_reply(ev_err, sizeof(ev_err));
 			wakeup(&bt_ring_in);
 			lck_mtx_unlock(bt_ring_lock);
 			selwakeup(&bt_sel);
-			return true;
+			return result < 0 ? -EIO : result;
 		}
 
 		/* 2. 等待芯片以当前波特率回复 Command Complete 事件（最多等待 200 ms） */
@@ -757,13 +765,11 @@ bt_answer_vendor(const uint8_t *packet, uint32_t n)
 			bt_say("bt: stop: WCN7850 chip did not acknowledge 0xFC48, aborting baud transition\n");
 			const uint8_t ev_fail[7] = { 0x04, 0x0e, 0x04, 0x01, 0x48, 0xfc, 0x1f };
 			lck_mtx_lock(bt_ring_lock);
-			for (unsigned i = 0; i < sizeof(ev_fail); i++) {
-				bt_ring_put_byte(ev_fail[i]);
-			}
+			result = bt_insert_reply(ev_fail, sizeof(ev_fail));
 			wakeup(&bt_ring_in);
 			lck_mtx_unlock(bt_ring_lock);
 			selwakeup(&bt_sel);
-			return true;
+			return result < 0 ? -EIO : result;
 		}
 
 		/* 3. 延时 10 ms 待物理总线稳定 */
@@ -832,9 +838,7 @@ bt_answer_vendor(const uint8_t *packet, uint32_t n)
 			len = 7 + (one_more ? 1 : 0);
 		}
 		ev[2] = (uint8_t)(len - 3);
-		for (unsigned i = 0; i < len; i++) {
-			bt_ring_put_byte(ev[i]);
-		}
+		result = bt_insert_reply(ev, len);
 	}
 	wakeup(&bt_ring_in);
 	lck_mtx_unlock(bt_ring_lock);
@@ -843,7 +847,7 @@ bt_answer_vendor(const uint8_t *packet, uint32_t n)
 		bt_say("bt: iOS's command %#06x (%u bytes of parameters) answered here, not sent\n",
 		    packet[1] | packet[2] << 8, packet[3]);
 	}
-	return true;
+	return result;
 }
 
 void
@@ -943,7 +947,10 @@ bt_dev_read(dev_t dev __unused, struct uio *uio, int ioflag)
 	while (uio_resid(uio) > 0 && error == 0) {
 		user_ssize_t resid = uio_resid(uio);
 		uint32_t want = resid > (user_ssize_t)sizeof(chunk) ? (uint32_t)sizeof(chunk) : (uint32_t)resid;
-		uint32_t n = bt_ios_take(chunk, want);
+		lck_mtx_lock(bt_ring_lock);
+		uint32_t n = bt_ring_peek(chunk, want);
+		bt_ring_out += n;
+		lck_mtx_unlock(bt_ring_lock);
 
 		if (n == 0) {
 			break;
@@ -975,12 +982,7 @@ bt_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 			annibale_bt_hex(buf[0] == 1 ? "iOS writes a command" : buf[0] == 2 ? "iOS writes ACL" : "iOS writes",
 			    buf, n < 16 ? n : 16);
 		}
-		if (bt_answer_vendor(buf, n)) {
-			continue;
-		}
-		if (!bt_uart_send_locked(buf, n)) {
-			error = EIO;
-		}
+		error = bt_ios_put(buf, n);
 	}
 	return error;
 }

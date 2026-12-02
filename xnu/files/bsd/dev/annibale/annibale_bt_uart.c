@@ -8,6 +8,7 @@
 #include <kern/clock.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
+#include <sys/sysctl.h>
 
 #include "annibale_bt_private.h"
 
@@ -106,6 +107,7 @@ static const uint32_t s6_parent_hz[8] = { 19200000, 600000000, 0, 0, 0, 0, 30000
 #define CMD_CANCEL              (1u << 2)
 #define CMD_ABORT               (1u << 1)
 #define CMD_DONE                (1u << 0)
+#define S_RX_FIFO_WR_ERR        (1u << 25)
 #define OPCODE_SHIFT            27
 #define UART_START_TX           1u
 #define UART_START_READ         1u
@@ -114,6 +116,12 @@ static const uint32_t s6_parent_hz[8] = { 19200000, 600000000, 0, 0, 0, 0, 30000
 static vm_offset_t gcc, tlmm, se;
 static uint32_t se_hz, se_clock_select;
 static uint32_t current_baud = BT_BAUD;
+static uint32_t rx_fifo_overruns;
+SYSCTL_DECL(_kern_annibale);
+SYSCTL_UINT(_kern_annibale, OID_AUTO, bt_uart_baud, CTLFLAG_RD | CTLFLAG_LOCKED, &current_baud, 0,
+    "Configured WCN7850 UART baud");
+SYSCTL_UINT(_kern_annibale, OID_AUTO, bt_uart_rx_overruns, CTLFLAG_RD | CTLFLAG_LOCKED, &rx_fifo_overruns, 0,
+    "Observed GENI RX FIFO write overrun indications");
 static uint8_t rx_buf[BT_UART_RX_BYTES];
 static uint32_t rx_len;
 
@@ -351,6 +359,7 @@ annibale_bt_uart_config(uint32_t oversampling)
 	wr(se + SE_GENI_S_CLK_CFG, divider << 4 | 1);
 	wr(se + SE_GENI_S_CMD0, UART_START_READ << OPCODE_SHIFT);
 	rx_len = 0;
+	current_baud = BT_BAUD;
 	bt_say("bt: uart: %u 8N1 RTS/CTS, oversampling %u, divider %u of %u Hz, RX FIFO %u words\n", BT_BAUD,
 	    oversampling, divider, se_hz, rx_depth);
 	return true;
@@ -453,6 +462,9 @@ annibale_bt_uart_irq_clear(void)
 
 	/* 仅清除 S (RX) 中断状态位，M (TX) 中断由写发送循环独占同步处理，防止抢清 CMD_DONE */
 	if (s_irq) {
+		if (s_irq & S_RX_FIFO_WR_ERR) {
+			__atomic_fetch_add(&rx_fifo_overruns, 1, __ATOMIC_RELAXED);
+		}
 		wr(se + SE_GENI_S_IRQ_CLEAR, s_irq);
 	}
 	if (s_irq & CMD_DONE) {
