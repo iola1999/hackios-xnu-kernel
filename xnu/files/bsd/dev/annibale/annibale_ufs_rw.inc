@@ -876,6 +876,20 @@ ufs_ext4_lookup(uint8_t *sec, uint32_t dir_ino, const char *name,
 static void
 annibale_ufs_sync_rtc(void)
 {
+	/* The host can supply UTC seconds for a USB boot when the RTC offset is stale. */
+	char boot_epoch[12];
+	if (PE_parse_boot_arg_str("boot_epoch", boot_epoch, sizeof(boot_epoch))) {
+		char *end;
+		unsigned long epoch = strtoul(boot_epoch, &end, 10);
+		if (end == boot_epoch + 10 && *end == '\0' &&
+		    epoch >= 1700000000UL && epoch < 4102444800UL) {
+			PESetUTCTimeOfDay((clock_sec_t)epoch, 0);
+			clock_initialize_calendar();
+			printf("ufs: RTC synced: boot_epoch -> UTC %lu\n", epoch);
+			return;
+		}
+	}
+
 	uint8_t *sec = kalloc_data(4096, Z_WAITOK);
 	if (sec == NULL) return;
 	if (annibale_ufs_part_read("persist", 0, sec, 4096) == 0) {
