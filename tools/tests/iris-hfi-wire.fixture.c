@@ -559,11 +559,70 @@ static unsigned buffer_count(uint32_t type)
     return count;
 }
 
+static bool comv_replacement_check(struct iris_session *s, size_t before, unsigned minimum, const char *name)
+{
+    const struct iris_dma_buf *old = &s->intern_comv, *new = &s->psc_comv;
+    assert(old->kva && new->kva && new->size > old->size);
+    assert(new->iova == 0x48000000u + (s->session_id - 1u) * 0x06000000u);
+    uint32_t per_frame = s->codec_type == IRIS_CODEC_H264 ? 159232u : 307200u;
+    assert(new->size == ((per_frame * minimum + 512u + 65535u) & ~65535u));
+    unsigned phase = 0;
+    for (size_t pos = before; pos < tx_size; pos += get32(tx + pos)) {
+        for (uint32_t off = 32; off < get32(tx + pos); off += get32(tx + pos + off)) {
+            const uint8_t *p = tx + pos + off;
+            uint32_t type = get32(p + 4);
+            if (type == 0x01000009u && get32(p + 32) == 10) {
+                assert(get32(p + 16) == 1 && get32(p + 12) == 5);
+                assert(get32(p + 36) == 0 && get32(p + 44) == 0);
+                if (phase == 0) {
+                    assert(get32(p + 8) == 3 && get32(p + 72) == 0x201);
+                    assert(get32(p + 40) == old->iova && get32(p + 52) == old->size);
+                } else {
+                    assert(phase == 2 && get32(p + 8) == 1 && get32(p + 72) == 0x200);
+                    assert(get32(p + 40) == new->iova && get32(p + 52) == new->size);
+                }
+                phase++;
+            } else if (type == 0x03000193u) {
+                assert(phase == 1 && get32(p + 16) == 1 && get32(p + 12) == 1);
+                assert(get32(p + 32) == minimum);
+                phase++;
+            } else if (type == 0x01000008u && get32(p + 16) == 1) {
+                assert(phase == 3);
+                phase++;
+            }
+        }
+    }
+    assert(phase == 4);
+
+    unsigned freed = free_calls;
+    if (strstr(name, "comv-fatal")) {
+        reply(s->wire_session_id, 0x04000003u, 4001, 1, 0);
+        assert(iris_receive(s, NULL) == -EIO && iris_hfi_session_close(s) == EIO);
+        assert(old->kva && new->kva && free_calls == freed);
+        return false;
+    }
+    reply(s->wire_session_id, 0x01000009u, 4001, 1, 0);
+    assert(iris_receive(s, NULL) == 1 && old->kva && free_calls == freed);
+    emit_buffer(s->wire_session_id, 1, 10, 0, old->iova, old->size, 0, 0, 0);
+    assert(iris_receive(s, NULL) == 1 && old->kva && free_calls == freed);
+    emit_buffer(s->wire_session_id, 1, 10, 0, old->iova, old->size, 0, 0, 1);
+    if (strstr(name, "comv-tlb")) {
+        free_fail = true;
+        assert(iris_receive(s, NULL) == -EIO && iris_hfi_session_close(s) == EIO);
+        assert(old->kva && new->kva && free_calls == freed);
+        return false;
+    }
+    assert(iris_receive(s, NULL) == 1 && !old->kva && new->kva && free_calls == freed + 1);
+    emit_buffer(s->wire_session_id, 1, 10, 0, new->iova, new->size, 0, 0, 0);
+    assert(iris_receive(s, NULL) == 1 && new->kva && free_calls == freed + 1);
+    return true;
+}
+
 static void raw_count_check(struct iris_session *s, const char *name)
 {
     unsigned minimum = 6;
     const char *number = strrchr(name, '-');
-    if (strstr(name, "negotiated")) minimum = (unsigned)strtoul(number + 1, NULL, 10);
+    if (strstr(name, "negotiated") || strstr(name, "comv-")) minimum = (unsigned)strtoul(number + 1, NULL, 10);
     if (strstr(name, "unallocated")) minimum = 1;
     if (strstr(name, "capacity-isolated")) minimum = IRIS_RAW_POOL_MAX + 1u;
     if (strstr(name, "slot4")) s->session_id = 4;
@@ -616,7 +675,10 @@ static void raw_count_check(struct iris_session *s, const char *name)
     unsigned actual = minimum < 4 ? 4 : minimum;
     unsigned dpb_realloc = minimum > IRIS_DPB_POOL_COUNT ? 1u : 0u;
     assert(result == 1 && !s->error && s->started_ports == 6 && s->dpb_count == minimum);
-    assert(s->raw_count == actual && alloc_calls == 7 + actual + dpb_realloc && free_calls == dpb_realloc);
+    unsigned comv_realloc = minimum > 8u ? 1u : 0u;
+    assert(s->raw_count == actual && alloc_calls == 7 + actual + dpb_realloc + comv_realloc &&
+        free_calls == dpb_realloc);
+    if (comv_realloc && !comv_replacement_check(s, before, minimum, name)) return;
     assert(buffer_count(2) == actual && buffer_count(6) == minimum);
     for (unsigned i = 0; i < actual; i++) {
         if (i < 4) assert(s->raw[i].kva == initial[i]);
@@ -664,7 +726,7 @@ static void raw_count_check(struct iris_session *s, const char *name)
         stop_mode = 0;
     }
     s->input_queued = false;
-    assert(iris_hfi_session_close(s) == 0 && free_calls == 7 + actual + dpb_realloc);
+    assert(iris_hfi_session_close(s) == 0 && free_calls == 7 + actual + dpb_realloc + comv_realloc);
     for (unsigned i = 0; i < IRIS_RAW_POOL_MAX; i++) assert(!s->raw[i].kva);
 }
 

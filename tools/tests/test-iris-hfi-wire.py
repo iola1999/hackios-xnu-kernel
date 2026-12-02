@@ -191,7 +191,7 @@ def count_fixtures(directory, expected):
         path = directory / (name + '.bin'); path.write_bytes(blob)
         cases.append((name, path, expected))
     for codec in (1, 2):
-        for n in [0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 17, 0xffffffff]:
+        for n in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 17, 0xffffffff]:
             add(f'raw-negotiated-{["h264", "hevc"][codec - 1]}-{n}', n, codec)
     for name in ['range-exact', 'range-over', 'range-wrap', 'zero-frame', 'dpb-short', 'closing',
                  'alloc-fail-first', 'alloc-fail-second', 'alloc-fail-first-retained', 'alloc-fail-second-retained',
@@ -200,6 +200,8 @@ def count_fixtures(directory, expected):
     add('raw-unallocated', 1)
     add('raw-capacity-isolated', 17)
     add('raw-cd21-actual')
+    add('raw-comv-fatal-10', 10)
+    add('raw-comv-tlb-10', 10)
     return cases
 
 

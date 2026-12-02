@@ -161,6 +161,8 @@ extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t ar
 #define IRIS_IOVA_BITSTREAM_STRIDE      0x01000000u
 #define IRIS_IOVA_INTERNAL_BASE         0x30000000u
 #define IRIS_IOVA_SESSION_STRIDE        0x06000000u
+/* Keep the opening COMV mapped until firmware returns it after input PSC. */
+#define IRIS_IOVA_PSC_COMV_BASE         (IRIS_IOVA_INTERNAL_BASE + IRIS_MAX_SESSIONS * IRIS_IOVA_SESSION_STRIDE)
 #define IRIS_IOVA_RAW_BASE              0x60000000u
 #define IRIS_IOVA_RAW_SESSION_STRIDE    0x03000000u
 #define IRIS_IOVA_DEV_QTIMER            0xffade000u
@@ -263,6 +265,8 @@ extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t ar
 #define HFI_BUFFER_NON_COMV             11u
 #define HFI_BUFFER_PERSIST              12u
 
+#define HFI_BUF_HOST_FLAG_RELEASE         0x00000001u
+#define HFI_BUF_FW_FLAG_RELEASE_DONE      0x00000001u
 #define HFI_BUF_HOST_FLAGS_CB_NON_SECURE 0x00000200u
 #define HFI_BUF_FW_FLAG_READONLY         0x00000010u
 #define HFI_BUF_FW_FLAG_LAST             0x10000000u
@@ -275,6 +279,7 @@ extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t ar
 #define IRIS_MAX_SESSIONS               4u
 #define IRIS_RAW_POOL_COUNT             4u
 #define IRIS_DPB_POOL_COUNT             6u
+#define IRIS_DEC_COMV_COUNT             8u
 /* Initial DPB pool count at session open; PSC may negotiate up to IRIS_RAW_POOL_MAX within IOVA bounds. */
 #define IRIS_RAW_POOL_MAX               16u
 #define IRIS_MAX_BITSTREAM_BYTES        (4u * 1024u * 1024u)
@@ -392,6 +397,7 @@ struct iris_session {
 	struct iris_dma_buf bitstream;
 	struct iris_dma_buf intern_bin;
 	struct iris_dma_buf intern_comv;
+	struct iris_dma_buf psc_comv;
 	struct iris_dma_buf intern_non_comv;
 	struct iris_dma_buf intern_line;
 	struct iris_dma_buf intern_persist;

@@ -1,4 +1,53 @@
 /* HFI BUFFER identity, DMA returns, and failure diagnostics. Included by annibale_iris_hfi.c. */
+static uint32_t
+iris_comv_size(const struct iris_session *s, uint32_t w, uint32_t h, uint32_t count)
+{
+	uint32_t mw = (w + 15u) / 16u;
+	uint32_t mh = (h + 15u) / 16u;
+	uint32_t frame;
+	if (s->codec_type == IRIS_CODEC_H264) {
+		uint32_t rows = (mh + 1u) / 2u;
+		uint32_t zero = iris_align(2u * iris_align(iris_align(mw * 4u, 16u) * rows, 64u), 512u);
+		uint32_t mv = iris_align(2u * iris_align(iris_align(mw * 128u, 16u) * rows, 64u), 512u);
+		frame = zero + mv + 512u;
+	} else {
+		frame = iris_align(mw * mh * 256u, 512u);
+	}
+	return iris_align(frame * count + 512u, 65536u);
+}
+
+static int
+iris_negotiate_comv(struct iris_session *s, uint32_t count)
+{
+	if (count <= IRIS_DEC_COMV_COUNT) return 0;
+
+	uint32_t w = s->psc_values[PSC_RES] >> 16, h = s->psc_values[PSC_RES] & 0xffffu;
+	uint32_t size = iris_comv_size(s, w, h, count);
+	uint32_t iova = IRIS_IOVA_PSC_COMV_BASE + (s->session_id - 1u) * IRIS_IOVA_SESSION_STRIDE;
+	if (size == 0 || size > IRIS_IOVA_SESSION_STRIDE || (uint64_t)iova + size > IRIS_IOVA_RAW_BASE) {
+		s->psc_rejected = true;
+		return EOPNOTSUPP;
+	}
+
+	const struct iris_dma_buf *old = &s->intern_comv;
+	struct iris_dma_buf *new = &s->psc_comv;
+	bool replace = size > old->size;
+	if (replace && !iris_dma_alloc_map(new, iova, size, false)) return ENOMEM;
+	/* The BUFFER response can arrive after the replacement is published. */
+	if (replace && !iris_queue_buffer(s->wire_session_id, HFI_PORT_BITSTREAM, HFI_BUFFER_COMV,
+	    0, old->iova, old->size, 0, HFI_BUF_HOST_FLAG_RELEASE)) return EIO;
+
+	struct iris_pkt_buf b;
+	pkt_begin(&b, s->wire_session_id);
+	if (!pkt_add_u32(&b, HFI_PROP_COMV_BUFFER_COUNT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32,
+	    HFI_PORT_BITSTREAM, count) || !iris_cmdq_write(&b)) return EIO;
+	if (replace && !iris_queue_buffer(s->wire_session_id, HFI_PORT_BITSTREAM, HFI_BUFFER_COMV,
+	    0, new->iova, new->size, 0, 0)) return EIO;
+	iris_say("COMV negotiated sid=%u count=%u bytes=%u replaced=%u\n",
+	    s->wire_session_id, count, replace ? new->size : old->size, (unsigned)replace);
+	return 0;
+}
+
 static int
 iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool data_corrupt)
 {
@@ -42,7 +91,17 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 	uint32_t port = HFI_PORT_BITSTREAM, index = 0;
 	switch (hb->type) {
 	case HFI_BUFFER_BIN: buf = &s->intern_bin; break;
-	case HFI_BUFFER_COMV: buf = &s->intern_comv; break;
+	case HFI_BUFFER_COMV:
+		if (pkt->port != HFI_PORT_BITSTREAM || hb->index != 0) return EIO;
+		if (s->psc_comv.size != 0 && hb->base_address == s->psc_comv.iova &&
+		    hb->buffer_size == s->psc_comv.size) return 0;
+		if (s->intern_comv.size == 0 || hb->base_address != s->intern_comv.iova ||
+		    hb->buffer_size != s->intern_comv.size) return EIO;
+		if (s->psc_comv.size != 0 && (hb->flags & HFI_BUF_FW_FLAG_RELEASE_DONE) != 0) {
+			if (!iris_dma_free_unmap(&s->intern_comv)) return EIO;
+			iris_say("COMV release returned sid=%u bytes=%u\n", s->wire_session_id, hb->buffer_size);
+		}
+		return 0;
 	case HFI_BUFFER_NON_COMV: buf = &s->intern_non_comv; break;
 	case HFI_BUFFER_LINE: buf = &s->intern_line; break;
 	case HFI_BUFFER_PERSIST: buf = &s->intern_persist; port = HFI_PORT_NONE; break;
