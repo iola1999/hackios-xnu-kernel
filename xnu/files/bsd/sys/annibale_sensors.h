@@ -10,7 +10,7 @@
 /* Apple Vendor HID usage page (0xFF00) usages for ALS and Proximity */
 #define HID_PAGE_APPLE_VENDOR           0xff00
 #define HID_USAGE_APPLE_ALS             0x0004
-#define HID_USAGE_APPLE_PROXIMITY       0x0005
+#define HID_USAGE_APPLE_PROXIMITY       0x0008
 
 /* Sensor sample source flags. Publication contract with input26-service: the ALS HID service
  * is registered, and the auto-brightness control loop with it fed, only while at least one of

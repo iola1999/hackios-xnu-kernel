@@ -252,6 +252,7 @@ static const char *spmi_read16(unsigned, uint8_t *, unsigned) { return nullptr; 
 static void say(const char *, ...) {}
 static void dark_locked() { lit = false; }
 '''
+    code += "\nstatic bool\n" + function(torch, "battery_too_hot")
     code += "\nstatic bool\n" + function(torch, "watch_locked")
     code += r'''
 static int32_t iokit_temperature() {

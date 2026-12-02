@@ -558,12 +558,24 @@ itarget_code(uint32_t ma)
 }
 
 static bool
+battery_too_hot(void)
+{
+	int temperature = annibale_battery_temperature();
+
+	if (temperature > 45) {
+		say("torch: battery temperature %d C exceeds the 45 C limit\n", temperature);
+		return true;
+	}
+	return false;
+}
+
+static bool
 light_locked(uint32_t ma)
 {
 	uint8_t b[2];
 	unsigned code;
 
-	if (broken) {
+	if (broken || battery_too_hot()) {
 		return false;
 	}
 	if (lit) {
@@ -655,15 +667,18 @@ dark_locked(void)
 /*
  * The light's guard while it is lit, ten times a second: still lit (nobody else took the module),
  * no fault in real time, the battery under the 45 C of Android's torch (-273 while
- * nothing knows). Anything else puts it out for the rest of the run. The caller holds torch_hv_lck.
+ * nothing knows). A guard trip ends the current request. The caller holds torch_hv_lck.
  */
 static bool
 watch_locked(void)
 {
 	uint8_t rt = 0, st[2] = { 0, 0 };
-	int temperature;
 
 	if (!lit) {
+		return false;
+	}
+	if (battery_too_hot()) {
+		dark_locked();
 		return false;
 	}
 	if (spmi_read16(FLASH_INT_RT_STS, &rt, 1) != NULL) {
@@ -674,11 +689,6 @@ watch_locked(void)
 		(void)spmi_read16(FLASH_STATUS1, st, 2);
 		say("torch: the module raised a fault while lit (status1 %#02x, status2 %#02x): the light goes off\n",
 		    st[0], st[1]);
-		dark_locked();
-		return false;
-	}
-	if ((temperature = annibale_battery_temperature()) > 45) {
-		say("torch: the battery reads %d C, over Android's 45 C for the torch: the light goes off\n", temperature);
 		dark_locked();
 		return false;
 	}
@@ -736,9 +746,22 @@ done:
  * device is made before mediaserverd opens it, at the thread's start. The light stays on for
  * torch_max_s at most (default 30, at most 120) and then stays off until iOS asks for 0.
  */
-static volatile uint32_t wanted;                /* the level asked for last */
+static uint32_t wanted;                /* the level asked for last */
 static uint32_t shown;                          /* the level lit now */
 static uint32_t max_secs = 30;
+static bool cut;                 /* Protected by torch_hv_lck; an explicit off request rearms the service. */
+
+static void
+request_level(uint32_t level)
+{
+	lck_mtx_lock(&torch_hv_lck);
+	wanted = level;
+	if (level == 0) {
+		cut = false;
+	}
+	thread_wakeup((event_t)&wanted);
+	lck_mtx_unlock(&torch_hv_lck);
+}
 
 static uint32_t
 parse_torch_ascii(const char *buf, size_t len)
@@ -808,13 +831,11 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		}
 		/* 32-bit binary level 0..1000 has high 16 bits == 0 and value <= 1000 */
 		if (val <= 1000) {
-			wanted = val;
-			thread_wakeup((event_t)&wanted);
+			request_level(val);
 			return 0;
 		}
 		memcpy(raw, &val, sizeof(val));
-		wanted = parse_torch_ascii((const char *)raw, sizeof(val));
-		thread_wakeup((event_t)&wanted);
+		request_level(parse_torch_ascii((const char *)raw, sizeof(val)));
 		return 0;
 	}
 	if (resid > (user_ssize_t)(sizeof(raw) - 1)) {
@@ -823,15 +844,18 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	if ((error = uiomove((caddr_t)raw, (int)resid, uio)) != 0) {
 		return error;
 	}
-	wanted = parse_torch_ascii((const char *)raw, (size_t)resid);
-	thread_wakeup((event_t)&wanted);
+	request_level(parse_torch_ascii((const char *)raw, (size_t)resid));
 	return 0;
 }
 
 static int
 torch_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
-	uint32_t value = shown;
+	uint32_t value;
+
+	lck_mtx_lock(&torch_hv_lck);
+	value = shown;
+	lck_mtx_unlock(&torch_hv_lck);
 
 	return uiomove((caddr_t)&value, (int)MIN(sizeof(value), (size_t)uio_resid(uio)), uio);
 }
@@ -853,7 +877,6 @@ serve_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint64_t since = 0, limit;
 	uint32_t times = 0;
-	bool cut = false;                         /* put out at the limit: dark until iOS asks for 0 */
 	int major = cdevsw_add(-1, &torch_cdevsw);
 
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "annibale-torch") == NULL) {
@@ -870,11 +893,9 @@ serve_thread(__unused void *parameter, __unused wait_result_t result)
 	say("torch: the light is iOS's (/dev/annibale-torch): 1000 is %u mA, at most %u s at a time\n", milliamps, max_secs);
 	nanoseconds_to_absolutetime((uint64_t)max_secs * NSEC_PER_SEC, &limit);
 	for (;;) {
-		uint32_t want = wanted, ma = (milliamps * want + 500) / 1000;
-
-		cut = cut && want != 0;
-		want = cut ? 0 : want;
 		lck_mtx_lock(&torch_hv_lck);
+		uint32_t want = cut ? 0 : wanted;
+		uint32_t ma = (milliamps * want + 500) / 1000;
 		if (want != shown) {
 			bool ok = true;
 
@@ -893,6 +914,7 @@ serve_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		if (lit && !watch_locked()) {
 			shown = 0;
+			cut = true;
 		} else if (lit && mach_absolute_time() - since > limit) {
 			say("torch: lit for %u s, the limit: off until iOS asks for 0\n", max_secs);
 			dark_locked();
@@ -900,17 +922,14 @@ serve_thread(__unused void *parameter, __unused wait_result_t result)
 			cut = true;
 		}
 		bool is_lit = lit;
+		if (!is_lit) {
+			assert_wait((event_t)&wanted, THREAD_INTERRUPTIBLE);
+		}
 		lck_mtx_unlock(&torch_hv_lck);
 		if (is_lit) {
 			wait_ms(100);
 		} else {
-			assert_wait((event_t)&wanted, THREAD_INTERRUPTIBLE);
-			uint32_t next_want = (cut && wanted != 0) ? 0 : wanted;
-			if (next_want != shown) {
-				clear_wait(current_thread(), THREAD_AWAKENED);
-			} else {
-				thread_block(THREAD_CONTINUE_NULL);
-			}
+			thread_block(THREAD_CONTINUE_NULL);
 		}
 	}
 done:
