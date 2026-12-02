@@ -344,7 +344,9 @@ class TestStandalonePackager(unittest.TestCase):
             self.assertNotIn('rdres', entries)
             self.assertTrue(entries['cmdline'].endswith(b'\0'))
             args = entries['cmdline'][:-1].decode().split()
-            for expected in ('rootdev=md0', 'root_apfs=ufs_darwin', 'ufs=2', 'ufs_native=1'):
+            for expected in ('rootdev=md0', 'root_apfs=ufs_darwin', 'ufs=2', 'ufs_native=1', 'ufs_write=1',
+                             'touchscreen=2', 'buttons=1', 'battery=1', 'metal=1', 'cpufreq=1',
+                             'pcie=10', 'wifi=1', 'wifi_mlo=1', 'wifi_station=1', 'bt=4', 'cam=5', 'torch=1'):
                 key = expected.split('=', 1)[0]
                 self.assertEqual([arg for arg in args if arg.split('=', 1)[0] == key], [expected])
             self.assertEqual([arg for arg in args if arg.split('=', 1)[0] == 'rd'], [])

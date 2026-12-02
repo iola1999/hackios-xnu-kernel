@@ -71,10 +71,8 @@
  * and 2 when step 1 finds them off (mhi_pcie_power.c); that is left on until the reset. Right after that
  * power-up, bt=N starts the chip's Bluetooth half in a thread of its own (annibale_bt_hci.c).
  *
- * The boot-arg is pcie= and not wifi= on purpose: bsd/dev/annibale_wifi.c takes wifi= for the old
- * phone's WCN6750 (there wifi=1 is its production path, its line 4269) and stays as it is -- the
- * names cannot collide, the two drivers cannot be started by one command line by accident, and
- * this phone's command line carries pcie=N. An SoC guard for the old driver is on the backlog.
+ * pcie= selects the WCN7850 bring-up steps. On K90, wifi=1 enables the
+ * userland Wi-Fi setup job and does not select a PCIe bring-up step.
  */
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
