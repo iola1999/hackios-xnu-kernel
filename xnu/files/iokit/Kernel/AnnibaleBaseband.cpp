@@ -63,13 +63,13 @@ struct bb_read {
 	OSAsyncReference64 reference;
 	IOMemoryDescriptor *memory;
 	uint32_t len;
-	void *owner;
 };
 struct bb_channel {
 	bb_frame frames[BB_QUEUE];
 	uint32_t head, count;
 	bb_read reads[BB_READS];
 	uint32_t reads_waiting;
+	uint64_t read_epoch;
 	void *owner;
 	uint32_t opens, frames_in, frames_out, dropped, bytes_in, bytes_out;
 };
@@ -525,27 +525,29 @@ bb_complete(thread_call_param_t, thread_call_param_t)
 	}
 }
 
-/* Every read `owner` has waiting on `channel` ends with `result` (close, abort). */
+/* Dequeued completions already own their frames. Detach only the reads still waiting under bb_lock. */
 static void
-bb_abort_reads(uint32_t channel, void *owner, IOReturn result)
+bb_cancel_reads(uint32_t channel, void *owner, bool close)
 {
 	bb_read ended[BB_READS];
-	uint32_t n = 0;
 	bb_channel *ch = &bb_ch[channel];
 
 	IOLockLock(bb_lock);
-	for (uint32_t i = 0; i < ch->reads_waiting;) {
-		if (ch->reads[i].owner == owner) {
-			ended[n++] = ch->reads[i];
-			memmove(&ch->reads[i], &ch->reads[i + 1], (--ch->reads_waiting - i) * sizeof(ch->reads[0]));
-		} else {
-			i++;
-		}
+	if (ch->owner != owner) {
+		IOLockUnlock(bb_lock);
+		return;
 	}
+	if (close) {
+		ch->owner = NULL;
+	}
+	ch->read_epoch++;
+	uint32_t n = ch->reads_waiting;
+	memcpy(ended, ch->reads, n * sizeof(ended[0]));
+	ch->reads_waiting = 0;
 	IOLockWakeup(bb_lock, ch, false);
 	IOLockUnlock(bb_lock);
 	for (uint32_t i = 0; i < n; i++) {
-		bb_finish_read(&ended[i], result, NULL, 0);
+		bb_finish_read(&ended[i], kIOReturnAborted, NULL, 0);
 	}
 }
 

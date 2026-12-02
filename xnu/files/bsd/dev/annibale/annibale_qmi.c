@@ -1069,17 +1069,18 @@ annibale_qmi_nas_parse_serving(const uint8_t *tlvs, size_t tlvs_len, uint8_t *re
 	uint16_t len = 0;
 	const uint8_t *v = annibale_qmi_find_tlv(tlvs, tlvs_len, 0x01, &len);
 
-	if (v == NULL || len < 6) {
+	/* Registration, CS attach, PS attach and selected network precede the RAT count. */
+	if (v == NULL || len < 5 || v[4] != len - 5) {
 		return false;
 	}
 	if (reg_state != NULL) {
 		*reg_state = v[0];      /* 0 = not registered, 1 = registered, 2 = searching, 3 = denied */
 	}
 	if (rat_out != NULL) {
-		uint8_t n_rat = v[5], best = 0;
+		uint8_t n_rat = v[4], best = 0;
 
-		for (uint8_t i = 0; i < n_rat && (size_t)6 + i < len; i++) {
-			uint8_t r = v[6 + i];   /* 0x04 = GSM, 0x05 = UMTS, 0x08 = LTE, 0x0c = 5G NR */
+		for (uint8_t i = 0; i < n_rat; i++) {
+			uint8_t r = v[5 + i];   /* 0x04 = GSM, 0x05 = UMTS, 0x08 = LTE, 0x0c = 5G NR */
 
 			if (r > best) {
 				best = r;

@@ -80,13 +80,7 @@ AppleBasebandPCIUserClient::start(IOService *provider)
 void
 AppleBasebandPCIUserClient::closeChannel(void)
 {
-	bb_abort_reads(fChannel, this, kIOReturnAborted);
-	IOLockLock(bb_lock);
-	if (bb_ch[fChannel].owner == this) {
-		bb_ch[fChannel].owner = NULL;
-		IOLockWakeup(bb_lock, &bb_ch[fChannel], false);
-	}
-	IOLockUnlock(bb_lock);
+	bb_cancel_reads(fChannel, this, true);
 }
 
 IOReturn
@@ -129,14 +123,18 @@ IOReturn
 AppleBasebandPCIUserClient::read(IOExternalMethodArguments *args)
 {
 	bb_channel *ch = &bb_ch[fChannel];
-	IOReturn result;
-	uint64_t deadline = 0;
-	int waited = THREAD_AWAKENED;
-	bb_frame frame;
+
+	IOLockLock(bb_lock);
+	if (ch->owner != this) {
+		IOLockUnlock(bb_lock);
+		return kIOReturnNotOpen;
+	}
+	/* Close or abort can run while a read sleeps or prepares user memory. */
+	uint64_t epoch = ch->read_epoch;
 
 	if (bb_is_async(args)) {
+		IOLockUnlock(bb_lock);
 		bb_read r;
-		bool queued;
 
 		if (args->scalarInputCount < 2 || args->scalarInput[1] == 0 || args->scalarInput[1] > BB_FRAME_MAX) {
 			return kIOReturnBadArgument;
@@ -144,40 +142,47 @@ AppleBasebandPCIUserClient::read(IOExternalMethodArguments *args)
 		memset(&r, 0, sizeof(r));
 		bb_copy_reference(r.reference, args);
 		r.len = (uint32_t)args->scalarInput[1];
-		r.owner = this;
 		r.memory = IOMemoryDescriptor::withAddressRange(args->scalarInput[0], r.len, kIODirectionIn, fTask);
 		if (r.memory == NULL || r.memory->prepare() != kIOReturnSuccess) {
 			OSSafeReleaseNULL(r.memory);
 			return kIOReturnVMError;
 		}
 		IOLockLock(bb_lock);
-		queued = ch->reads_waiting < BB_READS;
-		if (queued) {
+		IOReturn result = kIOReturnSuccess;
+		if (ch->read_epoch != epoch) {
+			result = kIOReturnAborted;
+		} else if (ch->reads_waiting == BB_READS) {
+			result = kIOReturnNoResources;
+		} else {
 			ch->reads[ch->reads_waiting++] = r;
 			if (ch->count != 0) {
 				thread_call_enter(bb_complete_call);
 			}
 		}
 		IOLockUnlock(bb_lock);
-		if (!queued) {
+		if (result != kIOReturnSuccess) {
 			r.memory->complete();
 			r.memory->release();
-			return kIOReturnNoResources;
 		}
-		return kIOReturnSuccess;
+		return result;
 	}
-	/* synchronous: the next frame, waiting up to BB_SYNC_READ_SECONDS or until the channel is closed */
+	uint64_t deadline = 0;
+	int waited = THREAD_AWAKENED;
+
 	clock_interval_to_deadline(BB_SYNC_READ_SECONDS, kSecondScale, &deadline);
-	IOLockLock(bb_lock);
-	while (ch->count == 0 && ch->owner == this && waited == THREAD_AWAKENED) {
+	while (ch->count == 0 && ch->read_epoch == epoch && waited == THREAD_AWAKENED) {
 		waited = IOLockSleepDeadline(bb_lock, ch, deadline, THREAD_INTERRUPTIBLE);
 	}
-	frame = bb_pop(fChannel);
+	if (ch->read_epoch != epoch) {
+		IOLockUnlock(bb_lock);
+		return kIOReturnAborted;
+	}
+	bb_frame frame = bb_pop(fChannel);
 	IOLockUnlock(bb_lock);
 	if (frame.data == NULL) {
 		return waited == THREAD_TIMED_OUT ? kIOReturnTimeout : kIOReturnAborted;
 	}
-	result = bb_copy_out(args, frame.data, frame.len);
+	IOReturn result = bb_copy_out(args, frame.data, frame.len);
 	IOFreeData(frame.data, frame.len);
 	return result;
 }
@@ -260,7 +265,7 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 	case BBB_IF_READ_REGISTER:
 		return readRegister(args);
 	case BBB_IF_ABORT_CHANNEL:
-		bb_abort_reads(fChannel, this, kIOReturnAborted);
+		bb_cancel_reads(fChannel, this, false);
 		if (bb_is_async(args)) {
 			bb_reply(args, kIOReturnSuccess, 0);
 		}

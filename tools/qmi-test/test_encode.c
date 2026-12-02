@@ -219,6 +219,25 @@ test_own_tables(void)
 		check_bytes(buffer, annibale_qmi_encode(QMI_REQUEST, 0x24, 9, none_ei, &nothing, buffer, sizeof(buffer)), empty, sizeof(empty), "an empty request");
 		check_bytes(buffer, annibale_qmi_encode(QMI_REQUEST, 0x24, 9, NULL, NULL, buffer, sizeof(buffer)), empty, sizeof(empty), "a request with no table");
 	}
+	/* NAS Serving System TLV: four scalar bytes, then a counted radio interface array. */
+	{
+		bool annibale_qmi_nas_parse_serving(const uint8_t *, size_t, uint8_t *, uint8_t *,
+		    uint16_t *, uint16_t *, char *, size_t);
+		static const uint8_t lte[] = { 0x01, 6, 0, 1, 1, 1, 2, 1, 0x08 };
+		static const uint8_t lte_nr[] = { 0x01, 7, 0, 1, 1, 1, 2, 2, 0x0c, 0x08 };
+		static const uint8_t searching[] = { 0x01, 5, 0, 2, 2, 2, 0, 0 };
+		static const uint8_t incomplete[] = { 0x01, 6, 0, 3, 2, 2, 0, 2, 0x08 };
+		uint8_t reg = 0, rat = 0;
+
+		check(annibale_qmi_nas_parse_serving(lte, sizeof(lte), &reg, &rat, NULL, NULL, NULL, 0) &&
+		    reg == 1 && rat == 0x08, "NAS serving system reports its only radio interface");
+		check(annibale_qmi_nas_parse_serving(lte_nr, sizeof(lte_nr), &reg, &rat, NULL, NULL, NULL, 0) &&
+		    reg == 1 && rat == 0x0c, "NAS serving system includes the first of multiple radio interfaces");
+		check(annibale_qmi_nas_parse_serving(searching, sizeof(searching), &reg, &rat, NULL, NULL, NULL, 0) &&
+		    reg == 2 && rat == 0, "NAS serving system allows searching with no radio interfaces");
+		check(!annibale_qmi_nas_parse_serving(incomplete, sizeof(incomplete), &reg, &rat, NULL, NULL, NULL, 0) &&
+		    reg == 2 && rat == 0, "NAS serving system rejects an incomplete array before changing state");
+	}
 	/* UIM GET_CARD_STATUS TLV 0x10 (4 x uint16 indices + num_slots at [8]) & DMS operating mode */
 	{
 		bool annibale_qmi_uim_parse_card_status(const uint8_t *tlvs, size_t tlvs_len, uint8_t *card_state, uint8_t *app_state);
