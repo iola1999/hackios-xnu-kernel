@@ -10,6 +10,102 @@
  * Included by bsd/dev/annibale/annibale_modem.c, which polls it every 20 ticks under modem_lock.
  */
 
+#define WDS_RESPONSE_SECONDS 45u
+
+static uint16_t
+modem_wds_receive(uint8_t flags, uint16_t txn, uint16_t message, const uint8_t *tlvs, uint16_t size)
+{
+	uint16_t result, error;
+	uint32_t handle = 0;
+
+	if (modem_bb_arg != 0 || flags != 0x02u || wds_pending_txn == 0 || txn != wds_pending_txn ||
+	    message != wds_pending_message || !svc_qmi_read_result(tlvs, size, &result, &error)) {
+		return 0;
+	}
+	if (result == 0 && message == QMI_WDS_START_NET_IF) {
+		uint16_t len = 0;
+		const uint8_t *value = annibale_qmi_find_tlv(tlvs, size, 0x01, &len);
+
+		if (value == NULL || len != sizeof(handle)) {
+			return 0;
+		}
+		memcpy(&handle, value, sizeof(handle));
+		if (handle == 0) {
+			return 0;
+		}
+	}
+	wds_pending_txn = 0;
+	wds_pending_deadline = 0;
+	if (result != 0) {
+		printf("annibale-modem: WDS response error msg=%#x txn=%u error=%u\n", message, txn, error);
+		return 0;
+	}
+	if (message == QMI_WDS_STOP_NET_IF) {
+		wds_pkt_handle = 0;
+		qmi_slots[SLOT_WDS].queried = false;
+		return message;
+	}
+	if (message == QMI_WDS_GET_RUNTIME_SETTINGS) {
+		return wds_data_wanted ? message : 0;
+	}
+	wds_pkt_handle = handle;
+	qmi_slots[SLOT_WDS].queried = false;
+	return 0;
+}
+
+static void
+modem_wds_poll(void)
+{
+	static const uint8_t start_tlvs[] = { 0x19, 0x01, 0x00, 0x04 };
+	static const uint8_t rt_tlvs[] = { 0x10, 0x04, 0x00, 0x10, 0x23, 0x00, 0x00 };
+	struct qmi_svc_slot *slot = &qmi_slots[SLOT_WDS];
+	uint16_t message;
+	int error;
+
+	if (wds_pending_txn != 0 && wds_pending_message == QMI_WDS_GET_RUNTIME_SETTINGS && !wds_data_wanted) {
+		wds_pending_txn = 0;
+		slot->queried = false;
+	}
+	if (wds_pending_txn != 0) {
+		if (wds_pending_deadline != 0 && mach_absolute_time() >= wds_pending_deadline) {
+			printf("annibale-modem: WDS response timeout msg=%#x txn=%u\n", wds_pending_message, wds_pending_txn);
+			wds_pending_deadline = 0;
+			if (wds_pending_message == QMI_WDS_GET_RUNTIME_SETTINGS) {
+				wds_pending_txn = 0;
+				slot->queried = true;
+			}
+		}
+		return;
+	}
+	if (!slot->online || slot->queried) {
+		return;
+	}
+	if (!wds_data_wanted) {
+		uint8_t stop_tlv[7] = { 0x01, 0x04, 0x00 };
+
+		if (wds_pkt_handle == 0) {
+			return;
+		}
+		memcpy(stop_tlv + 3, &wds_pkt_handle, sizeof(wds_pkt_handle));
+		message = QMI_WDS_STOP_NET_IF;
+		error = modem_qmi_send(SLOT_WDS, message, stop_tlv, sizeof(stop_tlv));
+	} else if (modem_status.reg_state != 1) {
+		return;
+	} else if (wds_pkt_handle == 0) {
+		message = QMI_WDS_START_NET_IF;
+		error = modem_qmi_send(SLOT_WDS, message, start_tlvs, sizeof(start_tlvs));
+	} else {
+		message = QMI_WDS_GET_RUNTIME_SETTINGS;
+		error = modem_qmi_send(SLOT_WDS, message, rt_tlvs, sizeof(rt_tlvs));
+	}
+	if (error == 0) {
+		slot->queried = true;
+		wds_pending_message = message;
+		wds_pending_txn = slot->next_txn;
+		clock_interval_to_deadline(WDS_RESPONSE_SECONDS, NSEC_PER_SEC, &wds_pending_deadline);
+	}
+}
+
 static void
 modem_qmi_poll_services(void)
 {
@@ -38,16 +134,7 @@ modem_qmi_poll_services(void)
 		qmi_slots[SLOT_NAS].queried = true;
 		modem_qmi_send(SLOT_NAS, QMI_NAS_GET_SIG_INFO, NULL, 0);
 	}
-	if (qmi_slots[SLOT_WDS].online && !qmi_slots[SLOT_WDS].queried &&
-	    modem_status.reg_state == 1 && wds_data_wanted) {
-		static const uint8_t start_tlvs[] = { 0x19, 0x01, 0x00, 0x04 };
-		static const uint8_t rt_tlvs[] = { 0x10, 0x04, 0x00, 0x10, 0x23, 0x00, 0x00 };
-
-		if (modem_qmi_send(SLOT_WDS, QMI_WDS_START_NET_IF, start_tlvs, sizeof(start_tlvs)) == 0) {
-			qmi_slots[SLOT_WDS].queried = true;
-			modem_qmi_send(SLOT_WDS, QMI_WDS_GET_RUNTIME_SETTINGS, rt_tlvs, sizeof(rt_tlvs));
-		}
-	}
+	modem_wds_poll();
 	if (qmi_slots[SLOT_WMS].online && !qmi_slots[SLOT_WMS].queried) {
 		static const uint8_t wms_tlvs[] = { 0x10, 0x01, 0x00, 0x01 };
 		if (modem_qmi_send(SLOT_WMS, QMI_WMS_EVENT_REPORT, wms_tlvs, sizeof(wms_tlvs)) == 0) {

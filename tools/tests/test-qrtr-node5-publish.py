@@ -120,6 +120,25 @@ int main(void) {
     annibale_qrtr_input(pkt, sizeof(pkt));
     assert(node5_lookup_hits == 1u && node5_lookup_end == 1u);
 
+    uint32_t node, port;
+    h.type = QRTR_NEW_SERVER;
+    h.from_port = QRTR_CONTROL;
+    c = (struct qrtr_control){ .command = QRTR_NEW_SERVER, .words = { 0x2bu, 2u | (20u << 8), 5u, 5u } };
+    qrtr_control(&h, &c);
+    assert(annibale_qrtr_mpss_server_find(0x2bu, &node, &port) == 0);
+
+    h.from_node = 0;
+    c.words[1] = 2u | (18u << 8);
+    c.words[2] = 0;
+    c.words[3] = 4;
+    qrtr_control(&h, &c);
+    assert(annibale_qrtr_mpss_server_find(0x2bu, &node, &port) == 1 && node == 0 && port == 4);
+
+    h.type = QRTR_BYE;
+    c.command = QRTR_BYE;
+    qrtr_control(&h, &c);
+    assert(annibale_qrtr_mpss_server_find(0x2bu, &node, &port) == 0);
+
     puts("QRTR node 5 local service publish (before/after attach) and lookup: PASS");
     return 0;
 }

@@ -34,8 +34,7 @@
 
 extern "C" {
 #include "../../bsd/sys/annibale_qrtr.h"
-/* bsd/dev/annibale/annibale_qrtr.c: the node and port of the first announced server of `service`; 1, or 0 if there is none. */
-int annibale_qrtr_server_find(uint32_t service, uint32_t *node, uint32_t *port);
+int annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port);
 void annibale_bb_start(void);
 void annibale_bb_poll(void);
 int annibale_bb_pending(void);
@@ -169,7 +168,7 @@ static int
 bb_find_server(void *context, uint32_t service, uint32_t *node, uint32_t *port)
 {
 	(void)context;
-	return annibale_qrtr_server_find(service, node, port);
+	return annibale_qrtr_mpss_server_find(service, node, port);
 }
 
 static void
@@ -290,7 +289,7 @@ bb_check_servers(void)
 		struct bbq_result r;
 
 		if (c->state != BBQ_OPEN || c->private_service ||
-		    (annibale_qrtr_server_find(c->service, &node, &port) && node == c->node && port == c->port)) {
+		    (annibale_qrtr_mpss_server_find(c->service, &node, &port) && node == c->node && port == c->port)) {
 			continue;
 		}
 		service = c->service;

@@ -941,6 +941,9 @@ modem_worker_glink_tick(unsigned tick, bool *smp2p_seen, uint32_t *smp2p_val, ui
 			*smp2p_flags = sf;
 		}
 	}
+	if (mpss_crashed) {
+		return;
+	}
 	if (!mpss_glink.ready) {
 		(void)mpss_glink_locate_queues();
 	}

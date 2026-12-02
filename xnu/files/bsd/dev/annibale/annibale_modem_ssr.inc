@@ -50,6 +50,7 @@ modem_ssr_forget_clients(void)
 	dms_retry_count = 0;
 	dms_retry_at_tick = 0;
 	wds_pkt_handle = 0;
+	wds_pending_txn = 0;
 	modem_status.state = MODEM_STATE_OFF;
 	modem_status.sim_state = modem_status.reg_state = modem_status.signal_bars = modem_status.call_state = 0;
 	modem_status.rsrp_dbm = -140;

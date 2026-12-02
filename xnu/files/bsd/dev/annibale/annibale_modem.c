@@ -12,6 +12,7 @@
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
+#include <mach/mach_time.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <miscfs/devfs/devfs.h>
@@ -317,6 +318,8 @@ static struct annibale_modem_status modem_status = {
 };
 
 static uint32_t wds_pkt_handle;
+static uint16_t wds_pending_txn, wds_pending_message;
+static uint64_t wds_pending_deadline;
 static bool wds_data_wanted = true;
 static uint8_t dms_retry_count;
 static uint32_t modem_tick, dms_retry_at_tick, loc_stop_tick;
@@ -696,8 +699,6 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 	uint16_t txn_id, msg_id, tlv_len;
 	const uint8_t *tlvs;
 
-	(void)from_node;
-	(void)from_port;
 	if (slot_idx >= SLOT_COUNT || size < 7) {
 		return;
 	}
@@ -770,22 +771,23 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 			}
 		}
 		break;
-	case SLOT_WDS:
-		if (msg_id == QMI_WDS_START_NET_IF) {
-			uint16_t len = 0;
-			const uint8_t *v = annibale_qmi_find_tlv(tlvs, tlv_len, 0x01, &len);
-			if (v != NULL && len >= 4) {
-				memcpy(&wds_pkt_handle, v, 4);
-			}
-		} else if (msg_id == QMI_WDS_GET_RUNTIME_SETTINGS) {
+	case SLOT_WDS: {
+		if (from_node != qmi_slots[SLOT_WDS].node || from_port != qmi_slots[SLOT_WDS].port) {
+			break;
+		}
+		uint16_t reply = modem_wds_receive(qmi_flags, txn_id, msg_id, tlvs, tlv_len);
+		if (reply != 0) {
 			uint32_t ip = 0, gw = 0, mask = 0, d1 = 0, d2 = 0, mtu = 1500;
-			if (annibale_qmi_wds_parse_runtime(tlvs, tlv_len, &ip, &gw, &mask, &d1, &d2, &mtu)) {
+			bool stopped = reply == QMI_WDS_STOP_NET_IF;
+
+			if (stopped || annibale_qmi_wds_parse_runtime(tlvs, tlv_len, &ip, &gw, &mask, &d1, &d2, &mtu)) {
 				modem_status.ipv4_addr = ip;
 				modem_status.ipv4_gw = gw;
 				modem_status.ipv4_dns1 = d1;
 				modem_status.ipv4_dns2 = d2;
 				modem_status.mtu = mtu;
-				modem_status.state = MODEM_STATE_DATA_CONNECTED;
+				modem_status.state = !stopped ? MODEM_STATE_DATA_CONNECTED :
+				    modem_status.reg_state == 1 ? MODEM_STATE_REGISTERED : MODEM_STATE_QMI_READY;
 				modem_sync_sysctls();
 				lck_mtx_unlock(&modem_lock);
 				annibale_ipa_configure_v4(ip, gw, mask, d1, d2, mtu);
@@ -793,6 +795,7 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 			}
 		}
 		break;
+	}
 	case SLOT_VOICE:
 		modem_voice_handle_rx(msg_id, tlvs, tlv_len, &modem_status.call_state);
 		break;
@@ -839,11 +842,15 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 
 	(void)svc_version;
 	(void)instance;
-	if (slot_idx >= SLOT_COUNT) {
+	if (slot_idx >= SLOT_COUNT || (slot_idx == SLOT_WDS && node != QRTR_NODE_MPSS)) {
 		return;
 	}
 	lck_mtx_lock(&modem_lock);
 	if (arrived) {
+		if (slot_idx == SLOT_WDS && (qmi_slots[slot_idx].node != node || qmi_slots[slot_idx].port != port)) {
+			wds_pkt_handle = 0;
+			wds_pending_txn = 0;
+		}
 		qmi_slots[slot_idx].node = node;
 		qmi_slots[slot_idx].port = port;
 		qmi_slots[slot_idx].online = true;
@@ -853,6 +860,10 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 		}
 		printf("annibale-modem: QMI service 0x%02x online at node %u port %u\n", service, node, port);
 	} else if (qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port) {
+		if (slot_idx == SLOT_WDS) {
+			wds_pkt_handle = 0;
+			wds_pending_txn = 0;
+		}
 		qmi_slots[slot_idx].online = false;
 		qmi_slots[slot_idx].queried = false;
 	}
@@ -1059,12 +1070,8 @@ modem_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		modem_qmi_poll_services();
 	} else if (strncmp(cmd, "data_down", 9) == 0) {
 		wds_data_wanted = false;
-		if (wds_pkt_handle != 0) {
-			uint8_t tlv[7] = { 0x01, 0x04, 0x00 };
-			memcpy(tlv + 3, &wds_pkt_handle, 4);
-			modem_qmi_send(SLOT_WDS, QMI_WDS_STOP_NET_IF, tlv, sizeof(tlv));
-			wds_pkt_handle = 0;
-		}
+		qmi_slots[SLOT_WDS].queried = false;
+		modem_qmi_poll_services();
 	} else if (strncmp(cmd, "hangup", 6) == 0) {
 		struct annibale_modem_voice_cmd vc = { .action = 3, .call_id = 1 };
 		modem_voice_action(&vc);

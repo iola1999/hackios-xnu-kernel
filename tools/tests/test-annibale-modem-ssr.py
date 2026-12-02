@@ -136,7 +136,8 @@ static struct {{
 }} mpss_glink;
 static volatile uint32_t *smem_base = mock_smem;
 static bool mpss_glink_locate_queues(void) {{ return false; }}
-static void mpss_glink_poll_rx(void) {{ }}
+static unsigned glink_rx_polls;
+static void mpss_glink_poll_rx(void) {{ glink_rx_polls++; }}
 static bool mpss_glink_write_raw(uint16_t c, uint16_t p1, uint32_t p2, const void *d, uint32_t l) {{
     (void)c; (void)p1; (void)p2; (void)d; (void)l; return true;
 }}
@@ -149,6 +150,7 @@ static struct {{ bool queried; }} qmi_slots[SLOT_COUNT];
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
 static uint8_t dms_retry_count;
 static uint32_t dms_retry_at_tick, wds_pkt_handle;
+static uint16_t wds_pending_txn;
 static struct {{
     uint32_t state, sim_state, reg_state, signal_bars, call_state;
     int32_t rsrp_dbm;
@@ -256,9 +258,13 @@ int main(void) {{
     set_theirs(SMP2P_SSR_ACK, 0u, 0x106u);
     modem_worker_glink_tick(4u, &seen, &sv, &sf, &n_open, &r_hello, &is_open, &rcid, &intents);
     assert(!mpss_crashed);
+    mpss_glink.ready = mpss_glink.ipcrtr_open = true;
+    unsigned rx_polls = glink_rx_polls;
     set_theirs(SMP2P_SSR_ACK, 0u, 0x107u);
     modem_worker_glink_tick(8u, &seen, &sv, &sf, &n_open, &r_hello, &is_open, &rcid, &intents);
     assert(mpss_crashed && crash_reason_logs == 1);
+    assert(!n_open && !r_hello && !is_open && !mpss_glink.qrtr_attached && glink_rx_polls == rx_polls);
+    mpss_glink.ready = mpss_glink.ipcrtr_open = false;
     mpss_crashed = false;
     set_theirs(SMP2P_SSR_ACK, SMP2P_FLAG_RESTART_DONE, 0x107u);
     modem_worker_glink_tick(12u, &seen, &sv, &sf, &n_open, &r_hello, &is_open, &rcid, &intents);
@@ -297,7 +303,7 @@ int main(void) {{
     running_state();
     for (unsigned i = 0; i < SLOT_COUNT; i++) qmi_slots[i].queried = true;
     loc_rev_done = loc_reg_sent = loc_reg_ok = loc_probe_started = loc_probe_stopped = true;
-    dms_retry_count = 3; wds_pkt_handle = 9;
+    dms_retry_count = 3; wds_pkt_handle = 9; wds_pending_txn = 13;
     modem_status.state = MODEM_STATE_REGISTERED; modem_status.signal_bars = 3; modem_status.rsrp_dbm = -90;
     strcpy(modem_status.rat, "LTE"); strcpy(modem_status.operator_name, "x");
     rmtfs_callers[1].open = rmtfs_callers[2].open = true;
@@ -317,7 +323,7 @@ int main(void) {{
     assert(!mpss_glink.ready && !mpss_glink.ipcrtr_open && !mpss_crashed && !mpss_offline && mpss_running);
     for (unsigned i = 0; i < SLOT_COUNT; i++) assert(!qmi_slots[i].queried);
     assert(!loc_rev_done && !loc_reg_sent && !loc_reg_ok && !loc_probe_started && !loc_probe_stopped);
-    assert(dms_retry_count == 0 && wds_pkt_handle == 0 && !rmtfs_callers[1].open && !rmtfs_callers[2].open);
+    assert(dms_retry_count == 0 && wds_pkt_handle == 0 && wds_pending_txn == 0 && !rmtfs_callers[1].open && !rmtfs_callers[2].open);
     assert(modem_status.state == MODEM_STATE_OFF && modem_status.signal_bars == 0 && modem_status.rsrp_dbm == -140);
     assert(strcmp(modem_status.rat, "None") == 0 && modem_status.operator_name[0] == 0 && sysctl_syncs > 0);
     assert(mock_tcsr_lock == 0 && mpss_crash_count == 1 && mpss_restart_count == 1);

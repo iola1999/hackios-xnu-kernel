@@ -132,26 +132,20 @@ qrtr_matches(uint32_t service, uint32_t instance, unsigned server)
 	       (instance == 0 || qrtr_servers[server].instance == instance);
 }
 
-/*
- * For the baseband bridge (iokit/Kernel/AnnibaleBaseband.cpp), which forwards QMUX clients without lookups of its own:
- * the node and port of an announced server of `service`, the one on the modem (node 0) first, then the lowest instance.
- * 1, or 0 if none has been announced.
- */
-int annibale_qrtr_server_find(uint32_t service, uint32_t *node, uint32_t *port);
+/* The baseband bridge uses the lowest announced instance of the service on MPSS (node 0). */
+int annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port);
 
 int
-annibale_qrtr_server_find(uint32_t service, uint32_t *node, uint32_t *port)
+annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port)
 {
 	int found = -1;
 
 	lck_mtx_lock(&qrtr_lock);
 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
-		if (!qrtr_servers[i].there || qrtr_servers[i].service != service) {
+		if (!qrtr_servers[i].there || qrtr_servers[i].service != service || qrtr_servers[i].node != 0) {
 			continue;
 		}
-		if (found < 0 || (qrtr_servers[i].node == 0) > (qrtr_servers[found].node == 0) ||
-		    ((qrtr_servers[i].node == 0) == (qrtr_servers[found].node == 0) &&
-		    qrtr_servers[i].instance < qrtr_servers[found].instance)) {
+		if (found < 0 || qrtr_servers[i].instance < qrtr_servers[found].instance) {
 			found = (int)i;
 		}
 	}
