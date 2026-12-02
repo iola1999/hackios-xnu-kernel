@@ -1,0 +1,219 @@
+--- a/core.h
++++ b/core.h
+@@ -624,6 +624,8 @@
+ 		struct completion completed;
+ 		struct completion on_channel;
+ 		struct delayed_work timeout;
++		struct wiphy_work timeout_wk;
++		bool timeout_armed;
+ 		enum ath12k_scan_state state;
+ 		bool is_roc;
+ 		int roc_freq;
+--- a/mac.h
++++ b/mac.h
+@@ -163,6 +163,7 @@
+ 
+ void __ath12k_mac_scan_finish(struct ath12k *ar);
+ void ath12k_mac_scan_finish(struct ath12k *ar);
++void ath12k_mac_scan_timeout_cancel(struct ath12k *ar);
+ 
+ struct ath12k_link_vif *ath12k_mac_get_arvif(struct ath12k *ar, u32 vdev_id);
+ struct ath12k_link_vif *ath12k_mac_get_arvif_by_vdev_id(struct ath12k_base *ab,
+--- a/core.c
++++ b/core.c
+@@ -1435,7 +1435,7 @@
+ 
+ 	ath12k_mac_scan_finish(ar);
+ 	ath12k_mac_peer_cleanup_all(ar);
+-	cancel_delayed_work_sync(&ar->scan.timeout);
++	ath12k_mac_scan_timeout_cancel(ar);
+ 	cancel_work_sync(&ar->regd_update_work);
+ 	cancel_work_sync(&ar->regd_channel_update_work);
+ 	cancel_work_sync(&ab->rfkill_work);
+--- a/mac.c
++++ b/mac.c
+@@ -5152,6 +5152,7 @@
+ 			ieee80211_remain_on_channel_expired(hw);
+ 		fallthrough;
+ 	case ATH12K_SCAN_STARTING:
++		ar->scan.timeout_armed = false;
+ 		cancel_delayed_work(&ar->scan.timeout);
+ 		complete_all(&ar->scan.completed);
+ 		wiphy_work_queue(ar->ah->hw->wiphy, &ar->scan.vdev_clean_wk);
+@@ -5244,14 +5245,63 @@
+ 	spin_unlock_bh(&ar->data_lock);
+ }
+ 
+-static void ath12k_scan_timeout_work(struct work_struct *work)
+-{
+-	struct ath12k *ar = container_of(work, struct ath12k,
+-					 scan.timeout.work);
+-
+-	wiphy_lock(ath12k_ar_to_hw(ar)->wiphy);
+-	ath12k_scan_abort(ar);
+-	wiphy_unlock(ath12k_ar_to_hw(ar)->wiphy);
++/* This stage must not take wiphy or data_lock: cancellation drains it under wiphy. */
++static void ath12k_scan_timeout_schedule(struct work_struct *work)
++{
++	struct ath12k *ar = container_of(work, struct ath12k, scan.timeout.work);
++
++	wiphy_work_queue(ath12k_ar_to_hw(ar)->wiphy, &ar->scan.timeout_wk);
++}
++
++static void ath12k_scan_timeout_work(struct wiphy *wiphy, struct wiphy_work *work)
++{
++	struct ath12k *ar = container_of(work, struct ath12k, scan.timeout_wk);
++	bool armed;
++
++	lockdep_assert_wiphy(wiphy);
++	spin_lock_bh(&ar->data_lock);
++	armed = ar->scan.timeout_armed;
++	ar->scan.timeout_armed = false;
++	spin_unlock_bh(&ar->data_lock);
++	if (armed)
++		ath12k_scan_abort(ar);
++}
++
++void ath12k_mac_scan_timeout_cancel(struct ath12k *ar)
++{
++	struct wiphy *wiphy = ath12k_ar_to_hw(ar)->wiphy;
++
++	lockdep_assert_wiphy(wiphy);
++	cancel_delayed_work_sync(&ar->scan.timeout);
++	wiphy_work_cancel(wiphy, &ar->scan.timeout_wk);
++	spin_lock_bh(&ar->data_lock);
++	ar->scan.timeout_armed = false;
++	spin_unlock_bh(&ar->data_lock);
++}
++
++static void ath12k_scan_timeout_reset_idle(struct ath12k *ar)
++{
++	bool idle;
++
++	spin_lock_bh(&ar->data_lock);
++	idle = ar->scan.state == ATH12K_SCAN_IDLE;
++	spin_unlock_bh(&ar->data_lock);
++	if (idle)
++		ath12k_mac_scan_timeout_cancel(ar);
++}
++
++static void ath12k_scan_timeout_arm(struct ath12k *ar, unsigned long delay)
++{
++	struct ieee80211_hw *hw = ath12k_ar_to_hw(ar);
++
++	lockdep_assert_wiphy(hw->wiphy);
++	spin_lock_bh(&ar->data_lock);
++	/* Firmware can complete the scan before the submitter arms its timeout. */
++	if (ar->scan.state == ATH12K_SCAN_RUNNING && !completion_done(&ar->scan.completed)) {
++		ar->scan.timeout_armed = true;
++		ieee80211_queue_delayed_work(hw, &ar->scan.timeout, delay);
++	}
++	spin_unlock_bh(&ar->data_lock);
+ }
+ 
+ static void ath12k_mac_scan_send_complete(struct ath12k *ar,
+@@ -5591,6 +5641,8 @@
+ 			return ret;
+ 		}
+ 	}
++
++	ath12k_scan_timeout_reset_idle(ar);
+ 
+ 	spin_lock_bh(&ar->data_lock);
+ 	switch (ar->scan.state) {
+@@ -5670,9 +5722,8 @@
+ 	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "mac scan started");
+ 
+ 	/* Add a margin to account for event/command processing */
+-	ieee80211_queue_delayed_work(ath12k_ar_to_hw(ar), &ar->scan.timeout,
+-				     msecs_to_jiffies(arg->max_scan_time +
+-						      ATH12K_MAC_SCAN_TIMEOUT_MSECS));
++	ath12k_scan_timeout_arm(ar, msecs_to_jiffies(arg->max_scan_time +
++					       ATH12K_MAC_SCAN_TIMEOUT_MSECS));
+ 
+ exit:
+ 	if (arg) {
+@@ -5752,6 +5803,7 @@
+ 
+ 			ar = arvif->ar;
+ 			if (ar->scan.arvif == arvif) {
++				ath12k_mac_scan_timeout_cancel(ar);
+ 				wiphy_work_cancel(hw->wiphy, &ar->scan.vdev_clean_wk);
+ 				spin_lock_bh(&ar->data_lock);
+ 				ar->scan.arvif = NULL;
+@@ -5791,7 +5843,7 @@
+ 
+ 		ath12k_scan_abort(ar);
+ 
+-		cancel_delayed_work_sync(&ar->scan.timeout);
++		ath12k_mac_scan_timeout_cancel(ar);
+ 	}
+ }
+ EXPORT_SYMBOL(ath12k_mac_op_cancel_hw_scan);
+@@ -9813,7 +9865,7 @@
+ 
+ 	clear_bit(ATH12K_FLAG_CAC_RUNNING, &ar->dev_flags);
+ 
+-	cancel_delayed_work_sync(&ar->scan.timeout);
++	ath12k_mac_scan_timeout_cancel(ar);
+ 	wiphy_work_cancel(ath12k_ar_to_hw(ar)->wiphy, &ar->scan.vdev_clean_wk);
+ 	cancel_work_sync(&ar->regd_channel_update_work);
+ 	cancel_work_sync(&ar->regd_update_work);
+@@ -12199,6 +12251,7 @@
+ 
+ 	if (ar->scan.arvif == arvif && ar->scan.state == ATH12K_SCAN_RUNNING) {
+ 		ath12k_scan_abort(ar);
++		ath12k_mac_scan_timeout_cancel(ar);
+ 		ar->scan.arvif = NULL;
+ 	}
+ }
+@@ -13625,7 +13678,7 @@
+ 
+ 	ath12k_scan_abort(ar);
+ 
+-	cancel_delayed_work_sync(&ar->scan.timeout);
++	ath12k_mac_scan_timeout_cancel(ar);
+ 	wiphy_work_flush(hw->wiphy, &ar->scan.vdev_clean_wk);
+ 
+ 	return 0;
+@@ -13695,6 +13748,8 @@
+ 			return ret;
+ 		}
+ 	}
++
++	ath12k_scan_timeout_reset_idle(ar);
+ 
+ 	spin_lock_bh(&ar->data_lock);
+ 
+@@ -13766,8 +13821,7 @@
+ 		return -ETIMEDOUT;
+ 	}
+ 
+-	ieee80211_queue_delayed_work(hw, &ar->scan.timeout,
+-				     msecs_to_jiffies(duration));
++	ath12k_scan_timeout_arm(ar, msecs_to_jiffies(duration));
+ 
+ 	return 0;
+ }
+@@ -14404,6 +14458,11 @@
+ 	struct ieee80211_hw *hw = ah->hw;
+ 	struct ath12k *ar;
+ 	int i;
++
++	wiphy_lock(hw->wiphy);
++	for_each_ar(ah, ar, i)
++		ath12k_mac_scan_timeout_cancel(ar);
++	wiphy_unlock(hw->wiphy);
+ 
+ 	for_each_ar(ah, ar, i) {
+ 		cancel_work_sync(&ar->regd_channel_update_work);
+@@ -14803,7 +14862,8 @@
+ 	init_completion(&ar->completed_11d_scan);
+ 	init_completion(&ar->regd_update_completed);
+ 
+-	INIT_DELAYED_WORK(&ar->scan.timeout, ath12k_scan_timeout_work);
++	INIT_DELAYED_WORK(&ar->scan.timeout, ath12k_scan_timeout_schedule);
++	wiphy_work_init(&ar->scan.timeout_wk, ath12k_scan_timeout_work);
+ 	wiphy_work_init(&ar->scan.vdev_clean_wk, ath12k_scan_vdev_clean_work);
+ 	INIT_WORK(&ar->regd_channel_update_work, ath12k_regd_update_chan_list_work);
+ 	INIT_LIST_HEAD(&ar->regd_channel_update_queue);

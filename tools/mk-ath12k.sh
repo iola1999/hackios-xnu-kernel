@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the driver of the K90's Wi-Fi radio for the xnu-12377 kernel: ath12k, Qualcomm's driver for
-# the WCN7850, as it is in Linux, unmodified, on FreeBSD LinuxKPI and wifi/lx.
+# the WCN7850, on FreeBSD LinuxKPI and wifi/lx.
 # The same three things meet here:
 #
 #   Linux's ath12k        drivers/net/wireless/ath/ath12k of Linux 7.0.14 (BSD-3-Clause-Clear),
@@ -15,7 +15,7 @@
 # stub that says its name and answers 0 (out/stubs.txt). The configuration tables of wifi7/mhi.c
 # are data that wifi7/hw.c points to, and are built.
 #
-# What comes out, in xnu-deps/build/ath12k: src/ath12k/ (the driver's files, untouched),
+# What comes out, in xnu-deps/build/ath12k: src/ath12k/ (with wifi/lx/ath12k/patches applied),
 # freebsd/sys/ (FreeBSD's, patched), out/ath12k.o (for the kernel), out/stubs.txt.
 # The kernel (xnu26/build-macos.sh) links out/ath12k.o when it is there.
 #
@@ -25,11 +25,14 @@ VERSION=7.0.14
 SHA256=de9999b784d2293f00d39c62d8f92a08ab8a54bc4e80ffd250a0c09cb07a0f98
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 B=$ROOT/xnu-deps/build/ath12k
+W=$ROOT/wifi/lx
 ATH=drivers/net/wireless/ath
+ATH_PATCHES=$(shasum -a 256 < "$W/ath12k/patches/0001-serialize-scan-timeout.patch" | cut -d' ' -f1)
+ATH_RELEASE="$VERSION $SHA256 $ATH_PATCHES"
 mkdir -p "$B"
 cd "$B"
 
-if [ "$(cat src/.release 2>/dev/null)" != "$VERSION $SHA256" ]; then
+if [ "$(cat src/.release 2>/dev/null)" != "$ATH_RELEASE" ]; then
 	[ -f linux-$VERSION.tar.xz ] || curl -sL --fail -o linux-$VERSION.tar.xz \
 		https://cdn.kernel.org/pub/linux/kernel/v${VERSION%%.*}.x/linux-$VERSION.tar.xz
 	echo "$SHA256  linux-$VERSION.tar.xz" | shasum -a 256 -c --quiet
@@ -42,11 +45,11 @@ if [ "$(cat src/.release 2>/dev/null)" != "$VERSION $SHA256" ]; then
 	done
 	mkdir src
 	mv unpacked/$ATH/ath12k src/ath12k
+	patch -s --fuzz=0 --no-backup-if-mismatch -d src/ath12k -p1 < "$W/ath12k/patches/0001-serialize-scan-timeout.patch"
 	rm -rf unpacked
-	echo "$VERSION $SHA256" > src/.release
+	echo "$ATH_RELEASE" > src/.release
 fi
 [ "$1" = fetch ] && { echo "mk-ath12k.sh: ath12k of Linux $VERSION: $B/src/ath12k"; exit 0; }
-W=$ROOT/wifi/lx
 
 # --- FreeBSD's LinuxKPI and the kernel headers under it, with our patches on top
 FREEBSD=15.1

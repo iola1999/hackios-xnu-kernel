@@ -1,0 +1,2 @@
+# Unified diff context starts with a space and retains source tabs and blank lines.
+*.patch whitespace=-space-before-tab,-blank-at-eol
