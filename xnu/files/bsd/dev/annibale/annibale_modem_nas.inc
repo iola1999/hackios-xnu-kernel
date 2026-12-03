@@ -62,7 +62,7 @@ static void
 modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
     uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len)
 {
-	const struct qmi_svc_slot *slot = &qmi_slots[SLOT_NAS];
+	struct qmi_svc_slot *slot = &qmi_slots[SLOT_NAS];
 	if (!slot->online || node != slot->node || port != slot->port) {
 		return;
 	}
@@ -86,6 +86,10 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 		uint16_t mcc = 0, mnc = 0;
 		if (annibale_qmi_nas_parse_serving(tlvs, tlv_len, &reg, &rat, &mcc, &mnc,
 		    modem_status.operator_name, sizeof(modem_status.operator_name))) {
+			/* Recovery still needs a matching reply after an indication supersedes its query. */
+			if (!response && wds_refresh == WDS_REFRESH_NAS && node == QRTR_NODE_MPSS && nas_serving_txn != 0) {
+				slot->queried = false;
+			}
 			/* A valid indication supersedes any query sent before it. */
 			nas_serving_txn = 0;
 			modem_nas_set_registration(reg);

@@ -264,10 +264,30 @@ static void check_uim_loss(bool runtime_in_flight)
     modem_nas_receive(0, 5, 2, before_card_txn, QMI_NAS_GET_SERVING_SYSTEM, registered, sizeof(registered));
     modem_wds_poll();
     assert(nas_serving_txn == fresh_txn && sent_count == previous);
+
+    const uint8_t *indication = registered + 7;
+    uint16_t indication_size = sizeof(registered) - 7;
+    modem_nas_receive(0, 99, 4, 0, QMI_NAS_GET_SERVING_SYSTEM, indication, indication_size);
+    modem_nas_receive(0, 5, 4, 0, QMI_NAS_GET_SERVING_SYSTEM, indication, indication_size - 1);
+    assert(nas_serving_txn == fresh_txn && qmi_slots[SLOT_NAS].queried);
+    modem_nas_receive(0, 5, 4, 0, QMI_NAS_GET_SERVING_SYSTEM, indication, indication_size);
+    assert(nas_serving_txn == 0 && wds_refresh == WDS_REFRESH_NAS && modem_status.reg_state == 1);
     modem_nas_receive(0, 5, 2, fresh_txn, QMI_NAS_GET_SERVING_SYSTEM, registered, sizeof(registered));
+    unsigned queries = nas_count;
+    modem_qmi_poll_services();
+    uint16_t replacement_txn = nas_serving_txn;
+    assert(nas_count == queries + 2 && replacement_txn != 0 && replacement_txn != fresh_txn);
+    assert(wds_refresh == WDS_REFRESH_NAS && sent_count == previous);
+    modem_nas_receive(0, 5, 2, fresh_txn, QMI_NAS_GET_SERVING_SYSTEM, registered, sizeof(registered));
+    assert(nas_serving_txn == replacement_txn && wds_refresh == WDS_REFRESH_NAS);
+    modem_nas_receive(0, 5, 2, replacement_txn, QMI_NAS_GET_SERVING_SYSTEM, registered, sizeof(registered));
     modem_wds_poll();
     assert(sent_count == previous + 1);
     assert(sent[previous] == (runtime_in_flight ? QMI_WDS_GET_RUNTIME_SETTINGS : QMI_WDS_START_NET_IF));
+    assert(wds_refresh == WDS_REFRESH_NONE && qmi_slots[SLOT_NAS].queried);
+    modem_qmi_send(SLOT_NAS, QMI_NAS_GET_SERVING_SYSTEM, NULL, 0);
+    modem_nas_receive(0, 5, 4, 0, QMI_NAS_GET_SERVING_SYSTEM, indication, indication_size);
+    assert(nas_serving_txn == 0 && qmi_slots[SLOT_NAS].queried);
     if (runtime_in_flight) {
         uint16_t fresh_wds_txn = wds_pending_txn;
         assert(fresh_wds_txn != stale_txn);
