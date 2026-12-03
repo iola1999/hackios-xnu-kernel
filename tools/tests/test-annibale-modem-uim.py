@@ -238,6 +238,35 @@ int main(void) {
     assert(modem_uim_query_status() == 0);
     deliver_slot_event(0, 10, 2, 0x2f, msg1, sizeof(msg1));
     assert(modem_status.sim_state == 2);
+
+    modem_bb_arg = 0;
+    assert(modem_uim_query_status() == 0);
+    txn = modem_uim_extended_txn;
+    deliver_slot_event(0, 10, 4, 0x32, msg2, sizeof(msg2) - 1);
+    assert(modem_uim_extended_txn == txn);
+    deliver_slot_event(0, 10, 4, 0x48, msg3 + 7, sizeof(msg3) - 8);
+    assert(modem_uim_extended_txn == txn);
+    uint8_t duplicate_phys[2 * (sizeof(msg3) - 7)];
+    memcpy(duplicate_phys, msg3 + 7, sizeof(msg3) - 7);
+    memcpy(duplicate_phys + sizeof(msg3) - 7, msg3 + 7, sizeof(msg3) - 7);
+    deliver_slot_event(0, 10, 4, 0x48, duplicate_phys, sizeof(duplicate_phys));
+    assert(modem_uim_extended_txn == txn);
+    modem_status.sim_state = 99;
+    deliver_slot_event(0, 10, 2, 0x2f, msg1, sizeof(msg1));
+    assert(modem_status.sim_state == 2 && modem_uim_extended_txn == 0);
+
+    assert(modem_uim_query_status() == 0);
+    txn = modem_uim_extended_txn;
+    deliver_slot_event(0, 10, 4, 0x32, msg2, sizeof(msg2));
+    assert(!modem_uim_extended_txn && modem_status.sim_state == 1);
+    modem_uim_handle_rx(2, 0x2f, msg1, sizeof(msg1), &modem_status.sim_state, txn, true);
+    assert(modem_status.sim_state == 1);
+
+    assert(modem_uim_query_status() == 0);
+    txn = modem_uim_extended_txn;
+    const unsigned before = status_queries;
+    deliver_slot_event(0, 10, 4, 0x48, msg3 + 7, sizeof(msg3) - 7);
+    assert(status_queries == before + 1 && modem_uim_extended_txn != 0 && modem_uim_extended_txn != txn);
     printf("PASS: annibale_modem_uim multi-slot 0x002e/0x002f/0x0032/0x0047 (ASan+UBSan)\n");
     return 0;
 }

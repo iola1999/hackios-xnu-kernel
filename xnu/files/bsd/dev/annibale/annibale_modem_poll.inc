@@ -73,6 +73,10 @@ modem_wds_poll(void)
 	uint16_t message;
 	int error;
 
+	/* The standalone WDS client stays silent in the boot-selected diagnostic. */
+	if (modem_no_wds_arg == 1) {
+		return;
+	}
 	if (wds_pending_txn != 0 && wds_pending_message == QMI_WDS_GET_RUNTIME_SETTINGS && !wds_data_wanted) {
 		wds_pending_txn = 0;
 		slot->queried = false;

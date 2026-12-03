@@ -315,6 +315,98 @@ def check_node_order():
     assert node > bb.rfind("bb_publish(") > 0 and "if (made == wanted)" in bb[:node]
 
 
+def check_start_channel(tmp):
+    bridge = (IOKIT / "AnnibaleBaseband.cpp").read_text()
+    helpers = bridge[bridge.index("static void\nbb_copy_reference"):bridge.index("static void\nbb_finish_read")]
+    clients = (IOKIT / "AnnibaleBasebandClients.inc").read_text()
+    dispatch = clients[clients.index("IOReturn\nAppleBasebandPCIUserClient::externalMethod"):].split("\n}\n", 1)[0] + "\n}\n"
+    source = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include "annibale_bb_board.h"
+using IOReturn = int;
+using io_user_reference_t = uint64_t;
+constexpr unsigned kOSAsyncRef64Count = 8;
+using OSAsyncReference64 = io_user_reference_t[kOSAsyncRef64Count];
+constexpr uint64_t MACH_PORT_NULL = 0;
+constexpr IOReturn kIOReturnSuccess = 0, kIOReturnBadArgument = 1,
+    kIOReturnExclusiveAccess = 2, kIOReturnUnsupported = 3;
+struct IOExternalMethodArguments {
+    uint64_t asyncWakePort;
+    io_user_reference_t *asyncReference;
+    uint32_t asyncReferenceCount;
+    uint32_t scalarInputCount, scalarOutputCount;
+    uint64_t *scalarInput, *scalarOutput;
+};
+struct IOExternalMethodDispatch {};
+struct OSObject {};
+struct bb_channel { void *owner; unsigned opens; };
+static bb_channel bb_ch[1];
+static uint64_t bb_images;
+static int bb_lock;
+static void IOLockLock(int) {}
+static void IOLockUnlock(int) {}
+static void IOLog(const char *, ...) {}
+static void bb_cancel_reads(uint32_t, void *, bool) {}
+static uint64_t expected[3];
+static unsigned sends, releases;
+static bool owned, fail_send;
+struct AnnibaleBBAsync {
+    static IOReturn send(OSAsyncReference64 copy, IOReturn result, io_user_reference_t *, uint32_t count) {
+        assert(owned && result == kIOReturnSuccess && count == 0);
+        assert(memcmp(copy, expected, sizeof(expected)) == 0);
+        for (unsigned i = 3; i < kOSAsyncRef64Count; i++) assert(copy[i] == 0);
+        ++sends;
+        return fail_send ? kIOReturnUnsupported : kIOReturnSuccess;
+    }
+};
+class AppleBasebandPCIUserClient {
+    uint32_t fChannel = 0;
+    void closeChannel() {}
+    IOReturn write(IOExternalMethodArguments *) { return 0; }
+    IOReturn read(IOExternalMethodArguments *) { return 0; }
+    IOReturn readRegister(IOExternalMethodArguments *) { return 0; }
+    static IOReturn releaseAsyncReference64(OSAsyncReference64 ref) {
+        assert(owned && sends == releases + 1 && memcmp(ref, expected, sizeof(expected)) == 0);
+        owned = false;
+        ++releases;
+        return kIOReturnSuccess;
+    }
+public:
+    IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *, OSObject *, void *);
+};
+''' + helpers + dispatch + r'''
+int main() {
+    AppleBasebandPCIUserClient client;
+    IOExternalMethodArguments args{};
+    const auto call = [&] { return client.externalMethod(BBB_IF_START_CHANNEL, &args, nullptr, nullptr, nullptr); };
+    assert(call() == kIOReturnSuccess && sends == 0 && releases == 0);
+    uint64_t direction = 0;
+    args.scalarInputCount = 1;
+    args.scalarInput = &direction;
+    for (; direction < 2; direction++) {
+        fail_send = direction == 1;
+        uint64_t ref[] = {0x201, 42, 100 + direction};
+        memcpy(expected, ref, sizeof(ref));
+        args.asyncWakePort = 0x200;
+        args.asyncReference = ref;
+        args.asyncReferenceCount = 3;
+        owned = true;
+        assert(call() == kIOReturnSuccess);
+        assert(!owned && sends == direction + 1 && releases == sends);
+    }
+}
+'''
+    src = Path(tmp) / "start-channel.cpp"
+    exe = Path(tmp) / "start-channel"
+    src.write_text(source)
+    subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                    "-I", str(DEV), str(src), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+    print("bb selector 7 wake-port ownership: PASS")
+
+
 def main():
     check_node_order()
     with tempfile.TemporaryDirectory() as tmp:
@@ -326,6 +418,7 @@ def main():
                    "-fsanitize=address,undefined", "-I", str(DEV), str(src), "-o", str(exe)]
             subprocess.run(cmd, check=True)
             subprocess.run([str(exe)], check=True)
+        check_start_channel(tmp)
     return 0
 
 

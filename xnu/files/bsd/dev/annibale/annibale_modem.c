@@ -248,7 +248,7 @@ static LCK_MTX_DECLARE(modem_lock, &modem_lck_grp);
 static LCK_MTX_DECLARE(mpss_glink_lock, &modem_lck_grp);
 
 static bool modem_inited;
-static uint32_t modem_boot_arg;
+static uint32_t modem_boot_arg, modem_no_wds_arg;
 /* bb=1: CommCenter's baseband manager talks QMI to the modem through the bridge (iokit/Kernel/AnnibaleBaseband.cpp);
  * the kernel's own UIM, DMS, NAS, WDS and WMS clients then only look their servers up, and DMS only reads the
  * operating mode (annibale_modem_poll.inc). */
@@ -832,7 +832,7 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 			return;
 		}
 		if (arrived || selected) {
-			nas_serving_txn = 0;
+			modem_nas_forget_endpoint();
 		}
 	}
 	if (slot_idx == SLOT_UIM && (arrived || qmi_slots[slot_idx].port == port)) {
@@ -1139,6 +1139,7 @@ annibale_modem_init(void)
 	}
 	modem_inited = true;
 	PE_parse_boot_argn("modem", &modem_boot_arg, sizeof(modem_boot_arg));
+	PE_parse_boot_argn("modem_no_wds", &modem_no_wds_arg, sizeof(modem_no_wds_arg));
 	PE_parse_boot_argn("modem_uim_extended", &modem_uim_extended_arg, sizeof(modem_uim_extended_arg));
 	PE_parse_boot_argn("bb", &modem_bb_arg, sizeof(modem_bb_arg));
 

@@ -148,6 +148,23 @@ modem_uim_parse_phys_slots(const uint8_t *sv, uint16_t slen)
 	return off == slen;
 }
 
+/* Validate the physical indication before letting it supersede a card response. */
+static bool
+modem_uim_phys_indication_tlvs(const uint8_t *tlvs, uint16_t len)
+{
+	bool seen = false;
+	while (len >= 3u) {
+		uint16_t n = tlvs[1] | ((uint16_t)tlvs[2] << 8);
+		if (n > len - 3u || (tlvs[0] == 0x10u && seen)) {
+			return false;
+		}
+		seen |= tlvs[0] == 0x10u;
+		len -= 3u + n;
+		tlvs += 3u + n;
+	}
+	return len == 0 && seen;
+}
+
 static void
 modem_uim_report_slot_flags(uint16_t msg_id, const char *name, const uint8_t *val, uint16_t len,
     uint8_t max_slots, const char *zero, const char *one)
@@ -241,14 +258,11 @@ modem_uim_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uin
 	if (diagnostic && !current_endpoint) {
 		return false;
 	}
-	if (diagnostic && !physical) {
-		if (indication) {
-			modem_uim_extended_txn = 0;
-		} else if (modem_uim_extended_txn == 0 || modem_uim_extended_txn != txn) {
+	if (diagnostic && !physical && !indication) {
+		if (modem_uim_extended_txn == 0 || modem_uim_extended_txn != txn) {
 			return false;
-		} else {
-			modem_uim_extended_txn = 0;
 		}
+		modem_uim_extended_txn = 0;
 	}
 	if (!indication && (!svc_qmi_read_result(tlvs, tlv_len, &res, &err) || res != 0)) {
 		printf("annibale-modem: QMI UIM status query 0x%x failed res=%u err=%u\n", msg_id, res, err);
@@ -256,10 +270,14 @@ modem_uim_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uin
 	}
 	const uint8_t *status = annibale_qmi_find_tlv(tlvs, tlv_len, 0x10u, &vlen);
 	if (physical) {
-		if (diagnostic && indication) {
+		if (diagnostic && indication && !modem_uim_phys_indication_tlvs(tlvs, tlv_len)) {
+			return false;
+		}
+		bool parsed = modem_uim_parse_phys_slots(status, vlen);
+		if (diagnostic && indication && parsed) {
 			modem_uim_extended_txn = 0;
 		}
-		return modem_uim_parse_phys_slots(status, vlen) && indication;
+		return parsed && indication;
 	}
 	bool well_formed = modem_uim_report_card_aux(msg_id, indication, tlvs, tlv_len, status, vlen);
 	if (!diagnostic) {
@@ -284,6 +302,9 @@ modem_uim_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uin
 	if (ext != NULL || legacy_ok) {
 		const struct uim_card_layout *layout = ext != NULL ? &extended : &legacy;
 		uint32_t diagnostic_sim = 0;
+		if (indication) {
+			modem_uim_extended_txn = 0;
+		}
 		if (ext != NULL) {
 			printf("annibale-modem: QMI UIM extended status gw_roles=%u 1x_roles=%u\n", layout->ngw, layout->n1x);
 		}

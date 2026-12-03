@@ -155,6 +155,7 @@ static uint16_t wds_pending_txn;
 static struct {{
     uint32_t state, sim_state, reg_state, signal_bars, call_state;
     int32_t rsrp_dbm;
+    uint16_t mcc, mnc;
     uint32_t ipv4_addr, ipv4_gw, ipv4_dns1, ipv4_dns2;
     char rat[16], operator_name[32];
 }} modem_status;
@@ -305,7 +306,9 @@ int main(void) {{
     for (unsigned i = 0; i < SLOT_COUNT; i++) qmi_slots[i].queried = true;
     loc_rev_done = loc_reg_sent = loc_reg_ok = loc_probe_started = loc_probe_stopped = true;
     dms_retry_count = 3; wds_pkt_handle = 9; wds_pending_txn = 13; nas_serving_txn = 14;
-    modem_status.state = MODEM_STATE_REGISTERED; modem_status.signal_bars = 3; modem_status.rsrp_dbm = -90;
+    modem_status.state = MODEM_STATE_REGISTERED; modem_status.reg_state = 1;
+    modem_status.signal_bars = 3; modem_status.rsrp_dbm = -90;
+    modem_status.mcc = 1; modem_status.mnc = 2;
     strcpy(modem_status.rat, "LTE"); strcpy(modem_status.operator_name, "x");
     rmtfs_callers[1].open = rmtfs_callers[2].open = true;
     mock_tcsr_lock = MPSS_SMEM_HWLOCK_OWNER;
@@ -324,7 +327,7 @@ int main(void) {{
     assert(!mpss_glink.ready && !mpss_glink.ipcrtr_open && !mpss_crashed && !mpss_offline && mpss_running);
     for (unsigned i = 0; i < SLOT_COUNT; i++) assert(!qmi_slots[i].queried);
     assert(!loc_rev_done && !loc_reg_sent && !loc_reg_ok && !loc_probe_started && !loc_probe_stopped);
-    assert(nas_serving_txn == 0);
+    assert(nas_serving_txn == 0 && modem_status.reg_state == 0 && !modem_status.mcc && !modem_status.mnc);
     assert(dms_retry_count == 0 && wds_pkt_handle == 0 && wds_pending_txn == 0 && !rmtfs_callers[1].open && !rmtfs_callers[2].open);
     assert(modem_status.state == MODEM_STATE_OFF && modem_status.signal_bars == 0 && modem_status.rsrp_dbm == -140);
     assert(strcmp(modem_status.rat, "None") == 0 && modem_status.operator_name[0] == 0 && sysctl_syncs > 0);

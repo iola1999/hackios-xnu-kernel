@@ -47,7 +47,14 @@ static uint16_t nas_serving_txn, modem_uim_extended_txn, wds_pkt_handle, wds_pen
 static bool modem_lock;
 static void lck_mtx_lock(bool *lock) { assert(!*lock); *lock = true; }
 static void lck_mtx_unlock(bool *lock) { assert(*lock); *lock = false; }
-static void modem_sync_sysctls(void) { assert(modem_lock); }
+static unsigned published_reg;
+static char published_rat[8], published_operator[20];
+static void modem_sync_sysctls(void) {
+    assert(modem_lock);
+    published_reg = modem_status.reg_state;
+    memcpy(published_rat, modem_status.rat, sizeof(published_rat));
+    memcpy(published_operator, modem_status.operator_name, sizeof(published_operator));
+}
 static unsigned sends;
 static int send_error;
 static int qrtr_send(void *client, uint32_t node, uint32_t port, const void *data, size_t size) {
@@ -145,6 +152,36 @@ int main(void) {
     rx(0, 11, 4, 0, 0x24, searching, sizeof(searching) - 1, false);
     rx(0, 11, 2, later, 0x24, success, sizeof(success), false);
     assert(!nas_serving_txn && modem_status.reg_state == 1 && sends == 12);
+
+    /* Registration belongs to the selected NAS endpoint, not the next one. */
+    txn = send_qmi(0x24, 0);
+    advertise(false, 1, 11);
+    advertise(true, 0, 11);
+    assert(modem_status.reg_state == 1 && nas_serving_txn == txn);
+    advertise(false, 0, 11);
+    assert(!nas_serving_txn && !modem_status.reg_state && modem_status.state == MODEM_STATE_QMI_READY);
+    advertise(true, 0, 12);
+    rx(0, 11, 2, txn, 0x24, success, sizeof(success), false);
+    assert(!modem_status.reg_state);
+    txn = send_qmi(0x24, 0);
+    rx(0, 12, 2, txn, 0x24, success, sizeof(success), false);
+    assert(modem_status.state == MODEM_STATE_REGISTERED);
+    searching[3] = 3;
+    rx(0, 12, 4, 0, 0x24, searching, sizeof(searching), false);
+    assert(modem_status.reg_state == 3 && modem_status.state == MODEM_STATE_QMI_READY);
+    const uint8_t named[] = {1, 6, 0, 1, 0, 0, 0, 1, 8, 0x12, 6, 0, 1, 0, 2, 0, 1, 'X'};
+    rx(0, 12, 4, 0, 0x24, named, sizeof(named), false);
+    const uint8_t signal[] = {1, 2, 0, 170, 8};
+    rx(0, 12, 2, 0, 0x20, signal, sizeof(signal), false);
+    assert(published_reg == 1 && !strcmp(published_rat, "LTE") && !strcmp(published_operator, "X"));
+    assert(modem_status.mcc == 1 && modem_status.mnc == 2 && modem_status.rsrp_dbm == -86);
+    advertise(true, 0, 13);
+    assert(!modem_status.reg_state && modem_status.state == MODEM_STATE_QMI_READY);
+    assert(!published_reg && !strcmp(published_rat, "None") && !published_operator[0]);
+    assert(!modem_status.mcc && !modem_status.mnc && !modem_status.signal_bars && modem_status.rsrp_dbm == -140);
+    const uint8_t no_optional[] = {1, 5, 0, 1, 0, 0, 0, 0};
+    rx(0, 13, 4, 0, 0x24, no_optional, sizeof(no_optional), false);
+    assert(published_reg == 1 && !strcmp(published_rat, "None") && !published_operator[0]);
     puts("PASS: production NAS send, endpoint callbacks and receive dispatch");
 }
 '''

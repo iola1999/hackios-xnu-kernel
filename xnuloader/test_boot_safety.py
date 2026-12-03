@@ -403,6 +403,21 @@ class TestStandalonePackager(unittest.TestCase):
                 compress.assert_not_called()
             self.assertFalse(output.parent.exists())
 
+    def test_standalone_rejects_enrollment_before_creating_output(self):
+        module = self.packager()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / 'input'
+            fixture.write_bytes(b'fixture')
+            output = root / 'new-directory' / 'payload.bin'
+            with patch.object(module.subprocess, 'run') as run:
+                for argument in ('modem_enroll', 'modem_enroll=0', 'modem_enroll=1'):
+                    with self.subTest(argument=argument), self.assertRaisesRegex(ValueError, 'modem_enroll'):
+                        module.build_standalone_payload(fixture, fixture, output, boot_image=fixture,
+                                                        cmdline=module.DEFAULT_CMDLINE + ' ' + argument)
+                run.assert_not_called()
+            self.assertFalse(output.parent.exists())
+
     def test_stale_macho_kernel_without_return_quiesce_rejected(self):
         module = self.packager()
         with tempfile.TemporaryDirectory() as directory:

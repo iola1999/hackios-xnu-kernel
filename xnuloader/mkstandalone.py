@@ -124,6 +124,9 @@ def build_standalone_payload(
     if any(arg.split("=", 1)[0] == "rd" for arg in cmdline.split()):
         raise ValueError("cmdline names the RAM disk root with rootdev=md0 alone; rd= makes launchd boot as a restore environment")
 
+    if any(arg.split("=", 1)[0] == "modem_enroll" for arg in cmdline.split()):
+        raise ValueError("standalone cmdline must not contain modem_enroll")
+
     output.parent.mkdir(parents=True, exist_ok=True)
     if lz4_output is None:
         lz4_output = output.with_name(output.name + ".lz4")

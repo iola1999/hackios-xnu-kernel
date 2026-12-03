@@ -29,14 +29,14 @@ enum {
 static struct qmi_svc_slot { bool online, queried; uint16_t next_txn; } qmi_slots[SLOT_COUNT];
 static struct { uint32_t reg_state; } modem_status = { 1 };
 static uint16_t modem_uim_extended_txn;
-static uint32_t modem_uim_extended_arg;
+static uint32_t modem_uim_extended_arg, modem_no_wds_arg;
 static uint32_t modem_bb_arg, wds_pkt_handle, modem_tick, dms_retry_at_tick, loc_stop_tick;
 static uint16_t wds_pending_txn, wds_pending_message;
 static uint64_t wds_pending_deadline, now;
 static bool wds_data_wanted = true, loc_reg_ok, loc_probe_started;
 static const uint8_t loc_start_tlvs[] = { 0 };
 static uint16_t sent[8];
-static unsigned sent_count;
+static unsigned sent_count, nas_count;
 
 #define NSEC_PER_SEC 1000000000u
 static uint64_t mach_absolute_time(void) { return now; }
@@ -49,6 +49,11 @@ static int modem_qmi_send(unsigned slot, uint16_t message, const void *tlvs, uin
 {
     (void)tlvs;
     (void)len;
+    if (slot == SLOT_NAS) {
+        assert(message == QMI_NAS_GET_SERVING_SYSTEM || message == QMI_NAS_GET_SIG_INFO);
+        nas_count++;
+        return 0;
+    }
     assert(slot == SLOT_WDS && sent_count < 8);
     qmi_slots[slot].next_txn++;
     sent[sent_count++] = message;
@@ -133,6 +138,22 @@ int main(void)
     qmi_slots[SLOT_WDS].queried = false;
     modem_qmi_poll_services();
     assert(sent_count == 7);
+
+    /* Boot-selected WDS suppression survives generic polls and data preference changes. */
+    modem_bb_arg = 0;
+    modem_no_wds_arg = 1;
+    qmi_slots[SLOT_NAS].online = true;
+    modem_qmi_poll_services();
+    assert(nas_count == 2 && sent_count == 7 && !wds_pending_txn);
+    wds_pkt_handle = 42;
+    modem_qmi_poll_services();
+    assert(sent_count == 7); /* Runtime settings. */
+    wds_data_wanted = false;
+    qmi_slots[SLOT_WDS].queried = false;
+    qmi_slots[SLOT_NAS].queried = false;
+    modem_qmi_poll_services();
+    assert(nas_count == 4 && sent_count == 7); /* Stop. */
+    puts("PASS: standalone WDS default and boot suppression");
     return 0;
 }
 '''

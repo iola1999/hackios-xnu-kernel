@@ -402,16 +402,14 @@ static int64_t host_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t 
 {ipa_loader_slice}
 {sanitize_fn}
 
-/* Modem init modem=0 harness */
-static uint32_t modem_boot_arg;
-static uint32_t modem_bb_arg, modem_uim_extended_arg;
+static uint32_t modem_boot_arg, modem_bb_arg, modem_uim_extended_arg, modem_no_wds_arg;
 static void annibale_bb_start(void) {{ }}
 static bool modem_inited, worker_started;
 static int modem_cdevsw;
 static bool annibale_platform_is_annibale(void) {{ return true; }}
 static int PE_parse_boot_argn(const char *k, void *out, unsigned sz) {{
-    if (strcmp(k, "modem") == 0 && sz == 4) {{
-        uint32_t z = 0;
+    if ((strcmp(k, "modem") == 0 || strcmp(k, "modem_no_wds") == 0) && sz == 4) {{
+        uint32_t z = strcmp(k, "modem_no_wds") == 0;
         memcpy(out, &z, 4);
         return 1;
     }}
@@ -1169,7 +1167,7 @@ int main(void) {{
 
     /* 3. modem=0 does NOT launch modem_worker_thread. */
     annibale_modem_init();
-    assert(modem_inited && !worker_started);
+    assert(modem_inited && !worker_started && modem_no_wds_arg == 1);
 
     /* 4. SMEM 421 crash reason sanitizes any >=5-digit identifier runs while preserving short error codes. */
     char sanitized[128];

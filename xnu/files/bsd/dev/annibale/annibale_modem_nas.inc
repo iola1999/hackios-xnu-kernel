@@ -36,6 +36,29 @@ modem_nas_serving_tlvs(const uint8_t *tlvs, uint16_t len, bool response)
 }
 
 static void
+modem_nas_set_registration(uint8_t reg)
+{
+	modem_status.reg_state = reg;
+	if (reg == 1 && modem_status.state < MODEM_STATE_REGISTERED) {
+		modem_status.state = MODEM_STATE_REGISTERED;
+	} else if (reg != 1 && modem_status.state == MODEM_STATE_REGISTERED) {
+		modem_status.state = MODEM_STATE_QMI_READY;
+	}
+}
+
+static void
+modem_nas_forget_endpoint(void)
+{
+	nas_serving_txn = 0;
+	modem_nas_set_registration(0);
+	modem_status.mcc = modem_status.mnc = 0;
+	modem_status.operator_name[0] = '\0';
+	strlcpy(modem_status.rat, "None", sizeof(modem_status.rat));
+	modem_status.signal_bars = 0;
+	modem_status.rsrp_dbm = -140;
+}
+
+static void
 modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
     uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len)
 {
@@ -62,16 +85,13 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 		    modem_status.operator_name, sizeof(modem_status.operator_name))) {
 			/* A valid indication supersedes any query sent before it. */
 			nas_serving_txn = 0;
-			modem_status.reg_state = reg;
+			modem_nas_set_registration(reg);
 			if (mcc != 0) {
 				modem_status.mcc = mcc;
 				modem_status.mnc = mnc;
 			}
 			if (rat != 0) {
 				strlcpy(modem_status.rat, modem_rat_to_string(rat), sizeof(modem_status.rat));
-			}
-			if (reg == 1 && modem_status.state < MODEM_STATE_REGISTERED) {
-				modem_status.state = MODEM_STATE_REGISTERED;
 			}
 			printf("annibale-modem: QMI NAS reg=%u rat=%s mcc=%u mnc=%u oper=%s\n",
 			    reg, modem_status.rat, modem_status.mcc, modem_status.mnc, modem_status.operator_name);

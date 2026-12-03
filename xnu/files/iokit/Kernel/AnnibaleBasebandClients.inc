@@ -271,6 +271,12 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 		}
 		return kIOReturnSuccess;
 	case BBB_IF_START_CHANNEL:
+		if (bb_is_async(args)) {
+			bb_reply(args, kIOReturnSuccess, 0);
+			/* Sending copies the wake-port right; this call still owns its reference. */
+			releaseAsyncReference64(args->asyncReference);
+		}
+		return kIOReturnSuccess;
 	case BBB_IF_UNMAP_MEMORY:
 	case BBB_IF_DEREGISTER_TIME_EVENT:
 		if (bb_is_async(args)) {
