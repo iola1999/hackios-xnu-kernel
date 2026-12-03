@@ -1,8 +1,9 @@
 /* Standalone MPSS registration observations. All events are ordered by modem_lock. */
-static uint32_t modem_nas_trace_arg;
+static uint32_t modem_nas_trace_arg, modem_nas_system_info_arg;
 static struct {
-	uint64_t seq, ready;
-	uint16_t card_txn, slots_txn, app;
+	uint64_t seq, ready, serving_ready, system_info_deadline;
+	uint16_t card_txn, slots_txn, app, system_info_txn;
+	bool system_info_attempted;
 	unsigned role;
 	bool have_mapping;
 	uint8_t present_count;
@@ -28,6 +29,8 @@ modem_nas_trace_invalidate(const char *event, bool forget_mapping)
 {
 	nas_trace.role = 0;
 	nas_trace.card_txn = 0;
+	nas_trace.serving_ready = 0;
+	nas_trace.system_info_txn = 0;
 	modem_pin.refresh_txn = 0;
 	if (forget_mapping) {
 		nas_trace.slots_txn = 0;
@@ -60,6 +63,7 @@ modem_nas_trace_sent(unsigned slot, uint16_t message, uint16_t txn, int error)
 		return;
 	}
 	if (slot == SLOT_NAS && message == QMI_NAS_GET_SERVING_SYSTEM) {
+		nas_trace.serving_ready = nas_trace.ready;
 		modem_nas_trace_log("nas-send", endpoint->port, txn, 0);
 	} else if (slot == SLOT_UIM && message == QMI_UIM_GET_CARD_STATUS) {
 		modem_pin_invalidate(false);

@@ -39,6 +39,7 @@ static int modem_uim_query_status(void);
     + section(poll, "static int\nmodem_uim_query_status(", "#define WDS_RESPONSE_SECONDS")
     + "static void modem_wds_refresh_uim(void) { assert(0); }\n"
     + section(poll, "static void\nmodem_uim_apply_status(", "static uint16_t\nmodem_wds_receive(")
+    + section(modem, "/* One standalone diagnostic query", "static void\nmodem_qmi_rx_cb(")
     + rx
     + section(modem, "static void\nmodem_qmi_server_cb(", "static void\nmodem_open_qmi_clients(")
     + section(ssr, "static void\nmodem_ssr_forget_clients(", "static void\nmodem_ssr_handle_crash(")
@@ -60,12 +61,14 @@ preface = r'''
 enum { SLOT_UIM, SLOT_NAS, SLOT_WDS, SLOT_VOICE, SLOT_WMS, SLOT_COUNT, QRTR_NODE_MPSS = 0 };
 ''' + section(modem, "enum annibale_modem_state_enum {", "/* ---- Sysctls") + r'''
 enum { QMI_NAS_GET_SERVING_SYSTEM = 0x24, QMI_NAS_GET_SIGNAL_STRENGTH = 0x20,
-       QMI_NAS_GET_SIG_INFO = 0x4f, QMI_NAS_SIG_INFO_IND = 0x51,
-       QMI_UIM_VERIFY_PIN = 0x26, QMI_UIM_GET_CARD_STATUS = 0x2f, QMI_UIM_GET_SLOTS_STATUS = 0x47, QMI_WMS_RAW_SEND = 0x20 };
+       QMI_NAS_GET_SYSTEM_INFO = 0x4d, QMI_NAS_GET_SIG_INFO = 0x4f, QMI_NAS_SIG_INFO_IND = 0x51,
+       QMI_UIM_VERIFY_PIN = 0x26, QMI_UIM_GET_CONFIGURATION = 0x3a, QMI_UIM_GET_CARD_STATUS = 0x2f, QMI_UIM_GET_SLOTS_STATUS = 0x47, QMI_WMS_RAW_SEND = 0x20 };
 struct qmi_svc_slot { uint32_t node, port; bool online, queried; uint16_t next_txn; void *qrtr_port; };
 static struct qmi_svc_slot qmi_slots[SLOT_COUNT];
 static struct annibale_modem_status modem_status;
-static uint32_t modem_boot_arg, modem_no_wds_arg;
+static uint32_t modem_boot_arg, modem_no_wds_arg, modem_uim_config_arg;
+static bool modem_uim_config_attempted;
+static uint16_t modem_uim_config_txn;
 static bool wds_data_wanted;
 struct proc;
 static uint16_t nas_serving_txn, wds_pending_txn;
@@ -113,7 +116,9 @@ static void modem_sync_sysctls(void) {
     memcpy(published_rat, modem_status.rat, sizeof(published_rat));
     memcpy(published_operator, modem_status.operator_name, sizeof(published_operator));
 }
-static unsigned sends, uim_sends, pin_sends;
+static unsigned sends, uim_sends, pin_sends, config_sends, system_sends;
+static int system_send_error;
+static int config_send_error;
 static int pin_send_error;
 static unsigned effective_uid;
 static unsigned kauth_cred_get(void) { return effective_uid; }
@@ -141,6 +146,17 @@ static int qrtr_send(void *client, uint32_t node, uint32_t port, const void *dat
     const struct qmi_svc_slot *endpoint = &qmi_slots[client == &sends ? SLOT_NAS : SLOT_UIM];
     assert(node == endpoint->node && port == endpoint->port);
     assert(p[0] == 0 && (p[1] | (p[2] << 8)) == endpoint->next_txn);
+    if (p[3] == QMI_NAS_GET_SYSTEM_INFO && client == &sends) {
+        assert(size == 7 && p[4] == 0 && p[5] == 0 && p[6] == 0);
+        system_sends++;
+        return system_send_error;
+    }
+    if (p[3] == QMI_UIM_GET_CONFIGURATION && client == &uim_sends) {
+        const uint8_t mask[] = {0x10, 4, 0, 5, 0, 0, 0};
+        assert(size == 7 + sizeof(mask) && !memcmp(p + 7, mask, sizeof(mask)));
+        config_sends++;
+        return config_send_error;
+    }
     if (p[3] == QMI_UIM_VERIFY_PIN && client == &uim_sends) {
         const uint8_t shape[] = { 1,2,0,0,0, 2,6,0,1,4 };
         assert(size == 21 && memcmp(p + 7, shape, sizeof(shape)) == 0);
@@ -162,7 +178,7 @@ static const uint8_t serving[] = { 1, 6, 0, 1, 0, 0, 0, 1, 8 };
 static const uint8_t success[] = { 2, 4, 0, 0, 0, 0, 0, 1, 6, 0, 1, 0, 0, 0, 1, 8 };
 static void rx(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn, uint16_t msg,
                const uint8_t *tlv, uint16_t len, bool trailing) {
-    uint8_t frame[64] = {0};
+    uint8_t frame[128] = {0};
     size_t n = annibale_qmi_encode_msg(frame, sizeof(frame), flags, txn, msg, tlv, len);
     assert(n && n < sizeof(frame));
     modem_qmi_rx_cb((void *)(uintptr_t)SLOT_NAS, node, port, frame, n + trailing);
@@ -625,12 +641,185 @@ static void test_pin(void)
     puts("PASS: one-shot PIN device authorization, eligibility, ACK correlation, READY and NAS");
 }
 
+static void test_config(void)
+{
+    const uint8_t cfg[] = {2, 4, 0, 0, 0, 0, 0, 0x10, 1, 0, 1, 0x12, 1, 0, 0, 0xb0, 4, 0, 'h', 'i', 'd', 'e'};
+    const uint8_t partial[] = {2, 4, 0, 0, 0, 0, 0, 0x12, 1, 0, 1};
+    const uint8_t malformed[] = {2, 4, 0, 0, 0, 0, 0, 0x10, 1, 0, 0, 0x10, 1, 0, 1};
+    const uint8_t fail[] = {2, 4, 0, 1, 0, 1, 0};
+    const uint8_t odd_flag[] = {2, 4, 0, 0, 0, 0, 0, 0x10, 1, 0, 2};
+    uim_server(true, 43);
+    qmi_slots[SLOT_UIM].queried = true;
+    lck_mtx_lock(&modem_lock);
+    modem_uim_config_poll();
+    assert(!config_sends && !modem_uim_config_txn);
+    modem_uim_config_arg = 1;
+    modem_no_wds_arg = 0;
+    modem_uim_config_poll();
+    assert(!config_sends);
+    modem_no_wds_arg = modem_bb_arg = 1;
+    modem_uim_config_poll();
+    assert(!config_sends);
+    modem_bb_arg = 0;
+    qmi_slots[SLOT_UIM].queried = false;
+    modem_uim_config_poll();
+    assert(!config_sends);
+    lck_mtx_unlock(&modem_lock);
+
+    for (unsigned i = 0; i < 8; i++) {
+        const uint8_t *body = i == 1 ? partial : i == 2 ? malformed : i == 3 ? fail : i == 7 ? odd_flag : cfg;
+        uint16_t size = i == 1 ? sizeof(partial) : i == 2 ? sizeof(malformed) : i == 3 ? sizeof(fail) :
+            i == 7 ? sizeof(odd_flag) : sizeof(cfg);
+        modem_uim_config_attempted = false; /* Independent host boots. */
+        qmi_slots[SLOT_UIM].queried = true;
+        config_send_error = i == 6 ? EIO : 0;
+        lck_mtx_lock(&modem_lock);
+        modem_uim_config_poll();
+        modem_uim_config_poll();
+        lck_mtx_unlock(&modem_lock);
+        assert(config_sends == i + 1 && modem_uim_config_attempted);
+        uint16_t txn = modem_uim_config_txn;
+        if (i == 6) {
+            assert(!txn);
+            continue;
+        }
+        assert(txn);
+        uim_rx(1, 43, 2, txn, 0x3a, body, size, false);
+        uim_rx(0, 44, 2, txn, 0x3a, body, size, false);
+        uim_rx(0, 43, 4, txn, 0x3a, body, size, false);
+        uim_rx(0, 43, 2, txn, 0x3a, body, size, true);
+        uim_rx(0, 43, 2, txn + 1, 0x3a, body, size, false);
+        assert(modem_uim_config_txn == txn);
+        if (i == 4) {
+            uim_server(false, 43);
+            uim_server(true, 43);
+        } else if (i == 5) {
+            modem_ssr_forget_clients();
+        }
+        uim_rx(0, 43, 2, txn, 0x3a, body, size, false);
+        uim_rx(0, 43, 2, txn, 0x3a, body, size, false);
+        assert(!modem_uim_config_txn);
+        qmi_slots[SLOT_UIM].queried = true;
+        lck_mtx_lock(&modem_lock);
+        modem_uim_config_poll();
+        lck_mtx_unlock(&modem_lock);
+        assert(config_sends == i + 1);
+    }
+    puts("PASS: read-only UIM GET_CONFIGURATION, one-shot transport and reply matching");
+}
+
+static void test_system_info(void)
+{
+    const uint8_t searching[] = {2,4,0,0,0,0,0, 1,6,0,2,0,0,0,1,8};
+    const uint8_t notice[] = {1,6,0,2,0,0,0,1,8};
+    const uint8_t classified[83] = {
+        2,4,0,0,0,0,0,
+        [7] = 0x14, [8] = 3, [10] = 2, [11] = 2,
+        [13] = 0x19, [14] = 29,
+        [16] = 1, [17] = 3, [32] = 1, [33] = 2, [34] = 15,
+        [36] = 's', [37] = 'e', [38] = 'c', [39] = 'r', [40] = 'e', [41] = 't',
+        [45] = 0x4a, [46] = 3, [48] = 1, [49] = 3,
+        [51] = 0x4b, [52] = 29, [54] = 1, [55] = 2, [70] = 1, [71] = 2, [72] = 7,
+    };
+    const uint8_t missing[] = {2,4,0,0,0,0,0, 0x4a,3,0,1,1,0};
+    const uint8_t duplicate[] = {2,4,0,0,0,0,0, 0x14,3,0,2,2,0, 0x14,3,0,1,1,0};
+    const uint8_t wrong_size[] = {2,4,0,0,0,0,0, 0x19,1,0,1};
+    const uint8_t denied[] = {2,4,0,1,0,1,0};
+    const uint8_t runt[] = {2,4,0,0,0,0,0, 0x4b,29,0,1,2};
+    const uint8_t invalid_flags[39] = {2,4,0,0,0,0,0, 0x4b,29,0, 2,2, [26] = 0, [27] = 2, [28] = 29};
+    uim_server(true, 43);
+    advertise(true, 0, 17);
+    report_physical();
+    card[26] = 7;
+    card[33] = 2;
+    report_card();
+    assert(nas_trace.ready);
+    modem_nas_system_info_arg = 0;
+    rx(0, 17, 2, send_qmi(0x24,0), 0x24, searching, sizeof(searching), false);
+    assert(!system_sends);
+    modem_nas_system_info_arg = 1;
+    modem_no_wds_arg = 0;
+    rx(0, 17, 2, send_qmi(0x24,0), 0x24, searching, sizeof(searching), false);
+    assert(!system_sends);
+    modem_no_wds_arg = 1;
+
+    uim_rx(0, 43, 4, 0, 0x32, card + 7, sizeof(card) - 17, false);
+    uint16_t early = send_qmi(0x24,0);
+    report_card();
+    assert(nas_trace.ready && !nas_trace.serving_ready);
+    rx(0, 17, 2, early, 0x24, searching, sizeof(searching), false);
+    rx(0, 17, 4, 0, 0x24, notice, sizeof(notice), false);
+    uint16_t previous_interval = send_qmi(0x24,0);
+    uim_rx(0, 43, 4, 0, 0x32, card + 7, sizeof(card) - 17, false);
+    report_card();
+    rx(0, 17, 2, previous_interval, 0x24, searching, sizeof(searching), false);
+    assert(!system_sends);
+
+    card[10] = card[11] = 0xff;
+    card[14] = card[15] = 0;
+    report_card();
+    assert(nas_trace.role == 2);
+    rx(0, 17, 2, send_qmi(0x24,0), 0x24, searching, sizeof(searching), false);
+    assert(!system_sends);
+    card[10] = card[11] = 0;
+    card[14] = card[15] = 0xff;
+
+    for (unsigned i = 0; i < 12; i++) {
+        nas_trace.system_info_attempted = false; /* Independent fixture boots. */
+        advertise(true, 0, 17);
+        report_physical();
+        report_card();
+        assert(nas_trace.ready && nas_trace.role == 1 && !nas_trace.system_info_txn);
+        uint16_t call = send_qmi(0x24,0);
+        rx(0, 18, 2, call, 0x24, searching, sizeof(searching), false);
+        rx(0, 17, 2, call + 1, 0x24, searching, sizeof(searching), false);
+        assert(system_sends == i);
+        system_send_error = i == 11 ? EIO : 0;
+        rx(0, 17, 2, call, 0x24, searching, sizeof(searching), false);
+        assert(system_sends == i + 1 && modem_status.reg_state == 2);
+        uint16_t read = nas_trace.system_info_txn;
+        if (i == 11) {
+            assert(!read);
+            continue;
+        }
+        assert(read);
+        rx(1, 17, 2, read, 0x4d, classified, sizeof(classified), false);
+        rx(0, 18, 2, read, 0x4d, classified, sizeof(classified), false);
+        rx(0, 17, 4, read, 0x4d, classified, sizeof(classified), false);
+        rx(0, 17, 2, read, 0x4d, classified, sizeof(classified), true);
+        rx(0, 17, 2, read + 1, 0x4d, classified, sizeof(classified), false);
+        assert(nas_trace.system_info_txn == read);
+        switch (i) {
+        case 0: rx(0,17,2,read,0x4d,classified,sizeof(classified),false); break;
+        case 1: rx(0,17,2,read,0x4d,missing,sizeof(missing),false); break;
+        case 2: rx(0,17,2,read,0x4d,duplicate,sizeof(duplicate),false); break;
+        case 3: rx(0,17,2,read,0x4d,wrong_size,sizeof(wrong_size),false); break;
+        case 4: rx(0,17,2,read,0x4d,denied,sizeof(denied),false); break;
+        case 5: rx(0,17,2,read,0x4d,runt,sizeof(runt),false); break;
+        case 6: rx(0,17,2,read,0x4d,invalid_flags,sizeof(invalid_flags),false); break;
+        case 7: uim_rx(0,43,4,0,0x32,card+7,sizeof(card)-17,false); break;
+        case 8: advertise(false,0,17); advertise(true,0,17); break;
+        case 9: modem_ssr_forget_clients(); break;
+        case 10: ticks += 241; break;
+        }
+        rx(0,17,2,read,0x4d,classified,sizeof(classified),false);
+        assert(!nas_trace.system_info_txn);
+        report_physical();
+        report_card();
+        rx(0,17,2,send_qmi(0x24,0),0x24,searching,sizeof(searching),false);
+        assert(system_sends == i + 1);
+    }
+    puts("PASS: one-shot NAS System Info, current primary READY and reply correlation");
+}
+
 int main(void) {
     test_nas();
     test_trace();
     puts("PASS: production NAS send, endpoint callbacks, receive dispatch and MPSS trace");
     puts("PIN CASES");
     test_pin();
+    test_config();
+    test_system_info();
 }
 '''
 
@@ -645,6 +834,26 @@ with tempfile.TemporaryDirectory() as directory:
     if result.returncode != 0:
         print(result.stderr, end="")
         result.check_returncode()
+    system = [line.rsplit("rat=", 1)[1] for line in result.stdout.splitlines()
+              if line.startswith("annibale-modem: NAS system info rat=")]
+    assert system == [
+        "LTE service=2 true_service=2 domain=3 reject_domain=2 reject=15",
+        "NR service=1 true_service=3 domain=2 reject_domain=2 reject=7",
+        "LTE service=-1 true_service=-1 domain=-1 reject_domain=-1 reject=-1",
+        "NR service=1 true_service=1 domain=-1 reject_domain=-1 reject=-1",
+        "LTE service=-1 true_service=-1 domain=-1 reject_domain=-1 reject=-1",
+        "NR service=-1 true_service=-1 domain=-1 reject_domain=-1 reject=-1",
+    ]
+    assert sum("event=nas-system-info-response " in line for line in result.stdout.splitlines()) == 3
+    assert sum("event=nas-system-info-invalid " in line for line in result.stdout.splitlines()) == 4
+    assert "secret" not in result.stdout
+    config = [line for line in result.stdout.splitlines() if line.startswith("annibale-modem: UIM config ")]
+    assert config == [
+        "annibale-modem: UIM config automatic=1 halt=0",
+        "annibale-modem: UIM config automatic=missing halt=1",
+        *["annibale-modem: UIM config automatic=unknown halt=unknown"] * 3,
+        "annibale-modem: UIM config automatic=unknown halt=missing",
+    ]
     original_trace = result.stdout.split("PIN CASES", 1)[0]
     registration = [line for line in original_trace.splitlines()
                     if line.startswith("annibale-modem: QMI NAS reg=")]

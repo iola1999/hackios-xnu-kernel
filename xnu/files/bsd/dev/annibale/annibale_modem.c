@@ -164,6 +164,7 @@ extern bool annibale_aoss_send_msg(const char *msg);
 #define QMI_DMS_SET_OPERATING_MODE      0x002eu
 #define QMI_NAS_GET_SIGNAL_STRENGTH     0x0020u
 #define QMI_NAS_GET_SERVING_SYSTEM      0x0024u
+#define QMI_NAS_GET_SYSTEM_INFO         0x004du
 #define QMI_NAS_GET_SIG_INFO            0x004fu
 #define QMI_NAS_SIG_INFO_IND            0x0051u
 #define QMI_WMS_EVENT_REPORT            0x0001u
@@ -175,6 +176,7 @@ extern bool annibale_aoss_send_msg(const char *msg);
 #define QMI_UIM_VERIFY_PIN              0x0026u
 #define QMI_UIM_EVENT_REG               0x002eu
 #define QMI_UIM_GET_CARD_STATUS         0x002fu
+#define QMI_UIM_GET_CONFIGURATION       0x003au
 #define QMI_UIM_GET_SLOTS_STATUS        0x0047u
 
 /* ---- Public ioctl / character device structures for /dev/annibale-modem ----------------------------- */
@@ -251,7 +253,9 @@ static LCK_MTX_DECLARE(modem_lock, &modem_lck_grp);
 static LCK_MTX_DECLARE(mpss_glink_lock, &modem_lck_grp);
 
 static bool modem_inited;
-static uint32_t modem_boot_arg, modem_no_wds_arg;
+static uint32_t modem_boot_arg, modem_no_wds_arg, modem_uim_config_arg;
+static bool modem_uim_config_attempted;
+static uint16_t modem_uim_config_txn;
 /* bb=1: CommCenter's baseband manager talks QMI to the modem through the bridge (iokit/Kernel/AnnibaleBaseband.cpp);
  * the kernel's own UIM, DMS, NAS, WDS and WMS clients then only look their servers up, and DMS only reads the
  * operating mode (annibale_modem_poll.inc). */
@@ -672,6 +676,50 @@ mpss_glink_poll_rx(void)
 #include "annibale_modem_nas.inc"
 #include "annibale_modem_poll.inc"
 
+/* One standalone diagnostic query per boot. The worker and RX hold modem_lock. */
+static void
+modem_uim_config_poll(void)
+{
+	const struct qmi_svc_slot *uim = &qmi_slots[SLOT_UIM];
+	if (modem_uim_config_arg != 1 || modem_boot_arg != 3 || modem_bb_arg != 0 ||
+	    modem_no_wds_arg != 1 || modem_uim_config_attempted || !uim->online ||
+	    !uim->queried || uim->node != QRTR_NODE_MPSS) {
+		return;
+	}
+	/* Automatic Selection and Halt Subscription Publication. */
+	static const uint8_t mask[] = { 0x10, 4, 0, 5, 0, 0, 0 };
+	modem_uim_config_attempted = true;
+	if (modem_qmi_send(SLOT_UIM, QMI_UIM_GET_CONFIGURATION, mask, sizeof(mask)) == 0) {
+		modem_uim_config_txn = uim->next_txn;
+	} else {
+		printf("annibale-modem: UIM config automatic=unknown halt=unknown\n");
+	}
+}
+
+static const char *
+modem_uim_config_flag(const uint8_t *tlvs, uint16_t len, uint8_t type)
+{
+	uint16_t size;
+	const uint8_t *value = annibale_qmi_find_tlv(tlvs, len, type, &size);
+	if (value == NULL) {
+		return "missing";
+	}
+	return size != 1u || value[0] > 1u ? "unknown" : value[0] == 1u ? "1" : "0";
+}
+
+static void
+modem_uim_config_receive(bool current, uint8_t flags, uint16_t txn, const uint8_t *tlvs, uint16_t len)
+{
+	if (!current || flags != 0x02u || modem_uim_config_txn == 0 || modem_uim_config_txn != txn) {
+		return;
+	}
+	modem_uim_config_txn = 0;
+	bool valid = modem_nas_trace_uim_tlvs(tlvs, len, true);
+	printf("annibale-modem: UIM config automatic=%s halt=%s\n",
+	    valid ? modem_uim_config_flag(tlvs, len, 0x10u) : "unknown",
+	    valid ? modem_uim_config_flag(tlvs, len, 0x12u) : "unknown");
+}
+
 static void
 modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const void *data, size_t size)
 {
@@ -698,6 +746,10 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 	case SLOT_UIM: {
 		bool current = qmi_slots[SLOT_UIM].online && from_node == QRTR_NODE_MPSS &&
 		    from_port == qmi_slots[SLOT_UIM].port && (size_t)7 + tlv_len == size;
+		if (msg_id == QMI_UIM_GET_CONFIGURATION) {
+			modem_uim_config_receive(current, qmi_flags, txn_id, tlvs, tlv_len);
+			break;
+		}
 		if (msg_id == QMI_UIM_VERIFY_PIN) {
 			modem_pin_receive(current, qmi_flags, txn_id, tlvs, tlv_len);
 			break;
@@ -834,6 +886,7 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 			modem_uim_status_txn = 0;
 		}
 		if ((arrived && !selected) || (!arrived && selected)) {
+			modem_uim_config_txn = 0;
 			modem_pin_invalidate(true);
 			modem_uim_change_endpoint(qmi_slots[slot_idx].online);
 		}
@@ -994,6 +1047,7 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 		modem_tick = tick;
 		if (is_open && (tick % 20 == 0)) {
 			modem_qmi_poll_services();
+			modem_uim_config_poll();
 		}
 		if (is_open && loc_probe_started && !loc_probe_stopped && tick >= loc_stop_tick &&
 		    modem_qmi_send(SLOT_LOC, QMI_LOC_STOP, loc_stop_tlvs, sizeof(loc_stop_tlvs)) == 0) {
@@ -1035,8 +1089,10 @@ annibale_modem_init(void)
 	modem_inited = true;
 	PE_parse_boot_argn("modem", &modem_boot_arg, sizeof(modem_boot_arg));
 	PE_parse_boot_argn("modem_no_wds", &modem_no_wds_arg, sizeof(modem_no_wds_arg));
+	PE_parse_boot_argn("modem_nas_system_info", &modem_nas_system_info_arg, sizeof(modem_nas_system_info_arg));
 	PE_parse_boot_argn("modem_nas_trace", &modem_nas_trace_arg, sizeof(modem_nas_trace_arg));
 	PE_parse_boot_argn("modem_pin_verify", &modem_pin_verify_arg, sizeof(modem_pin_verify_arg));
+	PE_parse_boot_argn("modem_uim_config", &modem_uim_config_arg, sizeof(modem_uim_config_arg));
 	PE_parse_boot_argn("modem_uim_extended", &modem_uim_extended_arg, sizeof(modem_uim_extended_arg));
 	PE_parse_boot_argn("bb", &modem_bb_arg, sizeof(modem_bb_arg));
 

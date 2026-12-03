@@ -35,6 +35,72 @@ modem_nas_serving_tlvs(const uint8_t *tlvs, uint16_t len, bool response)
 	return len == 0 && serving && (!response || result);
 }
 
+/* Report only selected fields from the same-build LTE and NR System Info aggregates. */
+static void
+modem_nas_system_info_report(unsigned port, uint16_t txn, const uint8_t *tlvs, uint16_t len)
+{
+	static const uint8_t tags[] = { 2u, 0x14u, 0x19u, 0x4au, 0x4bu };
+	static const unsigned sizes[] = { 4u, 3u, 29u, 3u, 29u };
+	unsigned seen = 0;
+	for (unsigned off = 0; off < len;) {
+		if (len - off < 3u) {
+			goto invalid;
+		}
+		unsigned size = tlvs[off + 1u] | ((unsigned)tlvs[off + 2u] << 8);
+		if (size > len - off - 3u) {
+			goto invalid;
+		}
+		for (unsigned i = 0; i < sizeof(tags); i++) {
+			if (tlvs[off] == tags[i]) {
+				if (size != sizes[i] || (seen & (1u << i))) {
+					goto invalid;
+				}
+				seen |= 1u << i;
+				break;
+			}
+		}
+		off += 3u + size;
+	}
+	uint16_t result, error;
+	if (!(seen & 1u) || !svc_qmi_read_result(tlvs, len, &result, &error) || result != 0u || error != 0u) {
+		goto invalid;
+	}
+	modem_nas_trace_log("nas-system-info-response", port, txn, 0);
+	for (unsigned i = 1; i < sizeof(tags); i += 2u) {
+		const uint8_t *service = annibale_qmi_find_tlv(tlvs, len, tags[i], NULL);
+		const uint8_t *system = annibale_qmi_find_tlv(tlvs, len, tags[i + 1u], NULL);
+		/* The common domain pair precedes the reject-valid/domain/cause triplet. A missing field prints -1. */
+		int domain = system != NULL && system[0] == 1u && system[1] <= 4u ? system[1] : -1;
+		bool reject = system != NULL && system[16] == 1u && system[17] <= 4u;
+		printf("annibale-modem: NAS system info rat=%s service=%d true_service=%d domain=%d reject_domain=%d reject=%d\n",
+		    i == 1u ? "LTE" : "NR", service != NULL && service[0] <= 4u ? service[0] : -1,
+		    service != NULL && service[1] <= 4u ? service[1] : -1, domain,
+		    reject ? system[17] : -1, reject ? system[18] : -1);
+	}
+	return;
+
+invalid:
+	modem_nas_trace_log("nas-system-info-invalid", port, txn, 0);
+}
+
+static void
+modem_nas_system_info_submit(unsigned node, unsigned port)
+{
+	if (modem_nas_system_info_arg != 1 || !modem_nas_trace_enabled() ||
+	    modem_no_wds_arg != 1 || node != QRTR_NODE_MPSS || nas_trace.role != 1u ||
+	    nas_trace.ready == 0 || nas_trace.serving_ready != nas_trace.ready || nas_trace.system_info_attempted) {
+		return;
+	}
+	nas_trace.system_info_attempted = true;
+	if (modem_qmi_send(SLOT_NAS, QMI_NAS_GET_SYSTEM_INFO, NULL, 0) == 0) {
+		nas_trace.system_info_txn = qmi_slots[SLOT_NAS].next_txn;
+		clock_interval_to_deadline(30u, NSEC_PER_SEC, &nas_trace.system_info_deadline);
+		modem_nas_trace_log("nas-system-info-send", port, nas_trace.system_info_txn, 0);
+	} else {
+		modem_nas_trace_log("nas-system-info-send-failed", port, 0, 0);
+	}
+}
+
 static void
 modem_nas_set_registration(uint8_t reg)
 {
@@ -64,6 +130,15 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 {
 	struct qmi_svc_slot *slot = &qmi_slots[SLOT_NAS];
 	if (!slot->online || node != slot->node || port != slot->port) {
+		return;
+	}
+	if (msg_id == QMI_NAS_GET_SYSTEM_INFO) {
+		if (flags == 0x02u && txn != 0 && txn == nas_trace.system_info_txn) {
+			nas_trace.system_info_txn = 0;
+			if (mach_absolute_time() < nas_trace.system_info_deadline) {
+				modem_nas_system_info_report(port, txn, tlvs, tlv_len);
+			}
+		}
 		return;
 	}
 	if (msg_id == QMI_NAS_GET_SERVING_SYSTEM) {
@@ -105,6 +180,11 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 				strlcpy(modem_status.rat, modem_rat_to_string(rat), sizeof(modem_status.rat));
 			}
 			printf("annibale-modem: QMI NAS reg=%u rat=%s\n", reg, modem_status.rat);
+			if (reg != 2u) {
+				nas_trace.system_info_txn = 0;
+			} else if (response) {
+				modem_nas_system_info_submit(node, port);
+			}
 		} else if (response) {
 			modem_nas_trace_rx(node, port, txn, "nas-rejected", 0);
 		}

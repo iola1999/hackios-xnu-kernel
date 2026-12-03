@@ -23,7 +23,7 @@ xnu26/build-macos.sh                          # 构建内核
 - loader：`EXTRA_CFLAGS=-DDIRECT_PHONE_PLAT xnuloader/build.sh`，产物是 `xnuloader/loader-phone.efi`。
 - loader 镜像：`xnuloader/mkpayload.py` 封装载荷，`mkxnuimg.py` 把 BootShim、UEFI、载荷和设备树装配成 Android boot 镜像。UEFI 源码在 [hackios-mu-silicium](https://github.com/iola1999/hackios-mu-silicium) 的 `k90-port`，克隆到 `Mu-Silicium/`。完整步骤见顶层 [annibale UEFI 与 loader 镜像构建](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/annibale-uefi-build.md)。
 - 系统盘、Mesa 与打包上机：见顶层 [README](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/README.md)。
-- 独立基带候选已在 K90 验证实体 USIM 的 PIN，并读到 SIM 就绪与 5G 注册。默认关闭的 `modem_nas_trace=1` 用于记录 READY 区间和 NAS 事件。连续区间内的注册与 Apple 用户态接管仍待验收。[内核宿主检查](docs/checks.md) · [顶层 P13 专题](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/2026-12-01-rca-p13-baseband-sahara-sbl.md)
+- 独立基带候选已在 K90 验证实体 USIM 的 PIN，并在同一 `READY` 区间确认 5G 注册。90.01 秒无主动 USB 命令的对照结束后仍为 5G 已注册。默认关闭的 `modem_nas_trace=1` 用于记录 READY 区间和 NAS 事件。更长时间运行、重启后恢复与 Apple 用户态接管仍待验收。[内核宿主检查](docs/checks.md) · [顶层 P13 专题](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/2026-12-01-rca-p13-baseband-sahara-sbl.md)
 
 ## 2. 目录
 

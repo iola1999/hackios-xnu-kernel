@@ -35,7 +35,7 @@ enum {
     QMI_UIM_EVENT_REG = 1, QMI_UIM_GET_SLOTS_STATUS, QMI_UIM_GET_CARD_STATUS,
     QMI_DMS_GET_OPERATING_MODE, QMI_NAS_GET_SERVING_SYSTEM, QMI_NAS_GET_SIG_INFO,
     QMI_WMS_EVENT_REPORT, QMI_LOC_GET_SUPPORTED_MSGS, QMI_LOC_GET_SUPPORTED_FIELDS,
-    QMI_LOC_INFORM_CLIENT_REV, QMI_LOC_START, QMI_NAS_SIG_INFO_IND, QMI_NAS_GET_SIGNAL_STRENGTH
+    QMI_LOC_INFORM_CLIENT_REV, QMI_LOC_START, QMI_NAS_SIG_INFO_IND, QMI_NAS_GET_SIGNAL_STRENGTH, QMI_NAS_GET_SYSTEM_INFO
 };
 static struct qmi_svc_slot { bool online, queried; uint16_t next_txn; uint32_t node, port; } qmi_slots[SLOT_COUNT];
 static struct {
@@ -51,10 +51,24 @@ static void modem_sync_sysctls(void) { assert(modem_lock == 1); sync_count++; }
 static void lck_mtx_lock(unsigned *lock) { assert(*lock == 0); *lock = 1; }
 static void lck_mtx_unlock(unsigned *lock) { assert(*lock == 1); *lock = 0; }
 static void modem_wms_forget_sends(void) { assert(0); }
+static uint32_t modem_nas_system_info_arg;
+static struct {
+    unsigned role;
+    uint64_t ready, serving_ready, system_info_deadline;
+    uint16_t system_info_txn;
+    bool system_info_attempted;
+} nas_trace;
+static bool modem_nas_trace_enabled(void) { return false; }
+static void modem_nas_trace_log(const char *event, unsigned port, unsigned txn, unsigned value)
+{
+    (void)event; (void)port; (void)txn; (void)value;
+    assert(0);
+}
 static void modem_nas_trace_rx(uint32_t node, uint32_t port, uint16_t txn, const char *event, uint8_t reg)
 {
     (void)node; (void)port; (void)txn; (void)event; (void)reg;
 }
+static uint16_t modem_uim_config_txn;
 static void modem_pin_invalidate(bool session) { assert(session); }
 static void modem_nas_trace_service(unsigned slot, bool arrived, uint32_t node, uint32_t port)
 {

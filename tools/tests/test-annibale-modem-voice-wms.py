@@ -77,6 +77,7 @@ static void modem_nas_trace_sent(unsigned slot, uint16_t message, uint16_t txn, 
     (void)slot; (void)message; (void)txn; (void)error;
     assert(modem_lock);
 }
+static uint16_t modem_uim_config_txn;
 static bool modem_nas_trace_enabled(void) { return false; }
 static struct { bool have_mapping; uint16_t card_txn; } nas_trace;
 static void modem_pin_invalidate(bool session) { assert(session && modem_lock); }

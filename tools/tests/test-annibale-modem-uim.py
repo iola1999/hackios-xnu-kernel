@@ -51,7 +51,7 @@ svc_qmi_read_result(const uint8_t *tlvs, uint16_t tlv_len, uint16_t *res, uint16
 
 __UIM_INC__
 
-enum { SLOT_UIM, SLOT_NAS, SLOT_COUNT, QRTR_NODE_MPSS = 0, QMI_UIM_VERIFY_PIN = 0x0026, QMI_UIM_GET_CARD_STATUS = 0x002f };
+enum { SLOT_UIM, SLOT_NAS, SLOT_COUNT, QRTR_NODE_MPSS = 0, QMI_UIM_VERIFY_PIN = 0x0026, QMI_UIM_GET_CONFIGURATION = 0x003a, QMI_UIM_GET_CARD_STATUS = 0x002f };
 static struct { uint32_t node, port; bool queried, online; uint16_t next_txn; } qmi_slots[SLOT_COUNT] = {
     [SLOT_UIM] = { 0, 10, true, true, 0 },
 };
@@ -82,6 +82,12 @@ static void modem_nas_trace_uim_rx(bool current, uint8_t flags, uint16_t msg,
     uint16_t txn, const uint8_t *tlvs, uint16_t len)
 {
     (void)current; (void)flags; (void)msg; (void)txn; (void)tlvs; (void)len;
+}
+
+static void modem_uim_config_receive(bool current, uint8_t flags, uint16_t txn, const uint8_t *tlvs, uint16_t length)
+{
+    (void)current; (void)flags; (void)txn; (void)tlvs; (void)length;
+    assert(0);
 }
 
 static void modem_pin_receive(bool current, uint8_t flags, uint16_t txn, const uint8_t *tlvs, uint16_t length)
