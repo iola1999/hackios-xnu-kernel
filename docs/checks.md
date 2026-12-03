@@ -1,8 +1,7 @@
 # How our own checks lie
 
-Eleven ways a check lies, and one habit against them. Each one cost us a run or a wrong line in the
-README during the work on this port. They are written down because eleven of the twelve look the same:
-**missing information reads as a missing problem.**
+Examples of misleading checks, and one habit against them. Each one cost us a run or a wrong line in the
+README during the work on this port. Missing information can make a check appear to pass.
 
 - **A skip that is not counted.** A `continue` that adds nothing to the total turns "not checked" into
   "checked and matched". Ten AIR declarations were listed as matching after being compared on one case of
@@ -28,6 +27,7 @@ README during the work on this port. They are written down because eleven of the
   measured**: three modules translate thanks to pointer binding, so there could not be a zero there. When
   there is no control, consistency with earlier numbers plays its part -- and it works only if the earlier
   results were written down as numbers, not words.
+- **Send completion versus callback execution.** A kernel send result covers the sending side. In the P13 baseband bridge, verify the IOKit callback and notification task separately before reporting that Apple user space has initialized the transport.
 - **A pair without a control.** "Before and after" without "before and before" answers the wrong question:
   10,835 differing pixels looked like the effect of a patch until two runs of the same build gave 13,738.
 - **Your own tree instead of the subject.** Compare with someone else's tree only from a clean unpack: our

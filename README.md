@@ -13,7 +13,7 @@ xnu26/apply.sh                                # 获取上游源码，应用 xnu2
 xnu26/deps-macos.sh --stage1                  # 依赖源码与 SDK
 xnu26/build-macos.sh exporthdrs installhdrs   # 导出内核头文件
 xnu26/deps-macos.sh --stage2                  # 用内核头文件编译 libfirehose_kernel.a、libpthread_kext.a
-tools/mk-ath12k.sh                            # Wi-Fi 驱动 ath12k，build-macos.sh 发现 out/ath12k.o 时链接进内核
+tools/mk-ath12k.sh                            # 生成 xnu-deps/build/ath12k/out/ath12k.o，供 build-macos.sh 链接
 xnu26/build-macos.sh                          # 构建内核
 ```
 
@@ -23,6 +23,7 @@ xnu26/build-macos.sh                          # 构建内核
 - loader：`EXTRA_CFLAGS=-DDIRECT_PHONE_PLAT xnuloader/build.sh`，产物是 `xnuloader/loader-phone.efi`。
 - loader 镜像：`xnuloader/mkpayload.py` 封装载荷，`mkxnuimg.py` 把 BootShim、UEFI、载荷和设备树装配成 Android boot 镜像。UEFI 源码在 [hackios-mu-silicium](https://github.com/iola1999/hackios-mu-silicium) 的 `k90-port`，克隆到 `Mu-Silicium/`。完整步骤见顶层 [annibale UEFI 与 loader 镜像构建](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/annibale-uefi-build.md)。
 - 系统盘、Mesa 与打包上机：见顶层 [README](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/README.md)。
+- 基带桥可在宿主运行 [bridge 测试](tools/tests/test-annibale-bb-bridge.py)和 [read 测试](tools/tests/test-annibale-bb-read.py)。Apple 用户态接管、Sahara Hello、实体 USIM 的 READY 与同会话入网仍待真机验证，见顶层 [P13 基带分析](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/2026-12-01-rca-p13-baseband-sahara-sbl.md)。
 
 ## 2. 目录
 
