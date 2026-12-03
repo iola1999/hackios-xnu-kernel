@@ -715,8 +715,9 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 	switch (slot_idx) {
 	case SLOT_UIM:
 		if (from_node == qmi_slots[SLOT_UIM].node && from_port == qmi_slots[SLOT_UIM].port &&
-		    modem_uim_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &modem_status.sim_state) && modem_bb_arg == 0) {
-			if (modem_qmi_send(SLOT_UIM, QMI_UIM_GET_CARD_STATUS, NULL, 0) != 0) {
+		    modem_uim_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &modem_status.sim_state, txn_id,
+		    qmi_slots[SLOT_UIM].online && from_node == QRTR_NODE_MPSS && (size_t)7 + tlv_len == size) && modem_bb_arg == 0) {
+			if (modem_uim_query_status() != 0) {
 				qmi_slots[SLOT_UIM].queried = false;
 			}
 		}
@@ -855,6 +856,9 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 		return;
 	}
 	lck_mtx_lock(&modem_lock);
+	if (slot_idx == SLOT_UIM && (arrived || qmi_slots[slot_idx].port == port)) {
+		modem_uim_extended_txn = 0;
+	}
 	if (arrived) {
 		if (slot_idx == SLOT_WDS && (qmi_slots[slot_idx].node != node || qmi_slots[slot_idx].port != port)) {
 			wds_pkt_handle = 0;
@@ -1156,6 +1160,7 @@ annibale_modem_init(void)
 	}
 	modem_inited = true;
 	PE_parse_boot_argn("modem", &modem_boot_arg, sizeof(modem_boot_arg));
+	PE_parse_boot_argn("modem_uim_extended", &modem_uim_extended_arg, sizeof(modem_uim_extended_arg));
 	PE_parse_boot_argn("bb", &modem_bb_arg, sizeof(modem_bb_arg));
 
 	major = cdevsw_add(-1, &modem_cdevsw);

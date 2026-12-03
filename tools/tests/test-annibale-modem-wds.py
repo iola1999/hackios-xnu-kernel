@@ -28,6 +28,8 @@ enum {
 };
 static struct qmi_svc_slot { bool online, queried; uint16_t next_txn; } qmi_slots[SLOT_COUNT];
 static struct { uint32_t reg_state; } modem_status = { 1 };
+static uint16_t modem_uim_extended_txn;
+static uint32_t modem_uim_extended_arg;
 static uint32_t modem_bb_arg, wds_pkt_handle, modem_tick, dms_retry_at_tick, loc_stop_tick;
 static uint16_t wds_pending_txn, wds_pending_message;
 static uint64_t wds_pending_deadline, now;

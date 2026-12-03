@@ -10,6 +10,17 @@
  * Included by bsd/dev/annibale/annibale_modem.c, which polls it every 20 ticks under modem_lock.
  */
 
+static int
+modem_uim_query_status(void)
+{
+	static const uint8_t request[] = {0x10, 1, 0, 1};
+	bool diagnostic = modem_uim_extended_arg == 1;
+	int error = modem_qmi_send(SLOT_UIM, QMI_UIM_GET_CARD_STATUS, diagnostic ? request : NULL,
+	    diagnostic ? sizeof(request) : 0);
+	modem_uim_extended_txn = diagnostic && error == 0 ? qmi_slots[SLOT_UIM].next_txn : 0;
+	return error;
+}
+
 #define WDS_RESPONSE_SECONDS 45u
 
 static uint16_t
@@ -120,7 +131,7 @@ modem_qmi_poll_services(void)
 		static const uint8_t uim_ev_tlvs[] = { 0x01, 0x04, 0x00, 0x11, 0x00, 0x00, 0x00 };
 		(void)modem_qmi_send(SLOT_UIM, QMI_UIM_EVENT_REG, uim_ev_tlvs, sizeof(uim_ev_tlvs));
 		(void)modem_qmi_send(SLOT_UIM, QMI_UIM_GET_SLOTS_STATUS, NULL, 0);
-		if (modem_qmi_send(SLOT_UIM, QMI_UIM_GET_CARD_STATUS, NULL, 0) == 0) {
+		if (modem_uim_query_status() == 0) {
 			qmi_slots[SLOT_UIM].queried = true;
 		}
 	}

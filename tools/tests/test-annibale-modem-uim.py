@@ -51,21 +51,33 @@ svc_qmi_read_result(const uint8_t *tlvs, uint16_t tlv_len, uint16_t *res, uint16
 
 __UIM_INC__
 
-enum { SLOT_UIM, QMI_UIM_GET_CARD_STATUS = 0x002f };
-static struct { uint32_t node, port; bool queried; } qmi_slots[] = { { 0, 10, true } };
+enum { SLOT_UIM, QRTR_NODE_MPSS = 0, QMI_UIM_GET_CARD_STATUS = 0x002f };
+static struct { uint32_t node, port; bool queried, online; uint16_t next_txn; } qmi_slots[] = { { 0, 10, true, true, 0 } };
 static struct { uint32_t sim_state; } modem_status;
 static uint32_t modem_bb_arg, status_queries;
 
+__QMI_ENCODER__
 static int modem_qmi_send(unsigned slot, uint16_t message, const void *tlvs, unsigned size)
 {
-    assert(slot == SLOT_UIM && message == QMI_UIM_GET_CARD_STATUS && tlvs == NULL && size == 0);
+    assert(slot == SLOT_UIM && message == QMI_UIM_GET_CARD_STATUS);
+    uint8_t wire[11];
+    uint16_t txn = ++qmi_slots[slot].next_txn;
+    size_t n = annibale_qmi_encode_msg(wire, sizeof(wire), 0, txn, message, tlvs, size);
+    if (modem_uim_extended_arg == 1) {
+        assert(n == 11 && !memcmp(wire + 3, (const uint8_t[]){0x2f,0,4,0,0x10,1,0,1}, 8));
+    } else {
+        assert(n == 7 && wire[5] == 0 && tlvs == NULL);
+    }
     status_queries++;
     return 0;
 }
+__UIM_QUERY__
 
 static void deliver_slot_event(uint32_t from_node, uint32_t from_port, uint8_t qmi_flags,
                                uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len)
 {
+    const uint16_t txn_id = modem_uim_extended_txn;
+    const size_t size = (size_t)7 + tlv_len;
     switch (SLOT_UIM) {
 __UIM_DISPATCH__
     }
@@ -83,13 +95,13 @@ int main(void) {
     };
     uint8_t msg1[7 + 3 + sizeof(card_val)] = { 0x02, 4, 0, 0, 0, 0, 0, 0x10, sizeof(card_val), 0 };
     memcpy(msg1 + 10, card_val, sizeof(card_val));
-    modem_uim_handle_rx(0x04u, 0x002fu, msg1, sizeof(msg1), &sim);
+    modem_uim_handle_rx(0x04u, 0x002fu, msg1, sizeof(msg1), &sim, 0, true);
     assert(sim == 99u);
-    modem_uim_handle_rx(0x02u, 0x002fu, msg1, sizeof(msg1), &sim);
+    modem_uim_handle_rx(0x02u, 0x002fu, msg1, sizeof(msg1), &sim, 0, true);
     assert(sim == 2u && modem_loc_diag.uim_card == 1u && modem_loc_diag.uim_err == 0u);
     msg1[10] = 2; /* Nonempty primary index outside slot 1's application array. */
     msg1[11] = 1;
-    modem_uim_handle_rx(0x02u, 0x002fu, msg1, sizeof(msg1), &sim);
+    modem_uim_handle_rx(0x02u, 0x002fu, msg1, sizeof(msg1), &sim, 0, true);
     memcpy(msg1 + 10, card_val, sizeof(card_val));
 
     /* 2. Dual-slot with slot0 having 1 app (aid_len=3, state=2) and slot1 having 1 app (aid_len=2, state=3) */
@@ -102,7 +114,7 @@ int main(void) {
     };
     uint8_t msg2[3 + sizeof(card_val2)] = { 0x10, sizeof(card_val2), 0 };
     memcpy(msg2 + 3, card_val2, sizeof(card_val2));
-    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim);
+    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim, 0, true);
     assert(sim == 1u && modem_loc_diag.uim_card == 1u && modem_loc_diag.uim_err == 0u);
 
     /* A detected app can supply no PIN classification until the relevant state is initialized. */
@@ -110,18 +122,18 @@ int main(void) {
     uint8_t *second_app = second_card + 6;
     second_card[1] = 0;
     second_app[1] = 1;
-    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim);
+    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim, 0, true);
     second_app[9] = 0;
-    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim);
+    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim, 0, true);
     second_app[1] = 2;
     second_app[10] = 1;
-    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim);
+    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim, 0, true);
     second_app[1] = 7;
     second_app[10] = 2;
-    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim);
+    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim, 0, true);
     second_app[1] = 5;
     second_app[10] = 5;
-    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim);
+    modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim, 0, true);
 
     /* 3. GET_SLOTS_STATUS (0x0047): one absent and one present physical slot. */
     uint8_t phys_val[1 + 10 + 10] = {
@@ -144,22 +156,22 @@ int main(void) {
     assert(status_queries == 1u);
 
     const uint8_t incomplete_card[] = { 0x10, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0 };
-    modem_uim_handle_rx(0x04u, 0x0032u, incomplete_card, sizeof(incomplete_card), &sim);
+    modem_uim_handle_rx(0x04u, 0x0032u, incomplete_card, sizeof(incomplete_card), &sim, 0, true);
     assert(sim == 1u);
     const uint8_t removed_card[] = { 0x10, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
-    modem_uim_handle_rx(0x04u, 0x0032u, removed_card, sizeof(removed_card), &sim);
+    modem_uim_handle_rx(0x04u, 0x0032u, removed_card, sizeof(removed_card), &sim, 0, true);
     assert(sim == 0u);
 
     /* 4. EVENT_REG (0x002e) response */
     uint8_t msg4[7] = { 0x02, 4, 0, 0, 0, 0, 0 };
-    modem_uim_handle_rx(0x02u, 0x002eu, msg4, sizeof(msg4), &sim);
+    modem_uim_handle_rx(0x02u, 0x002eu, msg4, sizeof(msg4), &sim, 0, true);
 
     /* 5. Truncated / malformed fuzzing under ASan+UBSan */
     for (uint16_t n = 0; n <= sizeof(msg1); n++) {
-        modem_uim_handle_rx(0x02u, 0x002fu, msg1, n, &sim);
+        modem_uim_handle_rx(0x02u, 0x002fu, msg1, n, &sim, 0, true);
     }
     for (uint16_t n = 0; n <= sizeof(msg3); n++) {
-        modem_uim_handle_rx(0x02u, 0x0047u, msg3, n, &sim);
+        modem_uim_handle_rx(0x02u, 0x0047u, msg3, n, &sim, 0, true);
     }
 
     /* These auxiliary TLVs must not update SIM state by themselves. */
@@ -188,14 +200,44 @@ int main(void) {
         0x15, 2, 0, 1, 1,
     };
     sim = 42;
-    modem_uim_handle_rx(0x02u, 0x002fu, aux_reply, sizeof(aux_reply), &sim);
-    modem_uim_handle_rx(0x04u, 0x0032u, aux_ind, sizeof(aux_ind), &sim);
-    modem_uim_handle_rx(0x02u, 0x002fu, aux_bad, sizeof(aux_bad), &sim);
-    modem_uim_handle_rx(0x04u, 0x0032u, aux_empty, sizeof(aux_empty), &sim);
-    modem_uim_handle_rx(0x04u, 0x0032u, aux_truncated, sizeof(aux_truncated), &sim);
-    modem_uim_handle_rx(0x02u, 0x002fu, aux_duplicate, sizeof(aux_duplicate), &sim);
+    modem_uim_handle_rx(0x02u, 0x002fu, aux_reply, sizeof(aux_reply), &sim, 0, true);
+    modem_uim_handle_rx(0x04u, 0x0032u, aux_ind, sizeof(aux_ind), &sim, 0, true);
+    modem_uim_handle_rx(0x02u, 0x002fu, aux_bad, sizeof(aux_bad), &sim, 0, true);
+    modem_uim_handle_rx(0x04u, 0x0032u, aux_empty, sizeof(aux_empty), &sim, 0, true);
+    modem_uim_handle_rx(0x04u, 0x0032u, aux_truncated, sizeof(aux_truncated), &sim, 0, true);
+    modem_uim_handle_rx(0x02u, 0x002fu, aux_duplicate, sizeof(aux_duplicate), &sim, 0, true);
     assert(sim == 42u && status_queries == 1u);
 
+    puts("EXTENDED CASES");
+    /* Field shape only: role counts and synthetic AID length are fixture choices. */
+    const uint8_t sample[7 + 3 + 53 + 5] = {
+        2,4,0,0,0,0,0, 0x13,53,0,
+        4,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+        4,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff, 2,
+        1,0,0,0,0,1,
+        2,1,0,0,0,0,8, 0xaa,1,2,3,4,5,6,7, 0,0,0,0,0,0,0,
+        0,0,0,0,0,0, 0x15,2,0,1,0,
+    };
+    modem_uim_extended_arg = 1;
+    assert(modem_uim_query_status() == 0);
+    uint16_t txn = modem_uim_extended_txn;
+    deliver_slot_event(0, 99, 2, 0x2f, sample, sizeof(sample));
+    assert(modem_uim_extended_txn == txn);
+    modem_uim_handle_rx(2, 0x2f, sample, sizeof(sample), &sim, txn + 1, true);
+    assert(modem_uim_extended_txn == txn);
+    modem_status.sim_state = 99;
+    deliver_slot_event(0, 10, 2, 0x2f, sample, sizeof(sample));
+    assert(modem_uim_extended_txn == 0 && modem_status.sim_state == 99);
+    uint8_t dual[sizeof(sample) + sizeof(msg1) - 7];
+    memcpy(dual, sample, sizeof(sample));
+    memcpy(dual + sizeof(sample), msg1 + 7, sizeof(msg1) - 7);
+    assert(modem_uim_query_status() == 0);
+    modem_status.sim_state = 99;
+    deliver_slot_event(0, 10, 2, 0x2f, dual, sizeof(dual));
+    assert(modem_status.sim_state == 99);
+    assert(modem_uim_query_status() == 0);
+    deliver_slot_event(0, 10, 2, 0x2f, msg1, sizeof(msg1));
+    assert(modem_status.sim_state == 2);
     printf("PASS: annibale_modem_uim multi-slot 0x002e/0x002f/0x0032/0x0047 (ASan+UBSan)\n");
     return 0;
 }
@@ -207,6 +249,13 @@ def main() -> None:
     offset = modem.index("\tcase SLOT_UIM:\n")
     dispatch = modem[offset:modem.index("\tcase SLOT_DMS:", offset)]
     code = HARNESS.replace("__UIM_INC__", UIM_INC.read_text()).replace("__UIM_DISPATCH__", dispatch)
+    qmi = UIM_INC.with_name("annibale_qmi.c").read_text()
+    put = qmi[qmi.index("static inline void put_16"):].splitlines()[0]
+    start = qmi.index("size_t\nannibale_qmi_encode_msg")
+    end = qmi.index("const uint8_t *\nannibale_qmi_find_tlv", start)
+    poll = UIM_INC.with_name("annibale_modem_poll.inc").read_text()
+    query = poll[poll.index("static int\nmodem_uim_query_status"):poll.index("#define WDS_RESPONSE_SECONDS")]
+    code = code.replace("__QMI_ENCODER__", put + "\n" + qmi[start:end]).replace("__UIM_QUERY__", query)
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / "test_modem_uim.c"
         exe = Path(td) / "test_modem_uim"
@@ -214,7 +263,7 @@ def main() -> None:
         subprocess.run(
             ["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-             str(src), "-o", str(exe)],
+             "-I", str(UIM_INC.parent), str(src), "-o", str(exe)],
             check=True,
         )
         res = subprocess.run([str(exe)], capture_output=True, text=True)
@@ -222,7 +271,19 @@ def main() -> None:
             print(res.stderr)
             res.check_returncode()
         assert "phys_slot1=(card=2 active=1 logical=2)" in res.stdout
-        lines = res.stdout.splitlines()
+        baseline, extended = res.stdout.split("EXTENDED CASES", 1)
+        assert "card_status=absent len=0 extended=present len=53" in extended
+        parsed_sample = extended.split("QMI UIM extended status rejected", 1)[0]
+        assert "extended status gw_roles=4 1x_roles=4" in parsed_sample
+        assert "gw_primary index=unassigned" in parsed_sample
+        assert "gw_secondary index=unassigned" in parsed_sample
+        assert "card_validity=absent len=0" in extended
+        assert "sim_busy slot=0 state=not-busy" in extended
+        assert "slots=2 slot0=(card=1 upin=0 err=0 apps=1 app_st=1)" in extended
+        assert "slots=2 slot1=(card=0 upin=0 err=0 apps=0 app_st=0)" in extended
+        assert "type=2 app_st=1 perso=0 pin1=0 upin=0 upin_replaces=0 effective_pin=unknown" in extended
+        assert "extended status rejected" in extended
+        lines = baseline.splitlines()
         assert "gw_primary index=unassigned" in res.stdout
         assert "gw_secondary index=invalid" in res.stdout
         for index_state, candidate_state in (("unassigned", "unassigned"), ("invalid", "unselected")):
@@ -232,7 +293,7 @@ def main() -> None:
                 f"gw_candidate index={candidate_state} slot=1 app=0 type=2 app_st=7" in candidate
                 for line, secondary, candidate in zip(lines, lines[1:], lines[2:])
             )
-        primary = [line for line in res.stdout.splitlines() if "gw_primary index=valid" in line]
+        primary = [line for line in lines if "gw_primary index=valid" in line]
         assert len(primary) == 6
         for line, state, pin in zip(primary, (3, 1, 1, 2, 7, 5),
                                     ("blocked", "unknown", "disabled", "unverified", "verified", "permanent-block")):

@@ -43,6 +43,7 @@ static void
 modem_ssr_forget_clients(void)
 {
 	lck_mtx_lock(&modem_lock);
+	modem_uim_extended_txn = 0;
 	for (unsigned i = 0; i < SLOT_COUNT; i++) {
 		qmi_slots[i].queried = false;
 	}

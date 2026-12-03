@@ -150,6 +150,7 @@ static struct {{ bool queried; }} qmi_slots[SLOT_COUNT];
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
 static uint8_t dms_retry_count;
 static uint32_t dms_retry_at_tick, wds_pkt_handle;
+static uint16_t modem_uim_extended_txn;
 static uint16_t wds_pending_txn;
 static struct {{
     uint32_t state, sim_state, reg_state, signal_bars, call_state;

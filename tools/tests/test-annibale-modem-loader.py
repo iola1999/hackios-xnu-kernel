@@ -404,7 +404,7 @@ static int64_t host_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t 
 
 /* Modem init modem=0 harness */
 static uint32_t modem_boot_arg;
-static uint32_t modem_bb_arg;
+static uint32_t modem_bb_arg, modem_uim_extended_arg;
 static void annibale_bb_start(void) {{ }}
 static bool modem_inited, worker_started;
 static int modem_cdevsw;
@@ -975,7 +975,7 @@ static void test_modem_qmi_services(void) {{
             0x02, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
         }};
         uint32_t sim_st = 99u, sms_rx = 0, sms_tx = 0;
-        modem_uim_handle_rx(0x02u, 0x002fu, uim_payload, (uint16_t)sizeof(uim_payload), &sim_st);
+        modem_uim_handle_rx(0x02u, 0x002fu, uim_payload, (uint16_t)sizeof(uim_payload), &sim_st, 0, true);
         assert(sim_st == 2u);
 
         tp = 0; svc_tlv_put_result(tlvs, sizeof(tlvs), &tp, 0u, 0u);
