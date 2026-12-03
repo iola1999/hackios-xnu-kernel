@@ -229,4 +229,12 @@ with tempfile.TemporaryDirectory() as directory:
     src.write_text(preface + production + cases)
     subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
                     str(src), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+    result = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+    print(result.stdout, end="")
+    registration = [line for line in result.stdout.splitlines()
+                    if line.startswith("annibale-modem: QMI NAS reg=")]
+    assert any(line.startswith("annibale-modem: QMI NAS reg=1 rat=LTE") for line in registration)
+    assert any(line.startswith("annibale-modem: QMI NAS reg=3 rat=LTE") for line in registration)
+    assert all(not any(field in line for field in ("mcc=", "mnc=", "oper=")) for line in registration), (
+        "default NAS registration log includes operator details"
+    )

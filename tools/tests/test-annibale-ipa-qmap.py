@@ -13,6 +13,7 @@ HARNESS = r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #define ETHER_ADDR_LEN 6
@@ -80,7 +81,29 @@ static void ifnet_input(ifnet_t ifp, mbuf_t p, struct ifnet_stat_increment_param
         after_receive();
     }
 }
-''' + part('#define IPA_DEFAULT_MTU', 'static LCK_GRP_DECLARE') + part('static ifnet_t ipa_ifp;', 'SYSCTL_DECL') + part('/* Inject an Ethernet-framed', 'static errno_t\nipa_ioctl(') + part('void\nannibale_ipa_set_tx_handler(', 'void\nannibale_ipa_configure_v4(') + r'''
+''' + part('#define IPA_DEFAULT_MTU', 'static LCK_GRP_DECLARE') + part('static ifnet_t ipa_ifp;', 'SYSCTL_DECL') + r'''
+#define IF_MINMTU 72u
+#define IFF_UP 1
+#define IFF_RUNNING 2
+#define KEV_DL_LINK_ON 1
+#define KEV_DL_LINK_OFF 2
+static unsigned mtu_now, links_on, links_off;
+static void (*after_set_mtu)(void);
+static void ifnet_set_mtu(ifnet_t ifp, unsigned mtu)
+{
+    assert(ifp && !ipa_lock);
+    mtu_now = mtu;
+    if (after_set_mtu) after_set_mtu();
+}
+static void ifnet_set_flags(ifnet_t ifp, unsigned flags, unsigned mask)
+{ assert(ifp && !ipa_lock && (flags & ~mask) == 0); }
+static void ipa_link_event(ifnet_t ifp, unsigned code)
+{
+    assert(ifp && !ipa_lock);
+    if (code == KEV_DL_LINK_ON) links_on++;
+    else { assert(code == KEV_DL_LINK_OFF); links_off++; }
+}
+''' + "\n".join(line for line in src.splitlines() if line.startswith("static char sysctl_cellular_")) + "\n" + part('static void\nipa_format_ip(', 'static void\nipa_link_event(') + part('/* Inject an Ethernet-framed', 'static errno_t\nipa_ioctl(') + part('void\nannibale_ipa_set_tx_handler(', 'void\nannibale_ipa_init(') + r'''
 static uint8_t wire[36];
 static unsigned transmitted;
 static int capture(const uint8_t *frame, size_t size)
@@ -104,12 +127,21 @@ static int output_ip(void)
     memcpy(m->data + ETHER_HDR_LEN, ip, sizeof(ip));
     return ipa_output(ipa_ifp, m);
 }
+static void withdraw_during_mtu_update(void)
+{
+    after_set_mtu = NULL;
+    annibale_ipa_configure_v4(0, 0, 0, 0, 0, IPA_DEFAULT_MTU);
+}
 int main(void)
 {
     uint8_t aggregate[4 * sizeof(wire)];
     ipa_ifp = &ipa_lock;
     (void)ipa_inited;
-    ipa_link_up = true;
+    annibale_ipa_configure_v4(0xc0000201, 0xc0000202, 0xffffff00, 0xc6336403, 0xcb007104, 1400);
+    assert(ipa_link_up && mtu_now == 1400 && links_on == 1);
+    assert(!strcmp(sysctl_cellular_ipv4, "192.0.2.1"));
+    assert(!strcmp(sysctl_cellular_gw, "192.0.2.2"));
+    assert(!strcmp(sysctl_cellular_dns, "198.51.100.3,203.0.113.4"));
     annibale_ipa_set_tx_handler(capture, 7);
     assert(output_ip() == 0 && transmitted == 1);
     assert(wire[0] == 3 && wire[1] == 7 && wire[2] == 0 && wire[3] == 32);
@@ -132,6 +164,15 @@ int main(void)
     assert(received == 3);
     annibale_ipa_set_tx_handler(NULL, 0);
     assert(output_ip() == 0 && transmitted == 2 && ipa_state.tx_drops == 1);
+    annibale_ipa_configure_v4(0, 0, 0, 0, 0, IPA_DEFAULT_MTU);
+    assert(!ipa_link_up && mtu_now == 1500 && links_off == 1);
+    assert(!strcmp(sysctl_cellular_ipv4, "0.0.0.0"));
+    assert(!strcmp(sysctl_cellular_gw, "0.0.0.0"));
+    assert(!strcmp(sysctl_cellular_dns, "0.0.0.0"));
+    /* Force an interleaving after the outer configuration drops ipa_lock. */
+    after_set_mtu = withdraw_during_mtu_update;
+    annibale_ipa_configure_v4(0xc0000201, 0xc0000202, 0xffffff00, 0xc6336403, 0xcb007104, 1300);
+    assert(!ipa_link_up && mtu_now == 1500);
     return 0;
 }
 '''
@@ -142,5 +183,11 @@ with tempfile.TemporaryDirectory() as tmp:
     source.write_text(HARNESS)
     subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
                     "-fno-sanitize-recover=all", str(source), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-    print("PASS: pdp_ip0 IPv4 QMAP framing, mux selection and decap")
+    output = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
+    assert output.splitlines() == [
+        "annibale-ipa: pdp_ip0 runtime configured=yes mtu=1400 link=up",
+        "annibale-ipa: pdp_ip0 runtime configured=no mtu=1500 link=down",
+        "annibale-ipa: pdp_ip0 runtime configured=no mtu=1500 link=down",
+        "annibale-ipa: pdp_ip0 runtime configured=yes mtu=1300 link=up",
+    ], output
+    print("PASS: pdp_ip0 QMAP and IPv4 configuration without address logging")

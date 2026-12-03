@@ -375,7 +375,8 @@ annibale_ipa_configure_v4(uint32_t ipv4_addr, uint32_t ipv4_gw, uint32_t ipv4_ma
     uint32_t dns1, uint32_t dns2, uint32_t mtu)
 {
 	char dns1_str[24], dns2_str[24];
-	bool was_up;
+	uint32_t log_mtu;
+	bool was_up, log_link_up;
 
 	lck_mtx_lock(&ipa_lock);
 	was_up = ipa_link_up;
@@ -397,6 +398,8 @@ annibale_ipa_configure_v4(uint32_t ipv4_addr, uint32_t ipv4_gw, uint32_t ipv4_ma
 	} else {
 		strlcpy(sysctl_cellular_dns, dns1_str, sizeof(sysctl_cellular_dns));
 	}
+	log_mtu = ipa_state.mtu;
+	log_link_up = ipa_link_up;
 	lck_mtx_unlock(&ipa_lock);
 
 	if (ipa_ifp != NULL) {
@@ -413,9 +416,8 @@ annibale_ipa_configure_v4(uint32_t ipv4_addr, uint32_t ipv4_gw, uint32_t ipv4_ma
 			ipa_link_event(ipa_ifp, KEV_DL_LINK_OFF);
 		}
 	}
-	printf("annibale-ipa: pdp_ip0 runtime configured ip=%s gw=%s dns=%s mtu=%u link=%s\n",
-	    sysctl_cellular_ipv4, sysctl_cellular_gw, sysctl_cellular_dns,
-	    ipa_state.mtu, ipa_link_up ? "up" : "down");
+	printf("annibale-ipa: pdp_ip0 runtime configured=%s mtu=%u link=%s\n",
+	    ipv4_addr != 0 ? "yes" : "no", log_mtu, log_link_up ? "up" : "down");
 }
 
 void

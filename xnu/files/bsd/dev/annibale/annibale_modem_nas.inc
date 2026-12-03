@@ -93,8 +93,7 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 			if (rat != 0) {
 				strlcpy(modem_status.rat, modem_rat_to_string(rat), sizeof(modem_status.rat));
 			}
-			printf("annibale-modem: QMI NAS reg=%u rat=%s mcc=%u mnc=%u oper=%s\n",
-			    reg, modem_status.rat, modem_status.mcc, modem_status.mnc, modem_status.operator_name);
+			printf("annibale-modem: QMI NAS reg=%u rat=%s\n", reg, modem_status.rat);
 		}
 	} else if (msg_id == QMI_NAS_GET_SIG_INFO || msg_id == QMI_NAS_SIG_INFO_IND ||
 	    msg_id == QMI_NAS_GET_SIGNAL_STRENGTH) {
