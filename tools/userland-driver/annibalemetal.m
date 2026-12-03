@@ -90,6 +90,8 @@
  */
 
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+#import <CoreVideo/CVPixelBuffer.h>
 #import <Metal/Metal.h>          /* for MTLSize and the public enumerations, nothing private */
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -471,6 +473,168 @@ static void rw_print(const char *fmt, ...) __attribute__((format(printf, 1, 2)))
 static void ensure_function_encoder(void);
 
 #include "annibalemetal_console.inc"
+
+/* PhotosFormats 23G90 fixes the archive name at asset.resource/proxy.heic.
+ * Its reader uses ImageIO format detection. The K90 can display the edited
+ * photo, but its HEVC destination fails when the user accepts it. */
+typedef BOOL (*rw_poster_save_fn)(id, SEL, CGImageRef, NSURL *, NSError **);
+static rw_poster_save_fn rw_poster_original_save;
+typedef BOOL (*rw_poster_layer_save_fn)(id, SEL, NSURL *, NSError **);
+typedef BOOL (*rw_poster_layer_encode_fn)(CVPixelBufferRef, NSURL *, NSError **);
+typedef id (*rw_poster_recover_fn)(id, NSURL *, NSError **);
+typedef BOOL (*rw_poster_stack_save_fn)(id, SEL, id, NSURL *, NSUInteger, NSError **);
+typedef id (*rw_poster_stack_load_fn)(id, SEL, NSURL *, NSUInteger, NSError **);
+static rw_poster_layer_save_fn rw_poster_original_layer_save;
+static rw_poster_layer_encode_fn rw_poster_encode_heif;
+static rw_poster_recover_fn rw_poster_recover;
+static rw_poster_stack_save_fn rw_poster_original_stack_save;
+static rw_poster_stack_load_fn rw_poster_original_stack_load;
+static __typeof__(&CGImageDestinationCreateWithData) rw_poster_destination;
+static __typeof__(&CGImageDestinationAddImage) rw_poster_add_image;
+static __typeof__(&CGImageDestinationFinalize) rw_poster_finalize;
+
+static BOOL
+rw_poster_save_proxy(id self, SEL cmd, CGImageRef image, NSURL *url, NSError **error)
+{
+	if (image == NULL || ![url isFileURL] || ![[url lastPathComponent] isEqualToString:@"proxy.heic"] ||
+	    ![[[url URLByDeletingLastPathComponent] lastPathComponent] isEqualToString:@"asset.resource"])
+		return rw_poster_original_save(self, cmd, image, url, error);
+
+	NSError *nativeError = nil;
+	if (rw_poster_original_save(self, cmd, image, url, &nativeError))
+		return YES;
+	if ([nativeError.domain isEqualToString:@"com.apple.PhotosFormats"] && nativeError.code == 8) {
+		NSMutableData *data = [NSMutableData data];
+		CGImageDestinationRef dest = rw_poster_destination((CFMutableDataRef)data, CFSTR("public.png"), 1, NULL);
+		if (dest != NULL) {
+			rw_poster_add_image(dest, image, NULL);
+			BOOL encoded = rw_poster_finalize(dest);
+			CFRelease(dest);
+			if (encoded && data.length != 0) {
+				/* Replace any partial HEIC only after ImageIO finishes the PNG. */
+				BOOL saved = [data writeToURL:url options:NSDataWritingAtomic error:error];
+				if (saved)
+					rw_print("photo wallpaper: saved PNG archive proxy (%lu bytes)\n", (unsigned long)data.length);
+				return saved;
+			}
+		}
+	}
+	if (error != NULL)
+		*error = nativeError;
+	return NO;
+}
+
+/* The archive reader requires HEVC for its HEIC image layers. The foreground
+ * carries an auxiliary alpha image. Leave the stock archive and its filenames
+ * intact and retry only the port's unsupported HEVC write. */
+static BOOL
+rw_poster_save_layer(id self, SEL cmd, NSURL *url, NSError **error)
+{
+	NSError *nativeError = nil;
+	if (rw_poster_original_layer_save(self, cmd, url, &nativeError))
+		return YES;
+	if ([url isFileURL] && [url.pathExtension isEqualToString:@"HEIC"] &&
+	    [nativeError.domain isEqualToString:@"com.apple.PhotosFormats"] && nativeError.code == 3 &&
+	    [nativeError.userInfo[NSDebugDescriptionErrorKey] isEqualToString:@"Error writing image to disk, code: -12782"]) {
+		CVPixelBufferRef pixels = ((CVPixelBufferRef (*)(id, SEL))objc_msgSend)(self, sel_registerName("image"));
+		NSError *softwareError = nil;
+		CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+		if (rw_poster_encode_heif(pixels, url, &softwareError)) {
+			rw_print("photo wallpaper: saved HEIF layer in %.2f seconds\n", CFAbsoluteTimeGetCurrent() - start);
+			return YES;
+		}
+		rw_print("photo wallpaper: software layer writer failed: %s\n", softwareError.localizedDescription.UTF8String ?: "unknown error");
+		if (softwareError) nativeError = softwareError;
+	}
+	if (error) *error = nativeError;
+	return NO;
+}
+
+static id
+rw_poster_check_background(id compound, NSURL *url, const char *operation)
+{
+	NSError *error = nil;
+	id result = rw_poster_recover(compound, url, &error);
+	if (result != compound)
+		rw_print("photo wallpaper: restored static photo background during %s\n", operation);
+	else if (error)
+		rw_print("photo wallpaper: %s background: %s\n", operation, error.localizedDescription.UTF8String);
+	return result;
+}
+
+static BOOL
+rw_poster_save_stack(id self, SEL cmd, id compound, NSURL *url, NSUInteger options, NSError **error)
+{
+	return rw_poster_original_stack_save(self, cmd, rw_poster_check_background(compound, url, "save"), url, options, error);
+}
+
+static id
+rw_poster_load_stack(id self, SEL cmd, NSURL *url, NSUInteger options, NSError **error)
+{
+	id compound = rw_poster_original_stack_load(self, cmd, url, options, error);
+	return compound ? rw_poster_check_background(compound, url, "load") : nil;
+}
+
+__attribute__((constructor)) static void
+rw_poster_imaging_init(void)
+{
+	const char *process = getprogname();
+	if (process == NULL)
+		return;
+
+	/* Both processes use PhotoImaging's hue/chroma analysis. On 23G90 the
+	 * optional Metal DAG reflection for this legacy CIKL source crashes. */
+	BOOL photoProvider = strcmp(process, "PhotosPosterProvider") == 0;
+	if (!photoProvider && strcmp(process, "SBRendererService") != 0)
+		return;
+	setenv("CI_USE_MTL_DAG_FOR_CIKL_SRC", "0", 0);
+	if (!photoProvider)
+		return;
+	Class resource = objc_lookUpClass("PFParallaxAssetResource");
+	if (resource == Nil) {
+		dlopen("/System/Library/PrivateFrameworks/PhotosFormats.framework/PhotosFormats", RTLD_LAZY | RTLD_LOCAL);
+		resource = objc_lookUpClass("PFParallaxAssetResource");
+	}
+	Method save = class_getClassMethod(resource, sel_registerName("saveImage:toURL:error:"));
+	if (save == NULL || strcmp(method_getTypeEncoding(save), "B40@0:8^{CGImage=}16@24^@32") != 0)
+		return;
+	void *imageIO = dlopen("/System/Library/Frameworks/ImageIO.framework/ImageIO", RTLD_LAZY | RTLD_LOCAL);
+	if (imageIO == NULL)
+		return;
+	rw_poster_destination = dlsym(imageIO, "CGImageDestinationCreateWithData");
+	rw_poster_add_image = dlsym(imageIO, "CGImageDestinationAddImage");
+	rw_poster_finalize = dlsym(imageIO, "CGImageDestinationFinalize");
+	if (rw_poster_destination && rw_poster_add_image && rw_poster_finalize) {
+		rw_poster_original_save = (rw_poster_save_fn)method_getImplementation(save);
+		method_setImplementation(save, (IMP)rw_poster_save_proxy);
+	}
+	Class layer = objc_lookUpClass("PFParallaxImageLayer");
+	Method layerSave = class_getInstanceMethod(layer, sel_registerName("saveToURL:error:"));
+	Method layerImage = class_getInstanceMethod(layer, sel_registerName("image"));
+	if (!layerSave || strcmp(method_getTypeEncoding(layerSave), "B32@0:8@16^@24") ||
+	    !layerImage || strcmp(method_getTypeEncoding(layerImage), "^{__CVBuffer=}16@0:8"))
+		return;
+	void *helper = dlopen("/annibale/lib/libposterheif.dylib", RTLD_LAZY | RTLD_LOCAL);
+	if (helper) rw_poster_encode_heif = dlsym(helper, "K90WriteSDRLayer");
+	if (rw_poster_encode_heif) {
+		rw_poster_original_layer_save = (rw_poster_layer_save_fn)method_getImplementation(layerSave);
+		method_setImplementation(layerSave, (IMP)rw_poster_save_layer);
+	} else {
+		rw_print("photo wallpaper: HEIF layer writer unavailable\n");
+	}
+	Class archiver = objc_lookUpClass("PFParallaxLayerStackArchiver");
+	Method stackSave = class_getClassMethod(archiver, sel_registerName("saveCompoundLayerStack:toURL:options:error:"));
+	Method stackLoad = class_getClassMethod(archiver, sel_registerName("loadCompoundLayerStackFromURL:options:error:"));
+	if (helper) rw_poster_recover = dlsym(helper, "K90RecoverPhotoStack");
+	if (rw_poster_recover && stackSave && stackLoad &&
+	    !strcmp(method_getTypeEncoding(stackSave), "B48@0:8@16@24Q32^@40") &&
+	    !strcmp(method_getTypeEncoding(stackLoad), "@40@0:8@16Q24^@32")) {
+		rw_poster_original_stack_save = (rw_poster_stack_save_fn)method_getImplementation(stackSave);
+		rw_poster_original_stack_load = (rw_poster_stack_load_fn)method_getImplementation(stackLoad);
+		method_setImplementation(stackSave, (IMP)rw_poster_save_stack);
+		method_setImplementation(stackLoad, (IMP)rw_poster_load_stack);
+	}
+}
 
 /* Buffer teardown instrumentation, gated on ANNIBALE_METAL_LOG_VERBOSE=1. When enabled, records
  * the first 32 buffers of a process and then every 256th. */
