@@ -27,7 +27,9 @@ ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 B=$ROOT/xnu-deps/build/ath12k
 W=$ROOT/wifi/lx
 ATH=drivers/net/wireless/ath
-ATH_PATCHES=$(shasum -a 256 < "$W/ath12k/patches/0001-serialize-scan-timeout.patch" | cut -d' ' -f1)
+export LC_COLLATE=C
+ath_patches=("$W"/ath12k/patches/0*.patch)
+ATH_PATCHES=$(shasum -a 256 "${ath_patches[@]}" | cut -d' ' -f1 | shasum -a 256 | cut -d' ' -f1)
 ATH_RELEASE="$VERSION $SHA256 $ATH_PATCHES"
 mkdir -p "$B"
 cd "$B"
@@ -45,7 +47,9 @@ if [ "$(cat src/.release 2>/dev/null)" != "$ATH_RELEASE" ]; then
 	done
 	mkdir src
 	mv unpacked/$ATH/ath12k src/ath12k
-	patch -s --fuzz=0 --no-backup-if-mismatch -d src/ath12k -p1 < "$W/ath12k/patches/0001-serialize-scan-timeout.patch"
+	for p in "${ath_patches[@]}"; do
+		patch -s --fuzz=0 --no-backup-if-mismatch -d src/ath12k -p1 < "$p"
+	done
 	rm -rf unpacked
 	echo "$ATH_RELEASE" > src/.release
 fi

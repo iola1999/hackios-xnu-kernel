@@ -11,6 +11,11 @@ parser.add_argument('--source', type=Path, default=Path(__file__).resolve().pare
 parser.add_argument('--expect-legacy', action='store_true')
 args = parser.parse_args()
 source = args.source.read_text()
+wmi_source = "" if args.expect_legacy else args.source.with_name("wmi.c").read_text()
+
+def wmi_section(begin, end):
+    start = wmi_source.index(begin)
+    return wmi_source[start:wmi_source.index(end, start)]
 
 
 def section(begin, end):
@@ -20,6 +25,7 @@ def section(begin, end):
 
 code = r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -40,7 +46,7 @@ struct work_struct { int unused; };
 struct delayed_work { struct work_struct work; bool pending, running; };
 struct ieee80211_hw { struct wiphy *wiphy; };
 struct ath12k;
-struct ath12k_link_vif { struct ath12k *ar; bool is_created; };
+struct ath12k_link_vif { struct ath12k *ar; bool is_created, is_started; unsigned link_id; };
 struct ath12k_vif { unsigned long links_map; struct ath12k_link_vif *link[1]; };
 struct ieee80211_vif { struct ath12k_vif priv; };
 struct ath12k_hw { struct ieee80211_hw *hw; };
@@ -48,19 +54,34 @@ enum { ATH12K_SCAN_IDLE, ATH12K_SCAN_STARTING, ATH12K_SCAN_RUNNING, ATH12K_SCAN_
 struct ath12k {
     struct ath12k_hw *ah;
     bool data_lock;
+    void *scan_channel;
     struct {
         int state;
-        bool is_roc, roc_notify, completed, timeout_armed;
+        bool is_roc, roc_notify, started, completed, timeout_armed, fw_aborted;
+        int roc_freq;
         struct ath12k_link_vif *arvif;
         struct delayed_work timeout;
         struct wiphy_work timeout_wk, vdev_clean_wk;
     } scan;
 };
+#define ath12k_dbg(...) ((void)0)
+#define for_each_ar(ah, p, i) for ((i) = 0, (p) = ar; (i) < 1; ++(i))
+struct cfg80211_scan_info { bool aborted; };
+typedef unsigned u32;
+enum { WMI_SCAN_REASON_COMPLETED, WMI_SCAN_REASON_CANCELLED, WMI_SCAN_REASON_PREEMPTED, WMI_SCAN_REASON_TIMEDOUT };
 static struct wiphy mutex;
 static struct ieee80211_hw hw = { &mutex };
 static struct ath12k_hw ah = { &hw };
 static struct ath12k ar = { .ah = &ah };
-static unsigned stops, waits;
+static unsigned stops, waits, notifications;
+static bool last_aborted;
+static void ieee80211_scan_completed(struct ieee80211_hw *h, struct cfg80211_scan_info *info) {
+    assert(h == &hw);
+    last_aborted = info->aborted;
+    notifications++;
+}
+static void ath12k_mac_remove_link_interface(struct ieee80211_hw *h, struct ath12k_link_vif *l) { assert(h == &hw && l); }
+static void ath12k_mac_unassign_link_vif(struct ath12k_link_vif *l) { assert(l); }
 static bool in_irq;
 static struct ieee80211_hw *ath12k_ar_to_hw(struct ath12k *a) { return a->ah->hw; }
 static struct ath12k_vif *ath12k_vif_to_ahvif(struct ieee80211_vif *v) { return &v->priv; }
@@ -109,6 +130,19 @@ static void wiphy_unlock(struct wiphy *w) { assert(w->held); w->held = false; }
 '''
 code += section('void __ath12k_mac_scan_finish(', 'static int ath12k_scan_stop(')
 code += section('static void ath12k_scan_abort(', 'static void ath12k_mac_scan_send_complete(')
+if not args.expect_legacy:
+    code += section('static void ath12k_mac_scan_send_complete(', 'static int ath12k_start_scan(')
+    code += wmi_section('static void ath12k_wmi_event_scan_completed(', 'static void ath12k_wmi_event_scan_bss_chan(')
+    hw_scan = section('static int ath12k_mac_initiate_hw_scan(', 'int ath12k_mac_op_hw_scan(')
+    start = hw_scan.index('\tath12k_scan_timeout_reset_idle(ar);')
+    code += r'''
+static void reinit_completion(bool *completion) { *completion = false; }
+static int scan_enter_starting(struct ath12k *ar, struct ath12k_link_vif *arvif) {
+    int ret = -EINVAL;
+''' + hw_scan[start:hw_scan.index('\n\tif (ret)', start)] + r'''
+    return ret;
+}
+'''
 code += section('void ath12k_mac_op_cancel_hw_scan(', 'EXPORT_SYMBOL(ath12k_mac_op_cancel_hw_scan);')
 code += section('int ath12k_mac_op_cancel_remain_on_channel(', 'EXPORT_SYMBOL(ath12k_mac_op_cancel_remain_on_channel);')
 code += r'''
@@ -127,7 +161,7 @@ static void cancel_delayed_work_sync(struct delayed_work *d) {
 }
 
 int main(void) {
-    struct ath12k_link_vif link = { &ar, true };
+    struct ath12k_link_vif link = { .ar = &ar, .is_created = true, .is_started = true };
     struct ieee80211_vif vif = { { 1, { &link } } };
     wiphy_lock(&mutex);
     ar.scan.arvif = &link;
@@ -183,8 +217,31 @@ int main(void) {
     ath12k_scan_timeout_arm(&ar, 100);
     assert(ath12k_mac_op_cancel_remain_on_channel(&hw, &vif) == 0);
     assert(stops == 3 && !ar.scan.roc_notify && !ar.scan.timeout.pending && !ar.scan.timeout_armed);
+    ar.scan.state = ATH12K_SCAN_IDLE;
+    ar.scan.vdev_clean_wk.queued = false;
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned reason = i == 0 ? WMI_SCAN_REASON_CANCELLED : i == 1 ? WMI_SCAN_REASON_TIMEDOUT : WMI_SCAN_REASON_COMPLETED;
+        assert(scan_enter_starting(&ar, &link) == 0 && ar.scan.state == ATH12K_SCAN_STARTING);
+        assert(!ar.scan.is_roc && ar.scan.arvif == &link);
+        if (i == 0) {
+            spin_lock_bh(&ar.data_lock);
+            ath12k_wmi_event_scan_completed(&ar, WMI_SCAN_REASON_CANCELLED);
+            spin_unlock_bh(&ar.data_lock);
+        }
+        assert(!ar.scan.completed && !ar.scan.fw_aborted && !ar.scan.vdev_clean_wk.queued);
+        ar.scan.state = ATH12K_SCAN_RUNNING; /* Firmware STARTED has arrived. */
+        ath12k_scan_timeout_arm(&ar, 100);
+        spin_lock_bh(&ar.data_lock);
+        ath12k_wmi_event_scan_completed(&ar, reason);
+        spin_unlock_bh(&ar.data_lock);
+        assert(ar.scan.vdev_clean_wk.queued && ar.scan.completed && !ar.scan.timeout_armed);
+        ar.scan.vdev_clean_wk.queued = false;
+        ath12k_scan_vdev_clean_work(&mutex, &ar.scan.vdev_clean_wk);
+        assert(ar.scan.state == ATH12K_SCAN_IDLE && ar.scan.arvif == NULL && notifications == i + 1);
+        assert(last_aborted == (i < 2));
+    }
     wiphy_unlock(&mutex);
-    puts("scan timeout: held-lock cancel, stop/restart, firmware completion, live abort and ROC cancel passed");
+    puts("scan timeout: held-lock cancel, stop/restart, firmware completion, live abort, ROC cancel and firmware cancel/timeout status passed");
 #endif
     return 0;
 }

@@ -1,0 +1,72 @@
+--- a/core.h
++++ b/core.h
+@@ -626,6 +626,7 @@
+ 		struct delayed_work timeout;
+ 		struct wiphy_work timeout_wk;
+ 		bool timeout_armed;
++		bool fw_aborted;
+ 		enum ath12k_scan_state state;
+ 		bool is_roc;
+ 		int roc_freq;
+--- a/mac.c
++++ b/mac.c
+@@ -5353,10 +5353,9 @@
+ 	ar->scan.arvif = NULL;
+ 	if (!ar->scan.is_roc) {
+ 		struct cfg80211_scan_info info = {
+-			.aborted = ((ar->scan.state ==
+-				    ATH12K_SCAN_ABORTING) ||
+-				    (ar->scan.state ==
+-				    ATH12K_SCAN_STARTING)),
++			.aborted = ar->scan.fw_aborted ||
++				   ar->scan.state == ATH12K_SCAN_ABORTING ||
++				   ar->scan.state == ATH12K_SCAN_STARTING,
+ 		};
+ 
+ 		ath12k_mac_scan_send_complete(ar, &info);
+@@ -5649,6 +5648,7 @@
+ 	case ATH12K_SCAN_IDLE:
+ 		reinit_completion(&ar->scan.started);
+ 		reinit_completion(&ar->scan.completed);
++		ar->scan.fw_aborted = false;
+ 		ar->scan.state = ATH12K_SCAN_STARTING;
+ 		ar->scan.is_roc = false;
+ 		ar->scan.arvif = arvif;
+@@ -13758,6 +13758,7 @@
+ 		reinit_completion(&ar->scan.started);
+ 		reinit_completion(&ar->scan.completed);
+ 		reinit_completion(&ar->scan.on_channel);
++		ar->scan.fw_aborted = false;
+ 		ar->scan.state = ATH12K_SCAN_STARTING;
+ 		ar->scan.is_roc = true;
+ 		ar->scan.arvif = arvif;
+--- a/wmi.c
++++ b/wmi.c
+@@ -6416,7 +6416,7 @@
+ 	}
+ }
+ 
+-static void ath12k_wmi_event_scan_completed(struct ath12k *ar)
++static void ath12k_wmi_event_scan_completed(struct ath12k *ar, u32 reason)
+ {
+ 	lockdep_assert_held(&ar->data_lock);
+ 
+@@ -6437,6 +6437,9 @@
+ 		break;
+ 	case ATH12K_SCAN_RUNNING:
+ 	case ATH12K_SCAN_ABORTING:
++		if (reason == WMI_SCAN_REASON_CANCELLED ||
++		    reason == WMI_SCAN_REASON_TIMEDOUT)
++			ar->scan.fw_aborted = true;
+ 		__ath12k_mac_scan_finish(ar);
+ 		break;
+ 	}
+@@ -7396,7 +7399,7 @@
+ 		ath12k_wmi_event_scan_started(ar);
+ 		break;
+ 	case WMI_SCAN_EVENT_COMPLETED:
+-		ath12k_wmi_event_scan_completed(ar);
++		ath12k_wmi_event_scan_completed(ar, le32_to_cpu(scan_ev.reason));
+ 		break;
+ 	case WMI_SCAN_EVENT_BSS_CHANNEL:
+ 		ath12k_wmi_event_scan_bss_chan(ar);
