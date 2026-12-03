@@ -164,7 +164,6 @@ extern bool annibale_aoss_send_msg(const char *msg);
 #define QMI_DMS_SET_OPERATING_MODE      0x002eu
 #define QMI_NAS_GET_SIGNAL_STRENGTH     0x0020u
 #define QMI_NAS_GET_SERVING_SYSTEM      0x0024u
-#define QMI_NAS_GET_HOME_NETWORK        0x0025u
 #define QMI_NAS_GET_SIG_INFO            0x004fu
 #define QMI_NAS_SIG_INFO_IND            0x0051u
 #define QMI_WMS_EVENT_REPORT            0x0001u
@@ -317,6 +316,7 @@ static struct annibale_modem_status modem_status = {
 	.rat = "None",
 };
 
+static uint16_t nas_serving_txn;
 static uint32_t wds_pkt_handle;
 static uint16_t wds_pending_txn, wds_pending_message;
 static uint64_t wds_pending_deadline;
@@ -676,18 +676,14 @@ modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tl
 	if (n == 0) {
 		return EINVAL;
 	}
-	return annibale_qrtr.send(s->qrtr_port, s->node, s->port, buf, n);
+	int error = annibale_qrtr.send(s->qrtr_port, s->node, s->port, buf, n);
+	if (error == 0 && slot_idx == SLOT_NAS && msg_id == QMI_NAS_GET_SERVING_SYSTEM) {
+		nas_serving_txn = s->next_txn;
+	}
+	return error;
 }
 
-static const char *
-modem_rat_to_string(uint8_t rat_code)
-{
-	if (rat_code == 0x0c) return "5G";
-	if (rat_code == 0x05 || rat_code == 0x0b) return "3G";
-	if (rat_code == 0x04) return "GSM";
-	return "LTE";
-}
-
+#include "annibale_modem_nas.inc"
 #include "annibale_modem_poll.inc"
 
 static void
@@ -745,36 +741,8 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		break;
 	}
 	case SLOT_NAS:
-		if (msg_id == QMI_NAS_GET_SERVING_SYSTEM || msg_id == QMI_NAS_GET_HOME_NETWORK) {
-			uint8_t reg = 0, rat = 0;
-			uint16_t mcc = 0, mnc = 0;
-			if (annibale_qmi_nas_parse_serving(tlvs, tlv_len, &reg, &rat, &mcc, &mnc,
-			    modem_status.operator_name, sizeof(modem_status.operator_name))) {
-				modem_status.reg_state = reg;
-				if (mcc != 0) {
-					modem_status.mcc = mcc;
-					modem_status.mnc = mnc;
-				}
-				if (rat != 0) {
-					strlcpy(modem_status.rat, modem_rat_to_string(rat), sizeof(modem_status.rat));
-				}
-				if (reg == 1 && modem_status.state < MODEM_STATE_REGISTERED) {
-					modem_status.state = MODEM_STATE_REGISTERED;
-				}
-				printf("annibale-modem: QMI NAS reg=%u rat=%s mcc=%u mnc=%u oper=%s\n",
-				    reg, modem_status.rat, modem_status.mcc, modem_status.mnc, modem_status.operator_name);
-			}
-		} else if (msg_id == QMI_NAS_GET_SIG_INFO || msg_id == QMI_NAS_SIG_INFO_IND ||
-		    msg_id == QMI_NAS_GET_SIGNAL_STRENGTH) {
-			int16_t rsrp = -140;
-			uint8_t bars = 0, rat = 0;
-			if (annibale_qmi_nas_parse_signal(tlvs, tlv_len, &rsrp, &bars, &rat)) {
-				modem_status.rsrp_dbm = rsrp;
-				modem_status.signal_bars = bars;
-				if (rat != 0) {
-					strlcpy(modem_status.rat, modem_rat_to_string(rat), sizeof(modem_status.rat));
-				}
-			}
+		if ((size_t)7 + tlv_len == size) {
+			modem_nas_receive(from_node, from_port, qmi_flags, txn_id, msg_id, tlvs, tlv_len);
 		}
 		break;
 	case SLOT_WDS: {
@@ -856,6 +824,17 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 		return;
 	}
 	lck_mtx_lock(&modem_lock);
+	if (slot_idx == SLOT_NAS) {
+		bool selected = qmi_slots[slot_idx].online && qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port;
+		if (arrived && selected) {
+			/* A repeated announcement does not replace the selected service. */
+			lck_mtx_unlock(&modem_lock);
+			return;
+		}
+		if (arrived || selected) {
+			nas_serving_txn = 0;
+		}
+	}
 	if (slot_idx == SLOT_UIM && (arrived || qmi_slots[slot_idx].port == port)) {
 		modem_uim_extended_txn = 0;
 	}
