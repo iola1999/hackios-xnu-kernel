@@ -137,7 +137,7 @@ public:
     uint32_t *fRowChanged = NULL;
     uint32_t fRowHashSize = 0, fRowHashRows = 0;
     uint32_t fRowSeq = 0, fAllChangedSeq = 0, fBufferSeq[2] = { 0, 0 };
-    int32_t fRowHashGeometry[8] = { 0 };
+    int32_t fRowHashGeometry[9] = { 0 };
     uint64_t fBandAt = 0;
     uint32_t fWholeFrames = 0, fUnhashed = 0, fStatUnhashed = 0, fStatUnchanged = 0, fLastChangedRows = 0;
     uint64_t fStatBandRows = 0;
@@ -495,6 +495,38 @@ int main(void) {
         free(dbuf);
         free(dsurf);
     }
+
+    fb.fThreads = 1;
+    /* Two packed views over the same backing can use different pixel formats. */
+    surf.info.pixelFormat = FOURCC('B', 'G', 'R', 'A');
+    MiniIOSurface l10r = surf;
+    l10r.info.pixelFormat = FOURCC('l', '1', '0', 'r');
+    auto format_step = [&](MiniIOSurface *view, bool redraw) {
+        gNowNs += 27 * NSEC_PER_MSEC;
+        fb.fBase = flip_target(fb.fBase);
+        unsigned target = flip.shown ^ 1;
+        uint32_t previous = fb.fBufferSeq[target];
+        fb.drawLayer(view, fullSrc, fullDst);
+        bool drew = flip.drew;
+        flip_present();
+        compute_expected(&ref, view, fullSrc, fullDst, expected);
+        if (memcmp(flip.va[flip.shown], expected, (size_t)ph * fb.fRowBytes) != 0 || drew != redraw) {
+            fprintf(stderr, "format case %#x: drew %d, expected %d or pixel mismatch\n",
+                view->info.pixelFormat, drew, redraw);
+            exit(1);
+        }
+        assert(fb.fBufferSeq[target] == (redraw ? fb.fRowSeq : previous));
+    };
+    format_step(&surf, true);
+    format_step(&surf, false);
+    format_step(&l10r, true);
+    format_step(&l10r, false);
+    fill_band(&l10r, 30, 34, 0x9a5533ccu);
+    format_step(&l10r, true);
+    format_step(&surf, true);
+    format_step(&surf, false);
+    fill_band(&surf, 60, 65, 0xffab1234u);
+    format_step(&surf, true);
 
     free(surf.buf);
     free(bufA);

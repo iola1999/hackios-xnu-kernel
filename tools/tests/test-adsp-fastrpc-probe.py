@@ -692,6 +692,61 @@ int main(void) {
         assert(got == 0 && beof == 1);
         assert(rv_fd(R, APPS_STD_OP_FCLOSE, fd2, 0u, 0u, NULL) == 0);
 
+        /* Replacement streams use their own position; append streams still write at EOF. */
+        {
+            const char path[] = "/mnt/vendor/persist/sensors/registry/registry/parsed_file_list.csv";
+            const char local[] = VOL "/persist/sensors/registry/registry/parsed_file_list.csv";
+            const char env[] = "ADSP_LIBRARY_PATH";
+            int32_t first, second;
+            uint32_t pos;
+            uint32_t prim[2] = { 0, 4u }, ilens[2] = { 8u, 4u }, olens[1] = { 8u };
+            const void *in[2] = { prim, "row\n" };
+            uint32_t seek[3];
+            const void *seek_in[] = { seek };
+            const uint32_t seek_len[] = { sizeof(seek) };
+
+            assert(rv_fopen(R, env, path, "w", &first) == 0);
+            prim[0] = (uint32_t)first;
+            assert(rv(R, ADSP_FASTRPC_REV_APPS_STD, APPS_STD_OP_FWRITE, 2u, in, ilens, 1u, olens, o) == 0);
+            assert(rv_fopen(R, env, path, "w", &second) == 0 && second != first);
+            prim[0] = (uint32_t)second;
+            assert(rv(R, ADSP_FASTRPC_REV_APPS_STD, APPS_STD_OP_FWRITE, 2u, in, ilens, 1u, olens, o) == 0);
+            assert(rv_fd(R, APPS_STD_OP_FCLOSE, first, 0u, 0u, NULL) == 0);
+            assert(rv_fd(R, APPS_STD_OP_FFLUSH, second, 0u, 0u, NULL) == 0);
+            const struct fs_node *csv = fs_find(local);
+            assert(csv && csv->size == 4u && memcmp(csv->data, "row\n", 4u) == 0);
+
+            seek[0] = (uint32_t)second; seek[1] = 0; seek[2] = 0; /* rewind would change position */
+            assert(rv(R, ADSP_FASTRPC_REV_APPS_STD, APPS_STD_OP_FSEEK, 1u, seek_in, seek_len, 0u, NULL, NULL) == EINVAL);
+            assert(rv_fd(R, APPS_STD_OP_FTELL, second, 0u, 4u, o) == 0);
+            memcpy(&pos, o[0], 4u);
+            assert(pos == 4u);
+            assert(rv_fopen(R, env, path, "a", &first) == 0);
+            prim[0] = (uint32_t)first; in[1] = "tail";
+            assert(rv(R, ADSP_FASTRPC_REV_APPS_STD, APPS_STD_OP_FWRITE, 2u, in, ilens, 1u, olens, o) == 0);
+            assert(rv_fd(R, APPS_STD_OP_FCLOSE, first, 0u, 0u, NULL) == 0);
+            assert(csv->size == 8u && memcmp(csv->data, "row\ntail", 8u) == 0);
+
+            prim[0] = (uint32_t)second; in[1] = "next";
+            assert(rv(R, ADSP_FASTRPC_REV_APPS_STD, APPS_STD_OP_FWRITE, 2u, in, ilens, 1u, olens, o) == 0);
+            g_short_write = true;
+            assert(rv_fd(R, APPS_STD_OP_FFLUSH, second, 0u, 0u, NULL) == EIO);
+            assert(csv->size == 8u && memcmp(csv->data, "row\nneil", 8u) == 0);
+            assert(rv_fd(R, APPS_STD_OP_FSYNC, second, 0u, 0u, NULL) == 0);
+            assert(rv_fd(R, APPS_STD_OP_FCLOSE, second, 0u, 0u, NULL) == 0);
+            assert(csv->size == 8u && memcmp(csv->data, "row\nnext", 8u) == 0);
+
+            assert(rv_fopen(R, env, path, "w", &first) == 0);
+            struct adsp_fastrpc_fd *slot = adsp_fastrpc_fd_get(first);
+            slot->pos = INT64_MAX - 1u;
+            prim[0] = (uint32_t)first;
+            assert(rv(R, ADSP_FASTRPC_REV_APPS_STD, APPS_STD_OP_FWRITE, 2u, in, ilens, 1u, olens, o) == EFBIG);
+            seek[0] = (uint32_t)first; seek[1] = 2; seek[2] = 1; /* signed seek offset would overflow */
+            assert(rv(R, ADSP_FASTRPC_REV_APPS_STD, APPS_STD_OP_FSEEK, 1u, seek_in, seek_len, 0u, NULL, NULL) == EINVAL);
+            assert(slot->pos == INT64_MAX - 1u && slot->size == 0u);
+            assert(rv_fd(R, APPS_STD_OP_FCLOSE, first, 0u, 0u, NULL) == 0);
+        }
+
         /* Methods without a server here say which handle and method went unanswered. */
         mark = g_log_count;
         assert(rv_name(R, 20u, SL("x"), 0u, 4u, "x", 0u, NULL) == ENOSYS);

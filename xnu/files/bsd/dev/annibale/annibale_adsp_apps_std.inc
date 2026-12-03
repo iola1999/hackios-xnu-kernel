@@ -28,8 +28,8 @@
  * Android paths live on the data volume under /private/var/annibale/: /mnt/vendor/persist/
  * (writable, like the persist partition), /vendor/ and /odm/ (read-only, like their
  * partitions).  Other names do not exist here (ENOENT); ".." is refused (EACCES).
- * Reads load the whole file at open; writes are buffered and appended to the file on
- * fflush/fsync/fclose, the file itself being created (or truncated) at fopen.
+ * Reads load the whole file at open. Buffered writes use the stream position for "w"
+ * and append for "a" on fflush/fsync/fclose. Creation and truncation happen at fopen.
  */
 
 #define APPS_STD_OP_FOPEN           0u
@@ -74,8 +74,9 @@
 struct adsp_fastrpc_fd {
 	bool           used;
 	bool           writable;
+	bool           append;
 	bool           eof;
-	uint8_t       *data;      /* read: whole file; write: bytes not yet appended */
+	uint8_t       *data;      /* read: whole file; write: bytes not yet flushed */
 	uint64_t       size;      /* read: file size; write: buffered bytes */
 	uint64_t       pos;       /* read: position; write: bytes written so far */
 	uint64_t       cap;
@@ -189,7 +190,8 @@ adsp_apps_std_vfs_load(const char *local, uint8_t **data_out, uint64_t *size_out
 }
 
 static int
-adsp_apps_std_vfs_write(const char *local, const uint8_t *data, uint64_t len, bool create, bool truncate)
+adsp_apps_std_vfs_write(const char *local, const uint8_t *data, uint64_t len,
+    uint64_t offset, bool append, bool create, bool truncate)
 {
 	vfs_context_t ctx = vfs_context_kernel();
 	vnode_t vp = NULLVP;
@@ -200,8 +202,8 @@ adsp_apps_std_vfs_write(const char *local, const uint8_t *data, uint64_t len, bo
 		return err;
 	}
 	if (len > 0) {
-		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)len, 0, UIO_SYSSPACE,
-		    IO_APPEND | IO_SYNC, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)len, (off_t)offset, UIO_SYSSPACE,
+		    (append ? IO_APPEND : 0) | IO_SYNC, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
 		if (err == 0 && resid != 0) {
 			err = EIO;
 		}
@@ -449,7 +451,7 @@ adsp_apps_std_fopen1(const char *name, const char *mode, int32_t *fd_out)
 		if (!writable) {
 			return EROFS;
 		}
-		err = adsp_apps_std_vfs_write(local, NULL, 0, true, mode[0] == 'w');
+		err = adsp_apps_std_vfs_write(local, NULL, 0, 0, false, true, mode[0] == 'w');
 	} else {
 		err = adsp_apps_std_vfs_load(local, &slot->data, &slot->size);
 		slot->cap = slot->data != NULL ? slot->size : 0;
@@ -459,6 +461,7 @@ adsp_apps_std_fopen1(const char *name, const char *mode, int32_t *fd_out)
 	}
 	slot->used = true;
 	slot->writable = wr;
+	slot->append = mode[0] == 'a';
 	(void)strlcpy(slot->local, local, sizeof(slot->local));
 	*fd_out = (int32_t)(ADSP_FASTRPC_FD_BASE + i);
 	adsp_fastrpc_open_count++;
@@ -511,8 +514,12 @@ adsp_apps_std_flush(struct adsp_fastrpc_fd *slot)
 	int32_t err = 0;
 
 	if (slot->writable && slot->size > 0) {
-		err = adsp_apps_std_vfs_write(slot->local, slot->data, slot->size, false, false);
-		slot->size = 0;
+		uint64_t offset = slot->append ? 0 : slot->pos - slot->size;
+		err = adsp_apps_std_vfs_write(slot->local, slot->data, slot->size, offset, slot->append, false, false);
+		/* A positional retry overwrites any prefix accepted before an error. */
+		if (err == 0 || slot->append) {
+			slot->size = 0;
+		}
 	}
 	return err;
 }
@@ -522,6 +529,9 @@ adsp_apps_std_fwrite(struct adsp_fastrpc_fd *slot, const uint8_t *buf, uint32_t 
 {
 	if (!slot->writable) {
 		return EBADF;
+	}
+	if (!slot->append && slot->pos > (uint64_t)INT64_MAX - len) {
+		return EFBIG;
 	}
 	if (slot->size + len > slot->cap) {
 		uint64_t ncap = slot->cap == 0 ? 4096u : slot->cap;
@@ -899,7 +909,8 @@ adsp_fastrpc_handle_apps_std(uint32_t handle, uint32_t sc, struct adsp_fastrpc_r
 		memcpy(&whence, pra[0].pv + 8u, 4u);
 		int64_t base = whence == 0 ? 0 : (whence == 1 ? (int64_t)slot->pos :
 		    (whence == 2 ? (int64_t)(slot->writable ? slot->pos : slot->size) : -1));
-		if (base < 0 || base + off < 0 || (slot->writable && base + off != (int64_t)slot->pos)) {
+		if (base < 0 || (off > 0 && base > INT64_MAX - off) || base + off < 0 ||
+		    (slot->writable && base + off != (int64_t)slot->pos)) {
 			return EINVAL;
 		}
 		slot->pos = (uint64_t)(base + off);

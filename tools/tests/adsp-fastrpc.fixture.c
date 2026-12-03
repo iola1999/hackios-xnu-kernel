@@ -105,7 +105,9 @@ static int adsp_apps_std_vfs_load(const char *local, uint8_t **data_out, uint64_
     *size_out = f->size;
     return 0;
 }
-static int adsp_apps_std_vfs_write(const char *local, const uint8_t *data, uint64_t len, bool create, bool truncate) {
+static bool g_short_write;
+static int adsp_apps_std_vfs_write(const char *local, const uint8_t *data, uint64_t len,
+    uint64_t offset, bool append, bool create, bool truncate) {
     struct fs_node *f = fs_find(local);
     g_vfs_calls++;
     if (f == NULL) {
@@ -118,10 +120,19 @@ static int adsp_apps_std_vfs_write(const char *local, const uint8_t *data, uint6
     }
     if (f->dir) return EISDIR;
     if (truncate) f->size = 0;
-    if (f->size + len > sizeof(f->data)) return EFBIG;
-    if (len > 0) memcpy(f->data + f->size, data, len);
-    f->size += len;
-    return 0;
+    if (append) offset = f->size;
+    bool short_write = len > 1u && g_short_write;
+    if (short_write) {
+        g_short_write = false;
+        len /= 2u;
+    }
+    if (offset > sizeof(f->data) || len > sizeof(f->data) - offset) return EFBIG;
+    if (len > 0) {
+        if (offset > f->size) memset(f->data + f->size, 0, offset - f->size);
+        memcpy(f->data + offset, data, len);
+        if (offset + len > f->size) f->size = offset + len;
+    }
+    return short_write ? EIO : 0;
 }
 /* Records { u32 ino, u8 namlen, name, NUL } for ".", ".." and the direct children, like VNOP_READDIR. */
 static int adsp_apps_std_vfs_listdir(const char *local, uint8_t **blob_out, uint32_t *len_out) {

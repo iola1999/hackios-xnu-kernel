@@ -355,7 +355,9 @@ IOMobileFramebuffer::hashRows(RowJob * job, unsigned share, unsigned shares)
 bool
 IOMobileFramebuffer::dirtyBand(RowJob * job)
 {
-	int32_t geometry[8] = { job->sx, job->sy, job->sw, job->sh, job->px0, job->py0, job->px1, job->py1 };
+	// Identical source words can produce different scanout pixels after a format change.
+	int32_t geometry[9] = { job->sx, job->sy, job->sw, job->sh, job->px0, job->py0, job->px1, job->py1,
+	    static_cast<int32_t>(job->pixelFormat) };
 	int32_t first = -1, last = -1, changed = 0;
 	int64_t span = job->py1 - job->py0;
 	uint64_t now = mach_absolute_time(), gap;

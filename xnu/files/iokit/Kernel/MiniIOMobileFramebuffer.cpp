@@ -313,7 +313,7 @@ public:
 	uint32_t *      fRowChanged;
 	uint32_t        fRowHashSize, fRowHashRows;
 	uint32_t        fRowSeq, fAllChangedSeq, fBufferSeq[2];
-	int32_t         fRowHashGeometry[8];
+	int32_t         fRowHashGeometry[9];
 	uint64_t        fBandAt;                /* when the frame before came; frames in a row that changed whole, frames unhashed since */
 	uint32_t        fWholeFrames, fUnhashed, fStatUnhashed, fLastChangedRows;
 	uint32_t        fSourceTl;
