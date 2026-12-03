@@ -378,6 +378,7 @@ modem_sync_sysctls(void)
 #include "annibale_modem_proxy.inc"
 #include "annibale_modem_boot.inc"
 #include "annibale_modem_svc.inc"
+#include "annibale_modem_trace.inc"
 extern void annibale_tftp_start(uint32_t instance);
 extern void annibale_bb_start(void);
 extern void annibale_bb_poll(void);
@@ -677,6 +678,7 @@ modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tl
 		return EINVAL;
 	}
 	int error = annibale_qrtr.send(s->qrtr_port, s->node, s->port, buf, n);
+	modem_nas_trace_sent(slot_idx, msg_id, s->next_txn, error);
 	if (error == 0 && slot_idx == SLOT_NAS && msg_id == QMI_NAS_GET_SERVING_SYSTEM) {
 		nas_serving_txn = s->next_txn;
 	}
@@ -709,15 +711,18 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 
 	lck_mtx_lock(&modem_lock);
 	switch (slot_idx) {
-	case SLOT_UIM:
+	case SLOT_UIM: {
+		bool current = qmi_slots[SLOT_UIM].online && from_node == QRTR_NODE_MPSS &&
+		    from_port == qmi_slots[SLOT_UIM].port && (size_t)7 + tlv_len == size;
+		modem_nas_trace_uim_rx(current, qmi_flags, msg_id, txn_id, tlvs, tlv_len);
 		if (qmi_slots[SLOT_UIM].online && from_node == qmi_slots[SLOT_UIM].node && from_port == qmi_slots[SLOT_UIM].port &&
-		    modem_uim_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &modem_status.sim_state, txn_id,
-		    qmi_slots[SLOT_UIM].online && from_node == QRTR_NODE_MPSS && (size_t)7 + tlv_len == size) && modem_bb_arg == 0) {
+		    modem_uim_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &modem_status.sim_state, txn_id, current) && modem_bb_arg == 0) {
 			if (modem_uim_query_status() != 0) {
 				qmi_slots[SLOT_UIM].queried = false;
 			}
 		}
 		break;
+	}
 	case SLOT_DMS: {
 		static bool uim_requeried_online;
 		uint8_t mode = 0;
@@ -825,6 +830,7 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 		return;
 	}
 	lck_mtx_lock(&modem_lock);
+	modem_nas_trace_service(slot_idx, arrived, node, port);
 	if (slot_idx == SLOT_NAS) {
 		bool selected = qmi_slots[slot_idx].online && qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port;
 		if (arrived && selected) {
@@ -1167,6 +1173,7 @@ annibale_modem_init(void)
 	modem_inited = true;
 	PE_parse_boot_argn("modem", &modem_boot_arg, sizeof(modem_boot_arg));
 	PE_parse_boot_argn("modem_no_wds", &modem_no_wds_arg, sizeof(modem_no_wds_arg));
+	PE_parse_boot_argn("modem_nas_trace", &modem_nas_trace_arg, sizeof(modem_nas_trace_arg));
 	PE_parse_boot_argn("modem_uim_extended", &modem_uim_extended_arg, sizeof(modem_uim_extended_arg));
 	PE_parse_boot_argn("bb", &modem_bb_arg, sizeof(modem_bb_arg));
 

@@ -77,6 +77,9 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 			return;
 		}
 		if (!modem_nas_serving_tlvs(tlvs, tlv_len, response)) {
+			if (response) {
+				modem_nas_trace_rx(node, port, txn, "nas-rejected", 0);
+			}
 			return;
 		}
 		uint8_t reg = 0, rat = 0;
@@ -86,6 +89,7 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 			/* A valid indication supersedes any query sent before it. */
 			nas_serving_txn = 0;
 			modem_nas_set_registration(reg);
+			modem_nas_trace_rx(node, port, response ? txn : 0, response ? "nas-response" : "nas-indication", reg);
 			if (mcc != 0) {
 				modem_status.mcc = mcc;
 				modem_status.mnc = mnc;
@@ -94,6 +98,8 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 				strlcpy(modem_status.rat, modem_rat_to_string(rat), sizeof(modem_status.rat));
 			}
 			printf("annibale-modem: QMI NAS reg=%u rat=%s\n", reg, modem_status.rat);
+		} else if (response) {
+			modem_nas_trace_rx(node, port, txn, "nas-rejected", 0);
 		}
 	} else if (msg_id == QMI_NAS_GET_SIG_INFO || msg_id == QMI_NAS_SIG_INFO_IND ||
 	    msg_id == QMI_NAS_GET_SIGNAL_STRENGTH) {

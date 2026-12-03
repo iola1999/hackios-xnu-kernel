@@ -12,6 +12,8 @@ static uint16_t modem_uim_extended_txn;
 
 #include "annibale_modem_uim_layout.inc"
 
+#define UIM_MAX_PHYSICAL_SLOTS 5u
+
 struct uim_app_diag {
 	bool found;
 	uint8_t type, state, perso, pin1, upin, replaces;
@@ -121,13 +123,17 @@ modem_uim_parse_card_slots(const uint8_t *cv, uint16_t clen, size_t off, uint8_t
 }
 
 static bool
-modem_uim_parse_phys_slots(const uint8_t *sv, uint16_t slen)
+modem_uim_parse_phys_slots(const uint8_t *sv, uint16_t slen, uint8_t *physical_map)
 {
 	if (sv == NULL || slen < 1u) {
 		return false;
 	}
 	uint8_t num_slots = sv[0];
 	size_t off = 1u;
+	unsigned active_logical = 0;
+	if (physical_map != NULL && num_slots > UIM_MAX_PHYSICAL_SLOTS) {
+		return false;
+	}
 
 	for (uint8_t s = 0; s < num_slots; s++) {
 		if (off + 10u > slen) {
@@ -143,7 +149,17 @@ modem_uim_parse_phys_slots(const uint8_t *sv, uint16_t slen)
 			return false;
 		}
 		off += iccid_len;
-		printf("annibale-modem: QMI UIM phys_slot%u=(card=%u active=%u logical=%u)\n", s, card_st, slot_st, logical);
+		if (physical_map == NULL) {
+			printf("annibale-modem: QMI UIM phys_slot%u=(card=%u active=%u logical=%u)\n", s, card_st, slot_st, logical);
+		} else if (slot_st == 1u) {
+			if (logical == 0 || logical > UIM_MAX_PHYSICAL_SLOTS || (active_logical & (1u << logical)) != 0) {
+				return false;
+			}
+			active_logical |= 1u << logical;
+			physical_map[logical - 1u] = card_st == 2u ? (uint8_t)(s + 1u) : 0;
+		} else if (slot_st != 0u) {
+			return false;
+		}
 	}
 	return off == slen;
 }
@@ -273,7 +289,7 @@ modem_uim_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uin
 		if (diagnostic && indication && !modem_uim_phys_indication_tlvs(tlvs, tlv_len)) {
 			return false;
 		}
-		bool parsed = modem_uim_parse_phys_slots(status, vlen);
+		bool parsed = modem_uim_parse_phys_slots(status, vlen, NULL);
 		if (diagnostic && indication && parsed) {
 			modem_uim_extended_txn = 0;
 		}

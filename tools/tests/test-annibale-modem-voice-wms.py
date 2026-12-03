@@ -50,6 +50,11 @@ static void lck_mtx_lock(bool *lock) { assert(!*lock); *lock = true; }
 static void lck_mtx_unlock(bool *lock) { assert(*lock); *lock = false; }
 static void modem_sync_sysctls(void) { assert(modem_lock); }
 static void modem_nas_forget_endpoint(void) { assert(0); }
+static void modem_nas_trace_service(unsigned slot, bool arrived, uint32_t node, uint32_t port)
+{
+    (void)slot; (void)arrived; (void)node; (void)port;
+    assert(modem_lock);
+}
 static void annibale_ipa_configure_v4(uint32_t ip, uint32_t gw, uint32_t mask,
     uint32_t dns1, uint32_t dns2, uint32_t mtu) {
     (void)ip; (void)gw; (void)mask; (void)dns1; (void)dns2; (void)mtu;

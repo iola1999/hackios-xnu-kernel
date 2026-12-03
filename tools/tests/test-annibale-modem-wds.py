@@ -45,6 +45,11 @@ static void modem_sync_sysctls(void) { assert(modem_lock == 1); sync_count++; }
 static void lck_mtx_lock(unsigned *lock) { assert(*lock == 0); *lock = 1; }
 static void lck_mtx_unlock(unsigned *lock) { assert(*lock == 1); *lock = 0; }
 static void modem_nas_forget_endpoint(void) { assert(0); }
+static void modem_nas_trace_service(unsigned slot, bool arrived, uint32_t node, uint32_t port)
+{
+    (void)slot; (void)arrived; (void)node; (void)port;
+    assert(modem_lock);
+}
 #define QRTR_NODE_MPSS 0u
 static void annibale_ipa_configure_v4(uint32_t ip, uint32_t gw, uint32_t mask,
     uint32_t dns1, uint32_t dns2, uint32_t mtu)

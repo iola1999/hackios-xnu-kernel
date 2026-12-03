@@ -73,6 +73,12 @@ static int modem_qmi_send(unsigned slot, uint16_t message, const void *tlvs, uns
 }
 __UIM_QUERY__
 
+static void modem_nas_trace_uim_rx(bool current, uint8_t flags, uint16_t msg,
+    uint16_t txn, const uint8_t *tlvs, uint16_t len)
+{
+    (void)current; (void)flags; (void)msg; (void)txn; (void)tlvs; (void)len;
+}
+
 static void deliver_slot_event(uint32_t from_node, uint32_t from_port, uint8_t qmi_flags,
                                uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len)
 {
@@ -283,7 +289,7 @@ int main(void) {
 
 def main() -> None:
     modem = MODEM.read_text()
-    offset = modem.index("\tcase SLOT_UIM:\n")
+    offset = modem.index("\tcase SLOT_UIM: {\n")
     dispatch = modem[offset:modem.index("\tcase SLOT_DMS:", offset)]
     code = HARNESS.replace("__UIM_INC__", UIM_INC.read_text()).replace("__UIM_DISPATCH__", dispatch)
     qmi = UIM_INC.with_name("annibale_qmi.c").read_text()
