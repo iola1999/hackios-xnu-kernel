@@ -389,7 +389,7 @@ IOMobileFramebuffer::compositeLayerOver(MiniIOSurface * s, const int32_t * src, 
 /* Single-layer 32-bit swaps take drawLayer(); multi-layer swaps composite back-to-front (3 -> 0). */
 void
 IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t set,
-    bool report, uint32_t * layersOut, MiniIOSurface ** recordedOut, bool * clearedBlackOut)
+    bool report, uint32_t * layersOut, MiniIOSurface ** recordedOut, bool * clearedBlackOut, RowTiming * timing)
 {
 	uint32_t layers = 0;
 	bool hasUnderlay = false;
@@ -467,7 +467,7 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 			if (hasUnderlay) {
 				compositeLayerOver(s, src, dst);
 			} else {
-				drawLayer(s, src, dst);
+				drawLayer(s, src, dst, fSingleLayer ? timing : NULL);
 			}
 			hasUnderlay = true;
 			if (layer == 0) {

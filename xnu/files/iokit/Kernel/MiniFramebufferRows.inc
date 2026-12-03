@@ -548,3 +548,153 @@ IOMobileFramebuffer::drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, in
 	flip_dpu_scale_finish();
 	return true;
 }
+
+/*
+ * Put a rectangle of a 32-bit surface on the screen. `dst` is in display coordinates; the
+ * panel may be of another size, and the layer itself may be scaled: both are done in one
+ * step, bilinear (or nearest neighbour: fb_filter=0).
+ */
+void
+IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, RowTiming * timing)
+{
+	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
+	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
+	int32_t px0, py0, px1, py1, cx0, cx1;
+	unsigned targetBuf = flip.ready ? (unsigned) (flip.shown ^ 1) : 0;
+	bool filter = gFilter == 1 || (gFilter == 2 && (fSettling || fFilterFrame));
+	RowJob job = {};
+
+	if (sw <= 0 || sh <= 0) {
+		sx = sy = 0;
+		sw = (int32_t) s->info.width;
+		sh = (int32_t) s->info.height;
+	}
+	if (dw <= 0 || dh <= 0) {
+		dx = dy = 0;
+		dw = (int32_t) fWidth;
+		dh = (int32_t) fHeight;
+	}
+	if (sx < 0 || sy < 0 || (uint32_t) (sx + sw) > s->info.width || (uint32_t) (sy + sh) > s->info.height) {
+		return;
+	}
+	/* the rectangle on the panel */
+	px0 = (int32_t) ((int64_t) dx * fPanelWidth / fWidth);
+	py0 = (int32_t) ((int64_t) dy * fPanelHeight / fHeight);
+	px1 = (int32_t) ((int64_t) (dx + dw) * fPanelWidth / fWidth);
+	py1 = (int32_t) ((int64_t) (dy + dh) * fPanelHeight / fHeight);
+	if (px1 <= px0 || py1 <= py0) {
+		return;
+	}
+	if (fSingleLayer && drawDpuScaled(s, sx, sy, sw, sh, px0, py0, px1, py1)) {
+		fRowHashRows = 0;
+		return;
+	}
+	if (!fSingleLayer && flip_dpu_scale_fallback()) {
+		fRowHashRows = 0;
+		fAllChangedSeq = ++fRowSeq;
+	}
+	if (filter && fBlendRowSize < (uint32_t) sw) {
+		if (fBlendRow != NULL) {
+			IODelete(fBlendRow, uint32_t, fBlendRowSize);
+		}
+		for (unsigned i = 0; i + 1 < fThreads; i++) {
+			if (fHelperBlend[i] != NULL) {
+				IODelete(fHelperBlend[i], uint32_t, fBlendRowSize);
+			}
+		}
+		fBlendRowSize = (uint32_t) sw;
+		fBlendRow = IONew(uint32_t, fBlendRowSize);
+		for (unsigned i = 0; i + 1 < fThreads; i++) {
+			fHelperBlend[i] = IONew(uint32_t, fBlendRowSize);
+			if (fHelperBlend[i] == NULL && fBlendRow != NULL) {
+				IODelete(fBlendRow, uint32_t, fBlendRowSize);
+				fBlendRow = NULL;
+			}
+		}
+		if (fBlendRow == NULL) {
+			fBlendRowSize = 0;
+		}
+	}
+	filter = filter && fBlendRow != NULL;
+	cx0 = px0 < 0 ? 0 : px0;
+	cx1 = (uint32_t) px1 > fPanelWidth ? (int32_t) fPanelWidth : px1;
+	job.pixels = s->pixels();
+	job.stride = s->info.bytesPerRow;
+	job.pixelFormat = s->info.pixelFormat;
+	job.sx = sx; job.sy = sy; job.sw = sw; job.sh = sh;
+	job.px0 = px0; job.py0 = py0; job.px1 = px1; job.py1 = py1;
+	job.cx0 = cx0; job.cx1 = cx1;
+	job.bufferSeq = fBufferSeq[targetBuf];
+	job.filter = filter;
+	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
+	fLastBufSeqBefore = job.bufferSeq;
+	uint64_t dirty_began = timing ? mach_absolute_time() : 0;
+	bool has_dirty_band = dirtyBand(&job);
+	if (timing) {
+		timing->dirty = mach_absolute_time() - dirty_began;
+		timing->mode = "unchanged";
+	}
+	if (!has_dirty_band) {
+		fStatUnchanged++;
+		return;
+	}
+	fIslandFresh = fIslandFresh || (!fSingleLayer && islandCovers(cx0, py0, cx1, py1));
+	if (fSingleLayer && (cx0 > 0 || py0 > 0 || cx1 < (int32_t) fPanelWidth || py1 < (int32_t) fPanelHeight)) {
+		int32_t cy0 = py0 < 0 ? 0 : py0;
+		int32_t cy1 = (uint32_t) py1 > fPanelHeight ? (int32_t) fPanelHeight : py1;
+
+		for (int32_t y = 0; y < cy0; y++) {
+			bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
+		}
+		for (int32_t y = cy1; y < (int32_t) fPanelHeight; y++) {
+			bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
+		}
+		for (int32_t y = cy0; y < cy1; y++) {
+			if (cx0 > 0) {
+				bzero(fBase + (size_t) y * fRowBytes, (size_t) cx0 * 4);
+			}
+			if (cx1 < (int32_t) fPanelWidth) {
+				bzero(fBase + (size_t) y * fRowBytes + (size_t) cx1 * 4, (size_t) (fPanelWidth - cx1) * 4);
+			}
+		}
+		flip_whole();
+	}
+	/* which pixel of a source row each pixel of a panel row takes: worked out once per geometry */
+	{
+		int32_t colGeom[5] = { sx, sw, px0, px1, (int32_t) filter };
+		if (!fColumnValid || memcmp(colGeom, fColumnGeometry, sizeof(colGeom)) != 0) {
+			for (int32_t x = cx0; x < cx1; x++) {
+				if (filter) {
+					int64_t at = sample_at(x - px0, sw, px1 - px0);
+
+					fColumn[x] = (uint32_t) (at >> 8);
+					fColumnWeight[x] = (uint16_t) (fColumn[x] + 1 < (uint32_t) sw ? at & 255 : 0);
+				} else {
+					fColumn[x] = (uint32_t) (sx + (int64_t) (x - px0) * sw / (px1 - px0));
+				}
+			}
+			memcpy(fColumnGeometry, colGeom, sizeof(colGeom));
+			fColumnValid = true;
+		}
+	}
+	fDrewNearest = fDrewNearest || (gFilter == 2 && !fSettling && !fFilterFrame);
+	flip_band(&job.by0, &job.by1, job.py0, job.py1);
+	fLastBy0 = job.by0;
+	fLastBy1 = job.by1;
+	fLastAllDirty = job.allDirty;
+	fStatBandRows += (uint64_t) (job.by1 - job.by0);
+	bool inline_draw = fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads || !shouldParallelDraw(&job);
+	uint64_t draw_began = timing ? mach_absolute_time() : 0;
+	if (inline_draw) {
+		drawRows(&job, job.by0, job.by1, fBlendRow);
+	} else {
+		runHelperRows(&job, fBlendRow);
+	}
+	if (timing) {
+		timing->draw = mach_absolute_time() - draw_began;
+		timing->mode = inline_draw ? "inline" : "helper";
+		timing->band = job.by1 > job.by0 ? static_cast<uint32_t>(job.by1 - job.by0) : 0;
+	}
+	fBufferSeq[targetBuf] = fRowSeq;
+	fLastBufSeqAfter = fRowSeq;
+}

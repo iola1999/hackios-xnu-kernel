@@ -124,6 +124,7 @@ static void flip_present(void) {
 }
 
 struct RowJob;
+__ROW_TIMING__
 class IOMobileFramebuffer {
 public:
     uint8_t *fBase = NULL;
@@ -161,7 +162,7 @@ public:
     void islandMask(struct fb_island_mask *m, uint32_t gw, uint32_t gh);
     bool islandCovers(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
     void islandPanel(void);
-    void drawLayer(MiniIOSurface *s, const int32_t *src, const int32_t *dst);
+    void drawLayer(MiniIOSurface *s, const int32_t *src, const int32_t *dst, RowTiming *timing = NULL);
     bool drawDpuScaled(MiniIOSurface *s, int32_t sx, int32_t sy, int32_t sw, int32_t sh,
                        int32_t px0, int32_t py0, int32_t px1, int32_t py1);
     void runHelperRows(struct RowJob *job, uint32_t *blendRow);
@@ -209,7 +210,6 @@ static bool flip_dpu_scale_fallback(void) {
 }
 
 __ROWS_INC__
-__DRAW_LAYER__
 
 static void compute_expected(IOMobileFramebuffer *ref, MiniIOSurface *surf, const int32_t *src,
                              const int32_t *dst, uint8_t *expected) {
@@ -576,10 +576,13 @@ int main(void) {
 """
 
 
-def extract_draw_layer(cpp_text: str) -> str:
-    start = cpp_text.index("void\nIOMobileFramebuffer::drawLayer(")
-    end = cpp_text.index("\n/*\n * How evenly the frames", start)
-    return cpp_text[start:end]
+def render_fb_harness(harness: str, rows_text: str, dpu_copy_text: str) -> str:
+    cpp_text = FB_CPP.read_text()
+    start = cpp_text.index("struct RowTiming {")
+    end = cpp_text.index("\n};", start) + len("\n};")
+    return (harness.replace("__ROW_TIMING__", cpp_text[start:end])
+            .replace("__DPU_COPY_ROWS__", dpu_copy_text)
+            .replace("__ROWS_INC__", rows_text))
 
 
 def extract_dpu_copy_rows(dpu_text: str) -> str:
@@ -770,16 +773,12 @@ def run_iova_case(priv_text: str, smmu_text: str, bo_text: str) -> subprocess.Co
         return subprocess.run([str(exe)], capture_output=True, text=True)
 
 
-def run_fb_case(rows_text: str, draw_text: str, dpu_copy_text: str) -> subprocess.CompletedProcess:
+def run_fb_case(rows_text: str, dpu_copy_text: str) -> subprocess.CompletedProcess:
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp)
         (td / "MiniFramebufferScale.h").write_text(SCALE_H.read_text())
         (td / "MiniFramebufferIsland.h").write_text(ISLAND_H.read_text())
-        code = (
-            FB_HARNESS.replace("__DPU_COPY_ROWS__", dpu_copy_text)
-            .replace("__ROWS_INC__", rows_text)
-            .replace("__DRAW_LAYER__", draw_text)
-        )
+        code = render_fb_harness(FB_HARNESS, rows_text, dpu_copy_text)
         src = td / "test_fb.cpp"
         exe = td / "test_fb"
         src.write_text(code)
@@ -809,19 +808,18 @@ def run_pipe_case(pipecache_text: str) -> subprocess.CompletedProcess:
 
 def main() -> None:
     rows_text = ROWS_INC.read_text()
-    draw_text = extract_draw_layer(FB_CPP.read_text())
     dpu_copy_text = extract_dpu_copy_rows(DPU_SCALE_INC.read_text())
 
-    res = run_fb_case(rows_text, draw_text, dpu_copy_text)
+    res = run_fb_case(rows_text, dpu_copy_text)
     if res.returncode != 0:
         sys.stderr.write(res.stderr)
         sys.exit(1)
     print(res.stdout.strip())
 
     # Mutation 1: simulate uninitialized stack garbage in job.bufferSeq (the G23/G24 regression).
-    mut1_draw = draw_text.replace("job.bufferSeq = fBufferSeq[targetBuf];", "job.bufferSeq = 0xfffffe00u;")
-    assert mut1_draw != draw_text, "mutation 1 target missing"
-    assert run_fb_case(rows_text, mut1_draw, dpu_copy_text).returncode != 0, "mutation 1 unexpectedly passed"
+    mut1_rows = rows_text.replace("job.bufferSeq = fBufferSeq[targetBuf];", "job.bufferSeq = 0xfffffe00u;")
+    assert mut1_rows != rows_text, "mutation 1 target missing"
+    assert run_fb_case(mut1_rows, dpu_copy_text).returncode != 0, "mutation 1 unexpectedly passed"
 
     # Mutation 2: drop fAllChangedSeq > job->bufferSeq check in dirtyBand.
     mut2_rows = rows_text.replace(
@@ -829,7 +827,7 @@ def main() -> None:
         "job->allDirty = !known;",
     )
     assert mut2_rows != rows_text, "mutation 2 target missing"
-    assert run_fb_case(mut2_rows, draw_text, dpu_copy_text).returncode != 0, "mutation 2 unexpectedly passed"
+    assert run_fb_case(mut2_rows, dpu_copy_text).returncode != 0, "mutation 2 unexpectedly passed"
 
     pipecache_text = PIPECACHE_INC.read_text()
     pres = run_pipe_case(pipecache_text)

@@ -8,7 +8,7 @@
    and l10r arithmetic; a hole rectangle given at build time (synthetic values, test only) joins the
    island; what a frame's island rows cost on this host.
 2. The header builds for arm64 freestanding with general registers only (no floating point), as C and C++.
-3. The driver: MiniFramebufferRows.inc and drawLayer() of MiniIOMobileFramebuffer.cpp in the harness of
+3. The driver: MiniFramebufferRows.inc, including drawLayer(), in the harness of
    test-fb-flip-rows.py. One-layer frames, double-buffered and drawing only changed rows, equal a whole
    redraw with the island applied once; a frame of several layers leaves it to islandPanel() and equals
    the one-layer frame; the fb_dpu_scale copy gets it in display pixels (BGRA and l10r); the surface is
@@ -452,9 +452,8 @@ def flip_rows_module():
 
 def driver_case(mod, rows_text: str) -> subprocess.CompletedProcess:
     harness = mod.FB_HARNESS.replace("int main(void) {", "__attribute__((unused)) static int flip_rows_main(void) {", 1)
-    code = (harness.replace("__DPU_COPY_ROWS__", mod.extract_dpu_copy_rows(mod.DPU_SCALE_INC.read_text()))
-            .replace("__ROWS_INC__", rows_text)
-            .replace("__DRAW_LAYER__", mod.extract_draw_layer(mod.FB_CPP.read_text()))) + DRIVER_MAIN
+    dpu_copy_text = mod.extract_dpu_copy_rows(mod.DPU_SCALE_INC.read_text())
+    code = mod.render_fb_harness(harness, rows_text, dpu_copy_text) + DRIVER_MAIN
     with tempfile.TemporaryDirectory(prefix="fb-island-driver-") as tmp:
         td = Path(tmp)
         (td / "MiniFramebufferScale.h").write_text(mod.SCALE_H.read_text())
