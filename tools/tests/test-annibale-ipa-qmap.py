@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Exercise the production pdp_ip0 QMAP path with in-memory mbuf/ifnet stubs."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+src = (Path(__file__).resolve().parents[2] / "xnu/files/bsd/dev/annibale/annibale_ipa.c").read_text()
+def part(start, end):
+    a = src.index(start)
+    return src[a:src.index(end, a)]
+
+HARNESS = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#define ETHER_ADDR_LEN 6
+#define ETHER_HDR_LEN 14
+#define ETHERTYPE_IP 0x0800
+#define ETHERTYPE_IPV6 0x86dd
+#define MBUF_DONTWAIT 0
+#define Z_NOWAIT 0
+#define Z_WAITOK 0
+#define DLT_EN10MB 1
+#define bzero(p, n) memset(p, 0, n)
+typedef int errno_t;
+typedef void *ifnet_t;
+struct mbuf { size_t length; uint8_t bytes[2048]; uint8_t *data, *header; };
+typedef struct mbuf *mbuf_t;
+struct ifnet_stat_increment_param { uint32_t packets_in, bytes_in; };
+static int ipa_lock;
+static void lck_mtx_lock(int *lock) { assert(!*lock); *lock = 1; }
+static void lck_mtx_unlock(int *lock) { assert(*lock); *lock = 0; }
+static void *kalloc_data(size_t size, int flags) { (void)flags; return malloc(size); }
+static void kfree_data(void *p, size_t size) { (void)size; free(p); }
+static int mbuf_allocpacket(int flags, size_t size, unsigned *chunks, mbuf_t *out)
+{
+    (void)flags; (void)chunks;
+    assert(size <= sizeof((*out)->bytes));
+    *out = calloc(1, sizeof(**out));
+    assert(*out);
+    (*out)->data = (*out)->bytes;
+    (*out)->length = size;
+    return 0;
+}
+static void mbuf_freem(mbuf_t p) { free(p); }
+static void *mbuf_data(mbuf_t p) { return p->data; }
+static size_t mbuf_pkthdr_len(mbuf_t p) { return p->length; }
+static void mbuf_pkthdr_setrcvif(mbuf_t p, ifnet_t ifp) { (void)p; assert(ifp); }
+static void mbuf_pkthdr_setheader(mbuf_t p, void *h) { p->header = h; }
+static void mbuf_pkthdr_adjustlen(mbuf_t p, int delta) { p->length += delta; }
+static void mbuf_setdata(mbuf_t p, void *d, size_t size) { p->data = d; assert(p->length == size); }
+static int mbuf_copyback(mbuf_t p, size_t off, size_t size, const void *d, int flags)
+{ (void)flags; assert(off + size <= p->length); memcpy(p->data + off, d, size); return 0; }
+static int mbuf_copydata(mbuf_t p, size_t off, size_t size, void *d)
+{ assert(off + size <= p->length); memcpy(d, p->data + off, size); return 0; }
+static void bpf_tap_in(ifnet_t i, int t, mbuf_t p, void *h, size_t n)
+{ assert(i && t == DLT_EN10MB && h == p->header && n == ETHER_HDR_LEN); }
+static void bpf_tap_out(ifnet_t i, int t, mbuf_t p, void *h, size_t n)
+{ assert(i && t == DLT_EN10MB && p && !h && !n); }
+static void ifnet_stat_increment_out(ifnet_t i, int p, uint32_t n, int err)
+{ assert(i && (err ? !p && !n : p == 1 && n)); }
+/* RFC 5737 addresses, UDP length 9, IPv4 header checksum 0x4e99, no UDP checksum. */
+static const uint8_t ip[] = {
+    0x45, 0, 0, 29, 0, 0, 0x40, 0, 64, 17, 0x4e, 0x99, 192, 0, 2, 1, 198, 51, 100, 2,
+    0x10, 0, 0x20, 0, 0, 9, 0, 0, 0x42,
+};
+static unsigned received;
+static void (*after_receive)(void);
+static void ifnet_input(ifnet_t ifp, mbuf_t p, struct ifnet_stat_increment_param *stats)
+{
+    assert(ifp && !ipa_lock && p->header[12] == 8 && !p->header[13]);
+    assert(p->data == p->header + ETHER_HDR_LEN && p->length == sizeof(ip));
+    assert(!memcmp(p->data, ip, sizeof(ip)));
+    assert(stats->packets_in == 1 && stats->bytes_in == ETHER_HDR_LEN + sizeof(ip));
+    received++;
+    mbuf_freem(p);
+    if (after_receive) {
+        after_receive();
+    }
+}
+''' + part('#define IPA_DEFAULT_MTU', 'static LCK_GRP_DECLARE') + part('static ifnet_t ipa_ifp;', 'SYSCTL_DECL') + part('/* Inject an Ethernet-framed', 'static errno_t\nipa_ioctl(') + part('void\nannibale_ipa_set_tx_handler(', 'void\nannibale_ipa_configure_v4(') + r'''
+static uint8_t wire[36];
+static unsigned transmitted;
+static int capture(const uint8_t *frame, size_t size)
+{
+    assert(!ipa_lock && size == sizeof(wire));
+    memcpy(wire, frame, size);
+    transmitted++;
+    return 0;
+}
+static void change_mux(void)
+{
+    after_receive = NULL;
+    annibale_ipa_set_tx_handler(capture, 8);
+}
+static int output_ip(void)
+{
+    mbuf_t m;
+    unsigned chunks = 1;
+    mbuf_allocpacket(0, ETHER_HDR_LEN + sizeof(ip), &chunks, &m);
+    m->data[12] = 8;
+    memcpy(m->data + ETHER_HDR_LEN, ip, sizeof(ip));
+    return ipa_output(ipa_ifp, m);
+}
+int main(void)
+{
+    uint8_t aggregate[4 * sizeof(wire)];
+    ipa_ifp = &ipa_lock;
+    (void)ipa_inited;
+    ipa_link_up = true;
+    annibale_ipa_set_tx_handler(capture, 7);
+    assert(output_ip() == 0 && transmitted == 1);
+    assert(wire[0] == 3 && wire[1] == 7 && wire[2] == 0 && wire[3] == 32);
+    assert(!memcmp(wire + 4, ip, sizeof(ip)) && !wire[33] && !wire[34] && !wire[35]);
+    for (size_t i = 0; i < 4; i++) {
+        memcpy(aggregate + i * sizeof(wire), wire, sizeof(wire));
+    }
+    aggregate[sizeof(wire) + 1] = 8;        /* Valid IPv4 data, different mux. */
+    aggregate[2 * sizeof(wire)] |= 0x80;    /* Control bit: never deliver as IP. */
+    after_receive = change_mux;
+    annibale_ipa_rx_qmap(aggregate, sizeof(aggregate));
+    assert(received == 2 && ipa_state.rx_pkts == 2); /* Both MUX 7 frames use the batch snapshot. */
+    annibale_ipa_rx_qmap(wire, sizeof(wire)); /* New batch follows MUX 8. */
+    assert(received == 2);
+    annibale_ipa_set_tx_handler(capture, 0); /* Zero preserves the configured MUX. */
+    assert(output_ip() == 0 && transmitted == 2 && wire[1] == 8);
+    annibale_ipa_rx_qmap(wire, sizeof(wire) - 1);
+    assert(received == 2);
+    annibale_ipa_rx_qmap(wire, sizeof(wire));
+    assert(received == 3);
+    annibale_ipa_set_tx_handler(NULL, 0);
+    assert(output_ip() == 0 && transmitted == 2 && ipa_state.tx_drops == 1);
+    return 0;
+}
+'''
+
+with tempfile.TemporaryDirectory() as tmp:
+    source = Path(tmp) / "test.c"
+    exe = source.with_suffix("")
+    source.write_text(HARNESS)
+    subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                    "-fno-sanitize-recover=all", str(source), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+    print("PASS: pdp_ip0 IPv4 QMAP framing, mux selection and decap")

@@ -48,7 +48,9 @@ What is generic: GICv3, the timer, PSCI SMP, the display (the UEFI's framebuffer
 - **GPU**: `xnu/files/bsd/dev/adreno8/` implements Adreno 830 support. The older Adreno 642L bring-up belongs to the original Snapdragon 778G target.
 - **Wi-Fi**: WCN7850 uses ath12k through `wifi/lx/`, built by `tools/mk-ath12k.sh`; `xnu/files/bsd/dev/annibale/annibale_sta.c` implements the iOS station interface. The original WCN6750/ath11k path is historical.
 - **audio and shared Qualcomm services**: start at `xnu/files/bsd/dev/annibale/annibale_audio.c`; confirm the new target's SMEM, SMP2P, GLINK, QRTR and QMI contracts, addresses and firmware before reuse.
-- **baseband**: MPSS over GLINK and QRTR can be checked independently of the Apple user-client path. To verify Apple takeover, check the user-space callback and notification task separately from kernel message delivery, then verify two separate events: Apple user space submits a read through selector 3, and the physical Sahara endpoint emits a Hello. Neither event has been observed on K90. See the workspace [P13 baseband analysis](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/2026-12-01-rca-p13-baseband-sahara-sbl.md).
+- **baseband**: K90 boots MPSS and discovers QMI services over GLINK and QRTR independently of the Apple user-client path. SIM application `READY` and NAS registration in the same session still need on-device verification. QMAP tests run on the host; the driver does not yet send or receive data through IPA/GSI hardware.
+
+  To verify Apple takeover, check the user-space callback and notification task separately from kernel message delivery, then verify two separate events: Apple user space submits a read through selector 3, and the physical Sahara endpoint emits a Hello. Neither event has been observed on K90. See the workspace [P13 baseband analysis](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/2026-12-01-rca-p13-baseband-sahara-sbl.md) for the acceptance criteria.
 
 Start by validating the loader, CPU and framebuffer, then input and userland startup. A lock-screen result must be established on the new target.
 

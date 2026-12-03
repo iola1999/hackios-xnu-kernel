@@ -37,21 +37,30 @@ preface = r'''
 #include <string.h>
 #define strlcpy(dst, src, size) snprintf(dst, size, "%s", src)
 enum { SLOT_UIM, SLOT_NAS, SLOT_WDS, SLOT_VOICE, SLOT_WMS, SLOT_COUNT, QRTR_NODE_MPSS = 0 };
-enum { MODEM_STATE_QMI_READY = 3, MODEM_STATE_REGISTERED = 4 };
+''' + section(modem, "enum annibale_modem_state_enum {", "struct annibale_modem_status {") + r'''
 enum { QMI_NAS_GET_SERVING_SYSTEM = 0x24, QMI_NAS_GET_SIGNAL_STRENGTH = 0x20,
        QMI_NAS_GET_SIG_INFO = 0x4f, QMI_NAS_SIG_INFO_IND = 0x51 };
 struct qmi_svc_slot { uint32_t node, port; bool online, queried; uint16_t next_txn; void *qrtr_port; };
 static struct qmi_svc_slot qmi_slots[SLOT_COUNT];
-static struct { unsigned state, reg_state, mcc, mnc, signal_bars; int rsrp_dbm; char operator_name[20], rat[8]; } modem_status;
-static uint16_t nas_serving_txn, modem_uim_extended_txn, wds_pkt_handle, wds_pending_txn;
+static struct { unsigned state, sim_state, call_state, reg_state, mcc, mnc, signal_bars; int rsrp_dbm; char operator_name[20], rat[8];
+    uint32_t ipv4_addr, ipv4_gw, ipv4_dns1, ipv4_dns2, mtu; } modem_status;
+static uint16_t nas_serving_txn, modem_uim_extended_txn, wds_pending_txn;
+static uint32_t wds_pkt_handle;
+static uint64_t wds_pending_deadline;
+static void annibale_ipa_configure_v4(uint32_t ip, uint32_t gw, uint32_t mask,
+    uint32_t dns1, uint32_t dns2, uint32_t mtu) {
+    (void)ip; (void)gw; (void)mask; (void)dns1; (void)dns2; (void)mtu;
+    assert(0 && "NAS-only fixture must not configure IPA");
+}
 static bool modem_lock;
 static void lck_mtx_lock(bool *lock) { assert(!*lock); *lock = true; }
 static void lck_mtx_unlock(bool *lock) { assert(*lock); *lock = false; }
-static unsigned published_reg;
+static unsigned published_reg, published_sim;
 static char published_rat[8], published_operator[20];
 static void modem_sync_sysctls(void) {
     assert(modem_lock);
     published_reg = modem_status.reg_state;
+    published_sim = modem_status.sim_state;
     memcpy(published_rat, modem_status.rat, sizeof(published_rat));
     memcpy(published_operator, modem_status.operator_name, sizeof(published_operator));
 }
@@ -88,7 +97,35 @@ static uint16_t send_qmi(unsigned msg, int error) {
     lck_mtx_unlock(&modem_lock);
     return qmi_slots[SLOT_NAS].next_txn;
 }
+static void uim_server(bool arrived, unsigned port) {
+    modem_qmi_server_cb((void *)(uintptr_t)SLOT_UIM, arrived, 0x0b, 1, 0, QRTR_NODE_MPSS, port);
+}
+
+static void test_uim_lifecycle(void) {
+    uim_server(true, 42);
+    /* Seed the published result of a prior UIM read; this test only drives service events. */
+    modem_status.sim_state = 2;
+    modem_uim_extended_txn = 11;
+    uim_server(false, 99);
+    assert(published_sim == 2 && modem_uim_extended_txn == 11);
+    uim_server(false, 42);
+    assert(!published_sim && !modem_status.sim_state && !modem_uim_extended_txn);
+    uim_server(true, 42);
+    modem_status.sim_state = 1;
+    modem_uim_extended_txn = 12;
+    uim_server(true, 43);
+    assert(!published_sim && !modem_status.sim_state && !modem_uim_extended_txn);
+    assert(qmi_slots[SLOT_UIM].online && qmi_slots[SLOT_UIM].port == 43);
+    modem_status.sim_state = 1;
+    modem_uim_extended_txn = 13;
+    qmi_slots[SLOT_UIM].queried = true;
+    uim_server(true, 43);
+    assert(published_sim == 1 && modem_status.sim_state == 1);
+    assert(!modem_uim_extended_txn && !qmi_slots[SLOT_UIM].queried);
+}
+
 int main(void) {
+    test_uim_lifecycle();
     qmi_slots[SLOT_NAS].qrtr_port = &sends;
     advertise(true, 0, 10);
     uint16_t first = send_qmi(0x24, 0), second = send_qmi(0x24, 0);

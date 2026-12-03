@@ -215,7 +215,11 @@ void
 annibale_ipa_rx_qmap(const uint8_t *data, size_t len)
 {
 	size_t off = 0;
+	uint8_t mux_id;
 
+	lck_mtx_lock(&ipa_lock);
+	mux_id = ipa_mux_id;
+	lck_mtx_unlock(&ipa_lock);
 	while (off + QMAP_HDR_LEN <= len) {
 		const struct qmap_hdr *qh = (const struct qmap_hdr *)(data + off);
 		uint16_t pkt_len = (uint16_t)(qh->pkt_len_be >> 8 | qh->pkt_len_be << 8);
@@ -225,7 +229,7 @@ annibale_ipa_rx_qmap(const uint8_t *data, size_t len)
 		if (pkt_len == 0 || off + pkt_len > len) {
 			break;
 		}
-		if ((qh->pad_cd & 0x80) == 0 && pkt_len > pad) {
+		if ((qh->pad_cd & 0x80) == 0 && qh->mux_id == mux_id && pkt_len > pad) {
 			annibale_ipa_rx_ip(data + off, pkt_len - pad);
 		}
 		off += pkt_len;
@@ -285,11 +289,11 @@ ipa_output(ifnet_t ifp, mbuf_t packet)
 		uint16_t plen = (uint16_t)(ip_len + pad);
 
 		qmap_pkt[0] = (uint8_t)(pad & 0x3f);
-		qmap_pkt[1] = ipa_mux_id;
 		qmap_pkt[2] = (uint8_t)(plen >> 8);
 		qmap_pkt[3] = (uint8_t)(plen & 0xff);
 
 		lck_mtx_lock(&ipa_lock);
+		qmap_pkt[1] = ipa_mux_id;
 		tx_fn = ipa_modem_tx_fn;
 		lck_mtx_unlock(&ipa_lock);
 		if (ipa_link_up && tx_fn != NULL && tx_fn(qmap_pkt, qmap_total) == 0) {

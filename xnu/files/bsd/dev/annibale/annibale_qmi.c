@@ -1168,7 +1168,7 @@ annibale_qmi_wds_parse_runtime(const uint8_t *tlvs, size_t tlvs_len, uint32_t *i
 	const uint8_t *v;
 
 	v = annibale_qmi_find_tlv(tlvs, tlvs_len, 0x1e, &len);
-	if (v == NULL || len < 4) {
+	if (v == NULL || len != sizeof(uint32_t) || get_32(v) == 0) {
 		return false;
 	}
 	if (ipv4_out != NULL) {

@@ -135,6 +135,14 @@ int main(void) {
     second_app[10] = 5;
     modem_uim_handle_rx(0x04u, 0x0032u, msg2, sizeof(msg2), &sim, 0, true);
 
+    /* A queued response or indication may reach the callback after DEL_SERVER. */
+    qmi_slots[SLOT_UIM].online = false;
+    deliver_slot_event(0, 10, 0x02u, 0x002fu, msg1, sizeof(msg1));
+    assert(modem_status.sim_state == 0u);
+    deliver_slot_event(0, 10, 0x04u, 0x0032u, msg2, sizeof(msg2));
+    assert(modem_status.sim_state == 0u);
+    qmi_slots[SLOT_UIM].online = true;
+
     /* 3. GET_SLOTS_STATUS (0x0047): one absent and one present physical slot. */
     uint8_t phys_val[1 + 10 + 10] = {
         2,

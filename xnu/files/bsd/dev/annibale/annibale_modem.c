@@ -710,7 +710,7 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 	lck_mtx_lock(&modem_lock);
 	switch (slot_idx) {
 	case SLOT_UIM:
-		if (from_node == qmi_slots[SLOT_UIM].node && from_port == qmi_slots[SLOT_UIM].port &&
+		if (qmi_slots[SLOT_UIM].online && from_node == qmi_slots[SLOT_UIM].node && from_port == qmi_slots[SLOT_UIM].port &&
 		    modem_uim_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &modem_status.sim_state, txn_id,
 		    qmi_slots[SLOT_UIM].online && from_node == QRTR_NODE_MPSS && (size_t)7 + tlv_len == size) && modem_bb_arg == 0) {
 			if (modem_uim_query_status() != 0) {
@@ -771,12 +771,12 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		break;
 	}
 	case SLOT_VOICE:
-		if (from_node == qmi_slots[SLOT_VOICE].node && from_port == qmi_slots[SLOT_VOICE].port) {
+		if (qmi_slots[SLOT_VOICE].online && from_node == qmi_slots[SLOT_VOICE].node && from_port == qmi_slots[SLOT_VOICE].port) {
 			modem_voice_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &modem_status.call_state);
 		}
 		break;
 	case SLOT_WMS:
-		if (from_node == qmi_slots[SLOT_WMS].node && from_port == qmi_slots[SLOT_WMS].port) {
+		if (qmi_slots[SLOT_WMS].online && from_node == qmi_slots[SLOT_WMS].node && from_port == qmi_slots[SLOT_WMS].port) {
 			modem_wms_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &modem_status.sms_received, &modem_status.sms_sent);
 		}
 		break;
@@ -816,6 +816,7 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
     uint32_t instance, uint32_t node, uint32_t port)
 {
 	unsigned slot_idx = (unsigned)(uintptr_t)context;
+	bool clear_wds_ipv4 = false;
 
 	(void)svc_version;
 	(void)instance;
@@ -835,14 +836,41 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 			modem_nas_forget_endpoint();
 		}
 	}
-	if (slot_idx == SLOT_UIM && (arrived || qmi_slots[slot_idx].port == port)) {
-		modem_uim_extended_txn = 0;
+	if (slot_idx == SLOT_UIM) {
+		bool selected = qmi_slots[slot_idx].online && qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port;
+		if (arrived || qmi_slots[slot_idx].port == port) {
+			modem_uim_extended_txn = 0;
+		}
+		if ((arrived && !selected) || (!arrived && selected)) {
+			modem_status.sim_state = 0;
+		}
 	}
-	if (arrived) {
-		if (slot_idx == SLOT_WDS && (qmi_slots[slot_idx].node != node || qmi_slots[slot_idx].port != port)) {
+	if (slot_idx == SLOT_WDS) {
+		bool selected = qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port;
+		if ((arrived && !selected) || (!arrived && selected)) {
+			/* A lost endpoint's handle cannot be stopped through another endpoint. */
 			wds_pkt_handle = 0;
 			wds_pending_txn = 0;
+			wds_pending_deadline = 0;
+			clear_wds_ipv4 = modem_status.ipv4_addr != 0;
+			if (clear_wds_ipv4) {
+				modem_status.ipv4_addr = modem_status.ipv4_gw = 0;
+				modem_status.ipv4_dns1 = modem_status.ipv4_dns2 = 0;
+				modem_status.mtu = 1500;
+				if (modem_status.state == MODEM_STATE_DATA_CONNECTED) {
+					modem_status.state = modem_status.reg_state == 1 ?
+					    MODEM_STATE_REGISTERED : MODEM_STATE_QMI_READY;
+				}
+			}
 		}
+	}
+	if (slot_idx == SLOT_VOICE) {
+		bool selected = qmi_slots[slot_idx].online && qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port;
+		if ((arrived && !selected) || (!arrived && selected)) {
+			modem_status.call_state = 0;
+		}
+	}
+	if (arrived) {
 		qmi_slots[slot_idx].node = node;
 		qmi_slots[slot_idx].port = port;
 		qmi_slots[slot_idx].online = true;
@@ -852,15 +880,14 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 		}
 		printf("annibale-modem: QMI service 0x%02x online at node %u port %u\n", service, node, port);
 	} else if (qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port) {
-		if (slot_idx == SLOT_WDS) {
-			wds_pkt_handle = 0;
-			wds_pending_txn = 0;
-		}
 		qmi_slots[slot_idx].online = false;
 		qmi_slots[slot_idx].queried = false;
 	}
 	modem_sync_sysctls();
 	lck_mtx_unlock(&modem_lock);
+	if (clear_wds_ipv4) {
+		annibale_ipa_configure_v4(0, 0, 0, 0, 0, 1500);
+	}
 }
 
 static void
