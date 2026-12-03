@@ -218,6 +218,7 @@ static void modem_bringup_sequence(void) {{
 {smp2p_types}
 {read_slave}
 {glink_tick}
+static void modem_pin_invalidate(bool session) {{ assert(session); }}
 {ssr_inc}
 
 static void set_theirs(uint32_t features, uint32_t flags, uint32_t val) {{

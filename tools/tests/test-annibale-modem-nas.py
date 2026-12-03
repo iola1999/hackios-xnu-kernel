@@ -8,6 +8,7 @@ ann = Path(__file__).resolve().parents[2] / "xnu/files/bsd/dev/annibale"
 modem = (ann / "annibale_modem.c").read_text()
 codec = (ann / "annibale_qmi.c").read_text()
 svc = (ann / "annibale_modem_svc.inc").read_text()
+dev = (ann / "annibale_modem_dev.inc").read_text()
 poll = (ann / "annibale_modem_poll.inc").read_text()
 ssr = (ann / "annibale_modem_ssr.inc").read_text()
 
@@ -26,7 +27,13 @@ production = (
     + section(codec, "size_t\nannibale_qmi_encode_msg(", "\nbool\n")
     + section(codec, "bool\nannibale_qmi_nas_parse_serving(", "/* WDS")
     + section(svc, "static bool\nsvc_qmi_read_result(", "static void\nmodem_dms_handle_rx(")
-    + '#include "annibale_modem_uim.inc"\n#include "annibale_modem_trace.inc"\n'
+    + '#include "annibale_modem_uim.inc"\n'
+    + """static bool modem_nas_trace_enabled(void);
+static int modem_qmi_send(unsigned, uint16_t, const void *, uint16_t);
+static int modem_uim_query_status(void);
+"""
+    + (ann / "annibale_modem_pin.inc").read_text()
+    + '#include "annibale_modem_trace.inc"\n'
     + (ann / "annibale_modem_send.inc").read_text()
     + (ann / "annibale_modem_nas.inc").read_text()
     + section(poll, "static int\nmodem_uim_query_status(", "#define WDS_RESPONSE_SECONDS")
@@ -35,6 +42,7 @@ production = (
     + rx
     + section(modem, "static void\nmodem_qmi_server_cb(", "static void\nmodem_open_qmi_clients(")
     + section(ssr, "static void\nmodem_ssr_forget_clients(", "static void\nmodem_ssr_handle_crash(")
+    + section(dev, "static int\nmodem_dev_ioctl(", "static const struct cdevsw")
 )
 
 preface = r'''
@@ -45,16 +53,21 @@ preface = r'''
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/types.h>
 #define strlcpy(dst, src, size) snprintf(dst, size, "%s", src)
 enum { SLOT_UIM, SLOT_NAS, SLOT_WDS, SLOT_VOICE, SLOT_WMS, SLOT_COUNT, QRTR_NODE_MPSS = 0 };
-''' + section(modem, "enum annibale_modem_state_enum {", "struct annibale_modem_status {") + r'''
+''' + section(modem, "enum annibale_modem_state_enum {", "/* ---- Sysctls") + r'''
 enum { QMI_NAS_GET_SERVING_SYSTEM = 0x24, QMI_NAS_GET_SIGNAL_STRENGTH = 0x20,
        QMI_NAS_GET_SIG_INFO = 0x4f, QMI_NAS_SIG_INFO_IND = 0x51,
-       QMI_UIM_GET_CARD_STATUS = 0x2f, QMI_UIM_GET_SLOTS_STATUS = 0x47, QMI_WMS_RAW_SEND = 0x20 };
+       QMI_UIM_VERIFY_PIN = 0x26, QMI_UIM_GET_CARD_STATUS = 0x2f, QMI_UIM_GET_SLOTS_STATUS = 0x47, QMI_WMS_RAW_SEND = 0x20 };
 struct qmi_svc_slot { uint32_t node, port; bool online, queried; uint16_t next_txn; void *qrtr_port; };
 static struct qmi_svc_slot qmi_slots[SLOT_COUNT];
-static struct { unsigned state, sim_state, call_state, reg_state, mcc, mnc, signal_bars; int rsrp_dbm; char operator_name[20], rat[8];
-    uint32_t ipv4_addr, ipv4_gw, ipv4_dns1, ipv4_dns2, mtu; } modem_status;
+static struct annibale_modem_status modem_status;
+static uint32_t modem_boot_arg, modem_no_wds_arg;
+static bool wds_data_wanted;
+struct proc;
 static uint16_t nas_serving_txn, wds_pending_txn;
 static uint32_t wds_pkt_handle, modem_bb_arg, dms_retry_at_tick;
 static uint8_t dms_retry_count;
@@ -79,9 +92,15 @@ static void modem_uim_change_endpoint(bool was_online)
     assert(modem_lock);
     modem_status.sim_state = 0;
 }
+static uint64_t ticks;
+#define NSEC_PER_SEC 1000000000u
+static void clock_interval_to_deadline(uint32_t sec, uint32_t scale, uint64_t *deadline)
+{
+    assert(modem_lock && scale == NSEC_PER_SEC);
+    *deadline = ticks + sec * 8;
+}
 static uint64_t mach_absolute_time(void)
 {
-    static uint64_t ticks;
     assert(modem_lock);
     return ++ticks;
 }
@@ -94,7 +113,26 @@ static void modem_sync_sysctls(void) {
     memcpy(published_rat, modem_status.rat, sizeof(published_rat));
     memcpy(published_operator, modem_status.operator_name, sizeof(published_operator));
 }
-static unsigned sends, uim_sends;
+static unsigned sends, uim_sends, pin_sends;
+static int pin_send_error;
+static unsigned effective_uid;
+static unsigned kauth_cred_get(void) { return effective_uid; }
+static int suser(unsigned uid, void *acflag)
+{
+    assert(!modem_lock && acflag == NULL);
+    return uid ? EPERM : 0;
+}
+static void modem_qmi_poll_services(void) { assert(0); }
+static int modem_voice_action(const struct annibale_modem_voice_cmd *cmd)
+{
+    (void)cmd;
+    assert(0);
+}
+static int modem_sms_send(const struct annibale_modem_sms_cmd *cmd)
+{
+    (void)cmd;
+    assert(0);
+}
 static int send_error;
 static int qrtr_send(void *client, uint32_t node, uint32_t port, const void *data, size_t size) {
     const uint8_t *p = data;
@@ -102,7 +140,17 @@ static int qrtr_send(void *client, uint32_t node, uint32_t port, const void *dat
     assert(client == &sends || client == &uim_sends);
     const struct qmi_svc_slot *endpoint = &qmi_slots[client == &sends ? SLOT_NAS : SLOT_UIM];
     assert(node == endpoint->node && port == endpoint->port);
-    assert(size == 7 && p[0] == 0 && (p[1] | (p[2] << 8)) == endpoint->next_txn);
+    assert(p[0] == 0 && (p[1] | (p[2] << 8)) == endpoint->next_txn);
+    if (p[3] == QMI_UIM_VERIFY_PIN && client == &uim_sends) {
+        const uint8_t shape[] = { 1,2,0,0,0, 2,6,0,1,4 };
+        assert(size == 21 && memcmp(p + 7, shape, sizeof(shape)) == 0);
+        for (unsigned i = 17; i < size; i++) {
+            assert(p[i] == ('0' + (i - 16)));
+        }
+        ++pin_sends;
+        return pin_send_error;
+    }
+    assert(size == 7);
     ++*(unsigned *)client;
     return client == &sends ? send_error : 0;
 }
@@ -396,10 +444,193 @@ static void test_trace(void)
     assert(nas_trace.ready > ready);
 }
 
+static struct annibale_modem_pin_status pin_status(void)
+{
+    struct annibale_modem_pin_status read = {0};
+    assert(!modem_dev_ioctl(0, ANNIBALE_MODEM_IOC_PIN_STATUS, (caddr_t)&read, FREAD, NULL));
+    return read;
+}
+
+static int verify_pin(uint64_t observation, int flags, bool valid)
+{
+    struct annibale_modem_verify_pin req = {.observation = observation, .length = 4};
+    for (unsigned i = 0; i < req.length; i++) {
+        req.pin[i] = '1' + i;
+    }
+    if (!valid) {
+        req.pin[0] = 0xff;
+    }
+    int error = modem_dev_ioctl(0, ANNIBALE_MODEM_IOC_VERIFY_PIN, (caddr_t)&req, flags, NULL);
+    const struct annibale_modem_verify_pin empty = {0};
+    assert(!memcmp(&req, &empty, sizeof(req)));
+    return error;
+}
+
+static void report_card_without_validity(uint16_t txn)
+{
+    uint8_t legacy[sizeof(card) - 5];
+    memcpy(legacy, card, 39u);
+    memcpy(legacy + 39u, card + 44u, 5u);
+    uim_rx(0, 43, 2, txn, 0x2f, legacy, sizeof(legacy), false);
+}
+
+static void test_pin(void)
+{
+    assert(sizeof(struct annibale_modem_verify_pin) == 24);
+    assert(sizeof(struct annibale_modem_pin_status) == 16);
+    unsigned mode = FREAD | FWRITE;
+    assert(verify_pin(0, mode, true) == ENOTSUP);
+    modem_pin_verify_arg = modem_no_wds_arg = 1;
+    modem_boot_arg = 3;
+    assert(!pin_sends);
+    advertise(true, 0, 14);
+    uim_server(true, 43);
+    report_physical();
+    card[10] = card[11] = 0;
+    card[14] = card[15] = 0xff;
+    card[26] = 2; /* PIN1 or UPIN required. */
+    card[33] = 1; /* PIN1 enabled and unverified. */
+    report_card();
+    assert(pin_status().state == ANNIBALE_MODEM_PIN_UNAVAILABLE && !pin_sends);
+    card[34] = 3; /* Nonzero synthetic retry budget. */
+    card[43] = 0; /* Explicit unknown validity. */
+    report_card();
+    assert(pin_status().state == ANNIBALE_MODEM_PIN_UNAVAILABLE);
+    card[43] = 1;
+    card[48] = 1;
+    report_card();
+    assert(pin_status().state == ANNIBALE_MODEM_PIN_UNAVAILABLE);
+    card[48] = 0;
+    card[32] = 1; /* UPIN replaces PIN1. */
+    report_card();
+    assert(pin_status().state == ANNIBALE_MODEM_PIN_UNAVAILABLE);
+    card[32] = 0;
+    report_card_without_validity(send_uim(0x2f));
+    struct annibale_modem_pin_status st = pin_status();
+    assert(st.state == ANNIBALE_MODEM_PIN_ELIGIBLE && st.retries == 3 && st.observation);
+    effective_uid = 1;
+    assert(verify_pin(st.observation, mode, true) == EPERM);
+    struct annibale_modem_pin_status denied = {0};
+    assert(modem_dev_ioctl(0, ANNIBALE_MODEM_IOC_PIN_STATUS, (caddr_t)&denied, FREAD, NULL) == EPERM);
+    effective_uid = 0;
+    assert(verify_pin(st.observation, FREAD, true) == EBADF);
+    assert(verify_pin(st.observation, mode, false) == EINVAL);
+    uint64_t old = st.observation;
+    report_card();
+    assert(verify_pin(old, mode, true) == EAGAIN);
+    assert(!pin_sends && !nas_trace.ready);
+    uint8_t two_present[sizeof(physical) + 10u];
+    memcpy(two_present, physical, sizeof(physical));
+    two_present[8] += 10;
+    two_present[10] = 2;
+    memset(two_present + sizeof(physical), 0, 10);
+    two_present[sizeof(physical)] = 2; /* Second card present, inactive. */
+    uim_rx(0, 43, 2, send_uim(0x47), 0x47, two_present, sizeof(two_present), false);
+    report_card();
+    assert(pin_status().state == ANNIBALE_MODEM_PIN_UNAVAILABLE);
+    report_physical();
+
+    for (unsigned scenario = 0; scenario < 10u; scenario++) {
+        modem_pin = (typeof(modem_pin)){0}; /* Independent test boots. */
+        report_card();
+        st = pin_status();
+        assert(st.observation && st.retries == 3);
+        if (scenario == 4u) {
+            ticks += 128;
+            assert(verify_pin(st.observation, mode, true) == EAGAIN);
+            continue;
+        }
+        unsigned submitted = pin_sends, queried = sends;
+        pin_send_error = scenario == 3u ? EIO : 0;
+        assert(verify_pin(st.observation, mode, true) == pin_send_error);
+        assert(pin_sends == submitted + 1u);
+        assert(verify_pin(st.observation, mode, true) == EALREADY);
+        if (pin_send_error) {
+            assert(pin_status().state == ANNIBALE_MODEM_PIN_UNKNOWN);
+            continue;
+        }
+        const uint8_t accepted[] = {2, 4, 0, 0, 0, 0, 0};
+        const uint8_t rejected[] = {2, 4, 0, 1, 0, 1, 0};
+        const uint8_t malformed[] = {2, 3, 0, 0, 0, 0, 0};
+        uint16_t txn = modem_pin.txn;
+        assert(txn && pin_status().state == ANNIBALE_MODEM_PIN_PENDING);
+        uim_rx(0, 44, 2, txn, 0x26, accepted, sizeof(accepted), false);
+        uim_rx(0, 43, 2, txn + 1, 0x26, accepted, sizeof(accepted), false);
+        uim_rx(0, 43, 2, txn, 0x26, accepted, sizeof(accepted), true);
+        assert(pin_status().state == ANNIBALE_MODEM_PIN_PENDING);
+        if (scenario == 2u) {
+            uim_server(false, 43);
+            uim_server(true, 43);
+            report_physical();
+        } else if (scenario == 5u) {
+            modem_ssr_forget_clients();
+            report_physical();
+        }
+        if (scenario == 6u) {
+            ticks += 128;
+        }
+        const uint8_t *result = scenario == 1u ? rejected : scenario == 7u ? malformed : accepted;
+        uim_rx(0, 43, 2, txn, 0x26, result, sizeof(accepted), false);
+        if (scenario != 0u && scenario < 8u) {
+            assert(pin_status().state == (scenario == 1u ? ANNIBALE_MODEM_PIN_REJECTED : ANNIBALE_MODEM_PIN_UNKNOWN));
+            assert(sends == queried);
+            continue;
+        }
+        assert(pin_status().state == ANNIBALE_MODEM_PIN_ACCEPTED && sends == queried && !nas_trace.ready);
+        uint16_t early_card = nas_trace.card_txn;
+        assert(early_card);
+        card[26] = 4; /* PIN accepted, personalization still initializing. */
+        card[33] = 2;
+        report_card_without_validity(early_card);
+        assert(!nas_trace.ready && sends == queried && !nas_trace.card_txn);
+        size_t notice_len = sizeof(card) - 17u;
+        unsigned reads_before_ready = uim_sends;
+        uim_rx(0, 43, 4, 0, 0x32, card + 7, notice_len, false);
+        card[10] = card[11] = 0xff; /* GW is temporarily unassigned. */
+        uim_rx(0, 43, 4, 0, 0x32, card + 7, notice_len, false);
+        assert(uim_sends == reads_before_ready && !nas_trace.card_txn);
+        card[10] = card[11] = 0;
+        card[26] = 7;
+        uim_rx(0, 43, 4, 0, 0x32, card + 7, notice_len, false);
+        uint16_t current_card = nas_trace.card_txn;
+        assert(current_card && early_card != current_card && uim_sends == reads_before_ready + 1u);
+        assert(!nas_trace.ready && sends == queried);
+        uim_rx(0, 43, 4, 0, 0x32, card + 7, notice_len, false);
+        assert(nas_trace.card_txn == current_card && uim_sends == reads_before_ready + 1u);
+        assert(!nas_trace.ready && sends == queried);
+        if (scenario >= 8u) {
+            if (scenario == 8u) {
+                card[10] = card[11] = 0xff;
+                uim_rx(0, 43, 4, 0, 0x32, card + 7, notice_len, false);
+                card[10] = card[11] = 0;
+            } else {
+                modem_ssr_forget_clients();
+            }
+            report_card_without_validity(current_card);
+            assert(!nas_trace.ready && !nas_trace.card_txn && sends == queried);
+            assert(verify_pin(st.observation, mode, true) == EALREADY);
+            card[26] = 2;
+            card[33] = 1;
+            continue;
+        }
+        uim_rx(0, 43, 2, early_card, 0x2f, card, sizeof(card), false);
+        assert(!nas_trace.ready && sends == queried);
+        report_card_without_validity(current_card);
+        assert(nas_trace.ready && sends == queried + 1u && nas_serving_txn != 0);
+        rx(0, 14, 2, nas_serving_txn, 0x24, success, sizeof(success), false);
+        assert(modem_status.reg_state == 1);
+        card[26] = 2;
+        card[33] = 1;
+    }
+    puts("PASS: one-shot PIN device authorization, eligibility, ACK correlation, READY and NAS");
+}
+
 int main(void) {
     test_nas();
     test_trace();
     puts("PASS: production NAS send, endpoint callbacks, receive dispatch and MPSS trace");
+    puts("PIN CASES");
+    test_pin();
 }
 '''
 
@@ -407,21 +638,22 @@ with tempfile.TemporaryDirectory() as directory:
     src = Path(directory) / "nas.c"
     exe = src.with_suffix("")
     src.write_text(preface + production + cases)
-    subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                    "-I", str(ann), str(src), "-o", str(exe)], check=True)
+    subprocess.run(["clang", "-std=gnu11", "-D_DARWIN_C_SOURCE", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                    "-I", str(ann), "-I", str(ann.parents[1]), str(src), "-o", str(exe)], check=True)
     result = subprocess.run([str(exe)], capture_output=True, text=True)
     print(result.stdout, end="")
     if result.returncode != 0:
         print(result.stderr, end="")
         result.check_returncode()
-    registration = [line for line in result.stdout.splitlines()
+    original_trace = result.stdout.split("PIN CASES", 1)[0]
+    registration = [line for line in original_trace.splitlines()
                     if line.startswith("annibale-modem: QMI NAS reg=")]
     assert any(line.startswith("annibale-modem: QMI NAS reg=1 rat=LTE") for line in registration)
     assert any(line.startswith("annibale-modem: QMI NAS reg=3 rat=LTE") for line in registration)
     assert all(not any(field in line for field in ("mcc=", "mnc=", "oper=")) for line in registration), (
         "default NAS registration log includes operator details"
     )
-    trace = [dict(field.split("=") for field in line.split()[3:]) for line in result.stdout.splitlines()
+    trace = [dict(field.split("=") for field in line.split()[3:]) for line in original_trace.splitlines()
              if line.startswith("annibale-modem: NAS trace ")]
     assert [int(event["seq"]) for event in trace] == list(range(1, len(trace) + 1))
     assert [int(event["ticks"]) for event in trace] == list(range(1, len(trace) + 1))

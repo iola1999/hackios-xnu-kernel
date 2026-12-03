@@ -132,7 +132,7 @@ modem_uim_parse_card_slots(const uint8_t *cv, uint16_t clen, size_t off, uint8_t
 }
 
 static bool
-modem_uim_parse_phys_slots(const uint8_t *sv, uint16_t slen, uint8_t *physical_map)
+modem_uim_parse_phys_slots(const uint8_t *sv, uint16_t slen, uint8_t *physical_map, uint8_t *present_count)
 {
 	if (sv == NULL || slen < 1u) {
 		return false;
@@ -140,6 +140,7 @@ modem_uim_parse_phys_slots(const uint8_t *sv, uint16_t slen, uint8_t *physical_m
 	uint8_t num_slots = sv[0];
 	size_t off = 1u;
 	unsigned active_logical = 0;
+	uint8_t present = 0;
 	if (physical_map != NULL && num_slots > UIM_MAX_PHYSICAL_SLOTS) {
 		return false;
 	}
@@ -151,6 +152,11 @@ modem_uim_parse_phys_slots(const uint8_t *sv, uint16_t slen, uint8_t *physical_m
 		uint32_t card_st, slot_st;
 		memcpy(&card_st, sv + off, sizeof(card_st));
 		memcpy(&slot_st, sv + off + sizeof(card_st), sizeof(slot_st));
+		if (card_st != 1u && card_st != 2u) {
+			present = UINT8_MAX;
+		} else if (card_st == 2u && present != UINT8_MAX) {
+			present++;
+		}
 		uint8_t logical = sv[off + 8u];
 		uint8_t iccid_len = sv[off + 9u];
 		off += 10u;
@@ -169,6 +175,9 @@ modem_uim_parse_phys_slots(const uint8_t *sv, uint16_t slen, uint8_t *physical_m
 		} else if (slot_st != 0u) {
 			return false;
 		}
+	}
+	if (present_count != NULL) {
+		*present_count = present;
 	}
 	return off == slen;
 }
@@ -300,7 +309,7 @@ modem_uim_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uin
 		if (diagnostic && indication && !modem_uim_phys_indication_tlvs(tlvs, tlv_len)) {
 			return UIM_RX_NONE;
 		}
-		bool parsed = modem_uim_parse_phys_slots(status, vlen, NULL);
+		bool parsed = modem_uim_parse_phys_slots(status, vlen, NULL, NULL);
 		if (diagnostic && indication && parsed) {
 			modem_uim_status_txn = 0;
 		}

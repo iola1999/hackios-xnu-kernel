@@ -20,7 +20,7 @@ handlers = (ANN / "annibale_modem_wms.inc").read_text() + section(
     "annibale_modem_svc.inc", "static void\nmodem_voice_handle_rx(", "static void\nmodem_loc_handle_rx(")
 actions = section("annibale_modem.c", "static int\nmodem_voice_action(", "/* ---- Background bringup")
 send = (ANN / "annibale_modem_send.inc").read_text()
-device = section("annibale_modem.c", "static int\nmodem_dev_open(", "static const struct cdevsw modem_cdevsw")
+device = section("annibale_modem_dev.inc", "static int\nmodem_dev_open(", "static const struct cdevsw modem_cdevsw")
 ssr = section("annibale_modem_ssr.inc", "static void\nmodem_ssr_forget_clients(", "static void\nmodem_ssr_handle_crash(")
 wds_refresh_decl = section("annibale_modem_uim.inc", "enum modem_wds_refresh {", "enum modem_uim_rx_result {")
 declarations = section("annibale_modem.c", "enum annibale_modem_state_enum {", "/* ---- Sysctls")
@@ -78,6 +78,18 @@ static void modem_nas_trace_sent(unsigned slot, uint16_t message, uint16_t txn, 
     assert(modem_lock);
 }
 static bool modem_nas_trace_enabled(void) { return false; }
+static struct { bool have_mapping; uint16_t card_txn; } nas_trace;
+static void modem_pin_invalidate(bool session) { assert(session && modem_lock); }
+static int modem_pin_read_status(struct annibale_modem_pin_status *out, bool map, bool pending)
+{
+    (void)out; (void)map; (void)pending;
+    assert(0);
+}
+static int modem_pin_verify(const struct annibale_modem_verify_pin *req)
+{
+    (void)req;
+    assert(0);
+}
 static void modem_nas_trace_invalidate(const char *event, bool forget_mapping)
 {
     (void)event; (void)forget_mapping; assert(0);
@@ -373,5 +385,5 @@ with tempfile.TemporaryDirectory() as directory:
     exe = source.with_suffix("")
     source.write_text(test)
     subprocess.run(["clang", "-D_DARWIN_C_SOURCE", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined",
-                    str(source), "-o", str(exe)], check=True)
+                    "-I", str(ANN.parents[1]), str(source), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

@@ -55,6 +55,7 @@ static void modem_nas_trace_rx(uint32_t node, uint32_t port, uint16_t txn, const
 {
     (void)node; (void)port; (void)txn; (void)event; (void)reg;
 }
+static void modem_pin_invalidate(bool session) { assert(session); }
 static void modem_nas_trace_service(unsigned slot, bool arrived, uint32_t node, uint32_t port)
 {
     (void)slot; (void)arrived; (void)node; (void)port;

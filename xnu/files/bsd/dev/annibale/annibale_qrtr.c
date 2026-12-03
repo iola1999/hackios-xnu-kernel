@@ -120,6 +120,7 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 	memcpy(packet + 1, data, length);
 	send_fn = qrtr_find_send(to_node);
 	error = send_fn != NULL ? send_fn(packet, (uint32_t)sizeof(*packet) + padded) : ENOTCONN;
+	(void)memset_s(packet, sizeof(*packet) + padded, 0, sizeof(*packet) + padded);
 	kfree_data(packet, sizeof(*packet) + padded);
 	qrtr_out += error == 0;
 	return error;

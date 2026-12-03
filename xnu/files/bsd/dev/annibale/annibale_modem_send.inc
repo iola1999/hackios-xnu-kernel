@@ -23,6 +23,9 @@ modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tl
 		return EINVAL;
 	}
 	int error = annibale_qrtr.send(s->qrtr_port, s->node, s->port, buf, n);
+	if (slot_idx == SLOT_UIM && msg_id == QMI_UIM_VERIFY_PIN) {
+		(void)memset_s(buf, sizeof(buf), 0, sizeof(buf));
+	}
 	modem_nas_trace_sent(slot_idx, msg_id, txn, error);
 	if (error == 0) {
 		if (slot_idx == SLOT_NAS && msg_id == QMI_NAS_GET_SERVING_SYSTEM) {

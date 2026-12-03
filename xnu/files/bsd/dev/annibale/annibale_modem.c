@@ -172,6 +172,7 @@ extern bool annibale_aoss_send_msg(const char *msg);
 #define QMI_VOICE_END_CALL              0x0021u
 #define QMI_VOICE_ANSWER_CALL           0x0022u
 #define QMI_VOICE_ALL_CALL_STATUS_IND   0x002eu
+#define QMI_UIM_VERIFY_PIN              0x0026u
 #define QMI_UIM_EVENT_REG               0x002eu
 #define QMI_UIM_GET_CARD_STATUS         0x002fu
 #define QMI_UIM_GET_SLOTS_STATUS        0x0047u
@@ -212,6 +213,8 @@ struct annibale_modem_sms_cmd {
 #define ANNIBALE_MODEM_IOC_DATA_CALL     _IOW('M', 3, uint32_t)
 #define ANNIBALE_MODEM_IOC_VOICE_CMD     _IOW('M', 4, struct annibale_modem_voice_cmd)
 #define ANNIBALE_MODEM_IOC_SMS_SEND      _IOW('M', 5, struct annibale_modem_sms_cmd)
+
+#include <sys/annibale_modem_pin.h>
 
 /* ---- Sysctls under kern.annibale.* ------------------------------------------------------------------ */
 
@@ -378,6 +381,10 @@ modem_sync_sysctls(void)
 #include "annibale_modem_proxy.inc"
 #include "annibale_modem_boot.inc"
 #include "annibale_modem_svc.inc"
+static bool modem_nas_trace_enabled(void);
+static int modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tlv_len);
+static int modem_uim_query_status(void);
+#include "annibale_modem_pin.inc"
 #include "annibale_modem_trace.inc"
 extern void annibale_tftp_start(uint32_t instance);
 extern void annibale_bb_start(void);
@@ -417,6 +424,7 @@ mpss_qrtr_send(const void *data, uint32_t length)
 	bzero(frame + 4, 4u);
 	memcpy(frame + 8, data, length);
 	sent = mpss_glink_write_raw(GLINK_CMD_TX_DATA, GLINK_OUR_CID, iid, frame, 8u + length);
+	(void)memset_s(frame, 8u + length, 0, 8u + length);
 	kfree_data(frame, 8u + length);
 	if (!sent) {
 		mpss_glink_complete_intent(iid, true);
@@ -690,6 +698,10 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 	case SLOT_UIM: {
 		bool current = qmi_slots[SLOT_UIM].online && from_node == QRTR_NODE_MPSS &&
 		    from_port == qmi_slots[SLOT_UIM].port && (size_t)7 + tlv_len == size;
+		if (msg_id == QMI_UIM_VERIFY_PIN) {
+			modem_pin_receive(current, qmi_flags, txn_id, tlvs, tlv_len);
+			break;
+		}
 		modem_nas_trace_uim_rx(current, qmi_flags, msg_id, txn_id, tlvs, tlv_len);
 		if (qmi_slots[SLOT_UIM].online && from_node == qmi_slots[SLOT_UIM].node && from_port == qmi_slots[SLOT_UIM].port) {
 			modem_uim_apply_status(modem_uim_handle_rx(qmi_flags, msg_id, tlvs, tlv_len,
@@ -822,6 +834,7 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 			modem_uim_status_txn = 0;
 		}
 		if ((arrived && !selected) || (!arrived && selected)) {
+			modem_pin_invalidate(true);
 			modem_uim_change_endpoint(qmi_slots[slot_idx].online);
 		}
 	}
@@ -1008,156 +1021,7 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 
 /* ---- /dev/annibale-modem character device ----------------------------------------------------------- */
 
-static int
-modem_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
-{
-	return 0;
-}
-
-static int
-modem_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
-{
-	return 0;
-}
-
-static int
-modem_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
-{
-	struct annibale_modem_status snap;
-	char line[256];
-	int len;
-
-	if (uio_offset(uio) > 0) {
-		return 0;
-	}
-	lck_mtx_lock(&modem_lock);
-	snap = modem_status;
-	lck_mtx_unlock(&modem_lock);
-
-	if (uio_resid(uio) == (user_ssize_t)sizeof(snap)) {
-		return uiomove((caddr_t)&snap, sizeof(snap), uio);
-	}
-	len = snprintf(line, sizeof(line),
-	    "state=%u sim=%u reg=%u bars=%u rsrp=%d rat=%s operator=%s mcc=%u mnc=%u mtu=%u call=%u sms_tx=%u sms_rx=%u\n",
-	    snap.state, snap.sim_state, snap.reg_state, snap.signal_bars, snap.rsrp_dbm,
-	    snap.rat[0] ? snap.rat : "None", snap.operator_name[0] ? snap.operator_name : "None",
-	    snap.mcc, snap.mnc, snap.mtu, snap.call_state, snap.sms_sent, snap.sms_received);
-	return len > 0 ? uiomove(line, (int)min((user_ssize_t)len, uio_resid(uio)), uio) : 0;
-}
-
-static int
-modem_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
-{
-	char cmd[128] = { 0 };
-	int copy_len = (int)min((user_ssize_t)(sizeof(cmd) - 1), uio_resid(uio));
-	int err;
-
-	if (copy_len <= 0) {
-		return 0;
-	}
-	err = suser(kauth_cred_get(), NULL);
-	if (err != 0) {
-		return err;
-	}
-	err = uiomove(cmd, copy_len, uio);
-	if (err != 0) {
-		return err;
-	}
-	lck_mtx_lock(&modem_lock);
-	if (strncmp(cmd, "poll", 4) == 0) {
-		for (unsigned i = 0; i < SLOT_COUNT; i++) {
-			qmi_slots[i].queried = false;
-		}
-		modem_qmi_poll_services();
-	} else if (strncmp(cmd, "data_up", 7) == 0) {
-		wds_data_wanted = true;
-		qmi_slots[SLOT_WDS].queried = false;
-		modem_qmi_poll_services();
-	} else if (strncmp(cmd, "data_down", 9) == 0) {
-		wds_data_wanted = false;
-		qmi_slots[SLOT_WDS].queried = false;
-		modem_qmi_poll_services();
-	} else if (strncmp(cmd, "hangup", 6) == 0) {
-		struct annibale_modem_voice_cmd vc = { .action = 3, .call_id = 1 };
-		modem_voice_action(&vc);
-	} else if (strncmp(cmd, "answer", 6) == 0) {
-		struct annibale_modem_voice_cmd vc = { .action = 2, .call_id = 1 };
-		modem_voice_action(&vc);
-	} else if (strncmp(cmd, "gps_start", 9) == 0) {
-		modem_qmi_send(SLOT_LOC, QMI_LOC_START, loc_start_tlvs, sizeof(loc_start_tlvs));
-	} else if (strncmp(cmd, "gps_stop", 8) == 0) {
-		modem_qmi_send(SLOT_LOC, QMI_LOC_STOP, loc_stop_tlvs, sizeof(loc_stop_tlvs));
-	}
-	modem_sync_sysctls();
-	lck_mtx_unlock(&modem_lock);
-	return 0;
-}
-
-static int
-modem_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
-{
-	int err = 0;
-
-	/* The node also serves status readers. Authorize control using the current thread's credential. */
-	switch (cmd) {
-	case ANNIBALE_MODEM_IOC_GET_STATUS:
-		break;
-	case ANNIBALE_MODEM_IOC_POLL:
-	case ANNIBALE_MODEM_IOC_DATA_CALL:
-	case ANNIBALE_MODEM_IOC_VOICE_CMD:
-	case ANNIBALE_MODEM_IOC_SMS_SEND:
-		err = suser(kauth_cred_get(), NULL);
-		if (err != 0) {
-			return err;
-		}
-		break;
-	default:
-		return ENOTTY;
-	}
-	lck_mtx_lock(&modem_lock);
-	switch (cmd) {
-	case ANNIBALE_MODEM_IOC_GET_STATUS:
-		*(struct annibale_modem_status *)data = modem_status;
-		break;
-	case ANNIBALE_MODEM_IOC_POLL:
-		for (unsigned i = 0; i < SLOT_COUNT; i++) {
-			qmi_slots[i].queried = false;
-		}
-		modem_qmi_poll_services();
-		break;
-	case ANNIBALE_MODEM_IOC_DATA_CALL:
-		wds_data_wanted = (*(uint32_t *)data != 0);
-		qmi_slots[SLOT_WDS].queried = false;
-		modem_qmi_poll_services();
-		break;
-	case ANNIBALE_MODEM_IOC_VOICE_CMD:
-		err = modem_voice_action((const struct annibale_modem_voice_cmd *)data);
-		break;
-	case ANNIBALE_MODEM_IOC_SMS_SEND:
-		err = modem_sms_send((const struct annibale_modem_sms_cmd *)data);
-		break;
-	default:
-		err = ENOTTY;
-		break;
-	}
-	modem_sync_sysctls();
-	lck_mtx_unlock(&modem_lock);
-	return err;
-}
-
-static const struct cdevsw modem_cdevsw = {
-	.d_open = modem_dev_open,
-	.d_close = modem_dev_close,
-	.d_read = modem_dev_read,
-	.d_write = modem_dev_write,
-	.d_ioctl = modem_dev_ioctl,
-	.d_stop = eno_stop,
-	.d_reset = eno_reset,
-	.d_select = eno_select,
-	.d_mmap = eno_mmap,
-	.d_strategy = eno_strat,
-	.d_type = 0,
-};
+#include "annibale_modem_dev.inc"
 
 void
 annibale_modem_init(void)
@@ -1172,6 +1036,7 @@ annibale_modem_init(void)
 	PE_parse_boot_argn("modem", &modem_boot_arg, sizeof(modem_boot_arg));
 	PE_parse_boot_argn("modem_no_wds", &modem_no_wds_arg, sizeof(modem_no_wds_arg));
 	PE_parse_boot_argn("modem_nas_trace", &modem_nas_trace_arg, sizeof(modem_nas_trace_arg));
+	PE_parse_boot_argn("modem_pin_verify", &modem_pin_verify_arg, sizeof(modem_pin_verify_arg));
 	PE_parse_boot_argn("modem_uim_extended", &modem_uim_extended_arg, sizeof(modem_uim_extended_arg));
 	PE_parse_boot_argn("bb", &modem_bb_arg, sizeof(modem_bb_arg));
 
