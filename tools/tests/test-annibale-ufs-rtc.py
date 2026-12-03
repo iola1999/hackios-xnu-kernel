@@ -25,6 +25,7 @@ typedef unsigned long clock_sec_t;
 typedef unsigned int clock_usec_t;
 
 static const char *supplied_epoch;
+static uint64_t offset_ms = 1800000000123ULL;
 static unsigned reads, calendar_calls;
 static clock_sec_t utc_sec;
 static clock_usec_t utc_usec;
@@ -64,7 +65,6 @@ static int annibale_ufs_part_read(const char *part, uint64_t offset, void *buf, 
         super[0x58] = 128;
     } else {
         assert(offset == 8 * 4096 && len == sizeof(uint64_t));
-        const uint64_t offset_ms = 1800000000123ULL;
         memcpy(buf, &offset_ms, sizeof(offset_ms));
     }
     return 0;
@@ -159,6 +159,13 @@ int main(void)
     arb_obsrv[(0x20 + 0x18) / 4] = 0;
     expect(NULL, 1800000000UL, 123000, 2, 1, 1);
     arb_obsrv[(0x20 + 0x18) / 4] = 120;
+    offset_ms = 4102444679999ULL; /* 2099-12-31 23:57:59.999 UTC before adding the 120 s counter */
+    expect(NULL, 4102444799UL, 999000, 2, 1, 1);
+    offset_ms++;
+    expect(NULL, 1, 0, 2, 1, 0);
+    offset_ms = UINT64_MAX;
+    expect(NULL, 1, 0, 2, 1, 0);
+    offset_ms = 1800000000123ULL;
     arb_obsrv[(0x20 + 0x08) / 4] = 0; /* timeout */
     expect(NULL, 1, 0, 2, 1, 0);
     arb_obsrv[(0x20 + 0x08) / 4] = 5; /* command done with error */

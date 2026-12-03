@@ -816,6 +816,53 @@ static void reclaim_space() {
     assert(c.fBufferCount == 0 && freed_addresses == 0);
     fence_done = true; c.clientClose(); c.free(); d.clientClose(); d.free();
 
+    /* A long fence is first in the client list; the earlier fence becomes reclaimable
+     * during that wait and can make space for a 40 MiB request. */
+    reset(); auto requester = client(), slow = client(), fast = client();
+    enlisted(requester); enlisted(slow); enlisted(fast);
+    constexpr uint64_t large = 40ull << 20;
+    auto *slow_b = allocate(slow, PAGE_SIZE), *fast_b = allocate(fast, large);
+    auto *slow_m = slow_b->memory, *fast_m = fast_b->memory;
+    fence_done = false;
+    fast.freeBuffer(fast_b); slow.freeBuffer(slow_b);
+    assert(slow.fLeftCount == 1 && fast.fLeftCount == 1);
+    slow.fLeft[0].fence = 9;  /* later submission on the same queue */
+    done_hook = [](uint32_t fence) { return fence == 7 && now >= 2 * NSEC_PER_MSEC; };
+    space_limit = space_used; request = {large, 0, 0};
+    assert(requester.gemNew(&request, nullptr, &io) == kIOReturnSuccess && "retry after waiting must reap a retired fence");
+    assert(fast.fLeftCount == 0 && fast_m->freed && slow.fLeftCount == 1 && !slow_m->freed && !gGPUReported);
+    done_hook = nullptr; fence_done = true;
+    requester.clientClose(); requester.free(); fast.clientClose(); fast.free(); slow.clientClose(); slow.free();
+
+    /* The wait can lose device-wide admission even if the backend still reports ready.
+     * Make room while waiting to show that a stopped client cannot reserve it. */
+    reset(); c = client(); d = client(); enlisted(c); enlisted(d);
+    pb = allocate(d, GPU_KEEP_FROM); pm = pb->memory;
+    fence_done = false; d.freeBuffer(pb); space_limit = space_used;
+    done_hook = [](uint32_t) {
+        if (now != 0) { gGPUReported = true; space_limit = UINT64_MAX; }
+        return false;
+    };
+    request = {GPU_KEEP_FROM, 0, 0};
+    assert(c.gemNew(&request, nullptr, &io) == kIOReturnNotReady);
+    assert(ready && gGPUReported && !c.fBufferCount && d.fLeftCount == 1 && !pm->freed && !freed_addresses);
+    done_hook = nullptr; fence_done = true; gGPUReported = false;
+    c.clientClose(); c.free(); d.clientClose(); d.free();
+
+    /* The locked scan itself can use the wait budget. The current scan's retry still runs,
+     * but an unresolved fence must not start a wait after the budget is exhausted. */
+    reset(); c = client(); d = client(); enlisted(c); enlisted(d);
+    pb = allocate(d, GPU_KEEP_FROM); pm = pb->memory;
+    fence_done = false; d.freeBuffer(pb); space_limit = space_used;
+    const auto budget = GPU_RECLAIM_WAIT_MS * NSEC_PER_MSEC;
+    const auto before = now; const auto calls = done_calls;
+    done_hook = [](uint32_t) { now += GPU_RECLAIM_WAIT_MS * NSEC_PER_MSEC; return false; };
+    request = {GPU_KEEP_FROM, 0, 0};
+    assert(c.gemNew(&request, nullptr, &io) == kIOReturnNoSpace);
+    assert(now == before + budget && done_calls == calls + 1 && !freed_addresses && !pm->freed);
+    done_hook = nullptr; fence_done = true;
+    c.clientClose(); c.free(); d.clientClose(); d.free();
+
     /* a client the list has no place for still reclaims its own */
     reset(); gGPUKeep = 1; std::vector<AnnibaleGPUUserClient> many; many.reserve(GPU_CLIENTS);
     for (unsigned i = 0; i < GPU_CLIENTS; ++i) { many.push_back(client()); enlisted(many.back()); }
@@ -833,7 +880,7 @@ int main() {
     out_of_lock_teardown(); keep_evict_bounded(); surface_fail_retain_not_pooled(); full_fleft_reap_before_wait();
     cross_slot_last_use_and_stall(); g11_long_submission_progress(); protect_huge_from_bytecap_evict(); reclaim_space();
     reset();
-    printf("AnnibaleGPU production lifecycle: 39 scenarios at %llu-byte pages passed\n", (unsigned long long)PAGE_SIZE);
+    printf("AnnibaleGPU production lifecycle: 42 scenarios at %llu-byte pages passed\n", (unsigned long long)PAGE_SIZE);
 }
 '''
 
@@ -935,7 +982,12 @@ def main():
                 ("reclaim_own_only", memory, "gGPUClients[i] : (enlisted ? NULL : this);", "NULL : this;", False),
                 ("reclaim_not_asked_again", memory, "address = reclaimSpace(size, &refusal, garbage);",
                  "(void)reclaimSpace(size, &refusal, garbage);", False),
-                ("reclaim_no_wait", memory, "!gpuWait(pending, GPU_RECLAIM_WAIT_MS - elapsed / NSEC_PER_MSEC)", "true", False),
+                ("reclaim_no_wait", memory, "finalRecheck = !gpuWait(pending, GPU_RECLAIM_WAIT_MS - elapsed / NSEC_PER_MSEC);",
+                 "break;", False),
+                ("reclaim_no_final_recheck", memory, "finalRecheck = !gpuWait(pending, GPU_RECLAIM_WAIT_MS - elapsed / NSEC_PER_MSEC);",
+                 "if (!gpuWait(pending, GPU_RECLAIM_WAIT_MS - elapsed / NSEC_PER_MSEC)) break;", False),
+                ("reclaim_wait_after_budget", memory,
+                 "elapsed >= GPU_RECLAIM_WAIT_MS * NSEC_PER_MSEC) {", "false) {", False),
                 ("closed_stays_listed", memory, "IOLockLock(gGPULock);\n\t\tenlist(false);\n\t\t/* what", "IOLockLock(gGPULock);\n\t\t/* what", False),
                 ("garbage_not_flushed", memory, "ioUnlock(io, acq);\n\tgpuGarbageFlush(&garbage);\n\tif (b == NULL) {\n\t\tmemory->release();\n\t\treturn error;",
                  "ioUnlock(io, acq);\n\tif (b == NULL) {\n\t\tmemory->release();\n\t\treturn error;", False),

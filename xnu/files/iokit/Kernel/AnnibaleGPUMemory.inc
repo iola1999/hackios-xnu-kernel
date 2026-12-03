@@ -404,7 +404,7 @@ AnnibaleGPUUserClient::reclaimSpace(uint64_t size, uint32_t * refusal, struct gp
 	static uint32_t unsaidFound, unsaidRefused;
 	uint64_t began = mach_absolute_time(), elapsed, address = 0, kept = 0, live = 0;
 	uint32_t given = 0, clients = 0, pending = 0;
-	bool enlisted = false;
+	bool enlisted = false, finalRecheck = false;
 
 	for (uint32_t i = 0; i < GPU_CLIENTS; i++) {
 		enlisted = enlisted || gGPUClients[i] == this;
@@ -412,6 +412,10 @@ AnnibaleGPUUserClient::reclaimSpace(uint64_t size, uint32_t * refusal, struct gp
 	for (;;) {
 		bool listed = false;
 
+		if (gGPUReported || !annibale_gpu_ready()) {
+			*refusal = GPU_REFUSE_NOT_READY;
+			return 0;
+		}
 		clients = 0;
 		pending = 0;
 		for (uint32_t i = 0; i <= GPU_CLIENTS; i++) {
@@ -437,17 +441,19 @@ AnnibaleGPUUserClient::reclaimSpace(uint64_t size, uint32_t * refusal, struct gp
 			pending = pending != 0 || c->fLeftCount == 0 ? pending : c->fLeft[0].fence;
 			clients++;
 		}
-		if (!listed) {
+		if (!listed || gGPUReported) {
 			*refusal = GPU_REFUSE_NOT_READY;
 			return 0;
 		}
 		address = annibale_gpu_address(size, refusal);
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &elapsed);
-		if (address != 0 || *refusal != GPU_REFUSE_NO_RANGE || pending == 0 ||
-		    elapsed >= GPU_RECLAIM_WAIT_MS * NSEC_PER_MSEC ||
-		    !gpuWait(pending, GPU_RECLAIM_WAIT_MS - elapsed / NSEC_PER_MSEC)) {
+		if (address != 0 || *refusal != GPU_REFUSE_NO_RANGE || pending == 0 || finalRecheck ||
+		    elapsed >= GPU_RECLAIM_WAIT_MS * NSEC_PER_MSEC) {
 			break;
 		}
+		/* Another buffer can retire even if the chosen fence did not. Check all clients
+		 * once more before returning no space, without waiting again after failure. */
+		finalRecheck = !gpuWait(pending, GPU_RECLAIM_WAIT_MS - elapsed / NSEC_PER_MSEC);
 	}
 	/* one line a second at most, with what the reclaims since the last one came to */
 	uint64_t since;

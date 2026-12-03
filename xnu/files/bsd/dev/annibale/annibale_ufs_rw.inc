@@ -790,6 +790,8 @@ extern void annibale_spmi_unlock(void);
 extern void PESetUTCTimeOfDay(clock_sec_t secs, clock_usec_t usecs);
 extern void clock_initialize_calendar(void);
 
+#define UFS_RTC_EPOCH_END 4102444800ULL /* 2100-01-01 UTC */
+
 static bool
 ufs_spmi_rtc_seconds(uint32_t *seconds)
 {
@@ -883,7 +885,7 @@ annibale_ufs_sync_rtc(void)
 		char *end;
 		unsigned long epoch = strtoul(boot_epoch, &end, 10);
 		if (end == boot_epoch + 10 && *end == '\0' &&
-		    epoch >= 1700000000UL && epoch < 4102444800UL) {
+		    epoch >= 1700000000UL && epoch < UFS_RTC_EPOCH_END) {
 			PESetUTCTimeOfDay((clock_sec_t)epoch, 0);
 			clock_initialize_calendar();
 			printf("ufs: RTC synced: boot_epoch -> UTC %lu\n", epoch);
@@ -916,15 +918,20 @@ annibale_ufs_sync_rtc(void)
 			if (ats_blk != 0 && annibale_ufs_part_read("persist", (uint64_t)ats_blk * 4096ULL, &ats_ms, 8) == 0 &&
 			    ats_ms > 1700000000000ULL) {
 				uint32_t rtc_secs;
-				if (ufs_spmi_rtc_seconds(&rtc_secs)) {
-					clock_sec_t utc_sec = (clock_sec_t)(ats_ms / 1000ULL + (uint64_t)rtc_secs);
-					clock_usec_t utc_usec = (clock_usec_t)((ats_ms % 1000ULL) * 1000ULL);
-					PESetUTCTimeOfDay(utc_sec, utc_usec);
-					clock_initialize_calendar();
-					printf("ufs: RTC synced: PMK8550=%u s, persist /time/ats=%llu ms -> UTC %lu.%06u\n",
-					    rtc_secs, ats_ms, (unsigned long)utc_sec, (unsigned)utc_usec);
-				} else {
+				if (!ufs_spmi_rtc_seconds(&rtc_secs)) {
 					printf("ufs: PMK8550 RTC read failed; retaining the platform clock\n");
+				} else {
+					uint64_t seconds = ats_ms / 1000ULL + rtc_secs;
+					if (seconds >= UFS_RTC_EPOCH_END) {
+						printf("ufs: RTC and persist offset exceed the UTC range; retaining the platform clock\n");
+					} else {
+						clock_sec_t utc_sec = (clock_sec_t)seconds;
+						clock_usec_t utc_usec = (clock_usec_t)((ats_ms % 1000ULL) * 1000ULL);
+						PESetUTCTimeOfDay(utc_sec, utc_usec);
+						clock_initialize_calendar();
+						printf("ufs: RTC synced: PMK8550=%u s, persist /time/ats=%llu ms -> UTC %lu.%06u\n",
+						    rtc_secs, ats_ms, (unsigned long)utc_sec, (unsigned)utc_usec);
+					}
 				}
 			}
 		}
