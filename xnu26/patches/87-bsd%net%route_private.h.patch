@@ -1,0 +1,13 @@
+diff --git a/bsd/net/route_private.h b/bsd/net/route_private.h
+index a825ad8..d9dcaf7 100644
+--- a/bsd/net/route_private.h
++++ b/bsd/net/route_private.h
+@@ -518,6 +518,8 @@ extern int rtrequest_locked(int, struct sockaddr *,
+     struct sockaddr *, struct sockaddr *, int, struct rtentry **);
+ extern int rtrequest_scoped_locked(int, struct sockaddr *, struct sockaddr *,
+     struct sockaddr *, int, struct rtentry **, unsigned int);
++extern int rt_ifaddr_host_add_locked(struct ifaddr *, struct sockaddr_in *, struct rtentry *__single *);
++extern void rt_ifaddr_host_remove_locked(struct ifaddr *, struct rtentry *);
+ extern void sin_set_ifscope(struct sockaddr *, unsigned int);
+ extern unsigned int sin_get_ifscope(struct sockaddr *);
+ extern unsigned int sin6_get_ifscope(struct sockaddr *);

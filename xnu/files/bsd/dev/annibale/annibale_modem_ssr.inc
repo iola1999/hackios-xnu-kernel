@@ -57,9 +57,14 @@ modem_ssr_forget_clients(void)
 	loc_rev_done = loc_reg_sent = loc_reg_ok = loc_min_retried = loc_probe_started = loc_probe_stopped = false;
 	dms_retry_count = 0;
 	dms_retry_at_tick = 0;
+	modem_wds_route_clear();
 	wds_pkt_handle = 0;
 	wds_pending_txn = 0;
 	wds_refresh = WDS_REFRESH_NONE;
+	if (modem_wds_manual_arg == 1 && modem_no_wds_arg != 1 && modem_bb_arg == 0) {
+		wds_data_wanted = false;
+		wds_refresh = WDS_REFRESH_UIM;
+	}
 	modem_status.state = MODEM_STATE_OFF;
 	modem_status.sim_state = modem_status.reg_state = modem_status.signal_bars = modem_status.call_state = 0;
 	modem_status.mcc = modem_status.mnc = 0;
@@ -98,6 +103,7 @@ modem_ssr_handle_crash(void)
 	mpss_qrtr_said_bye();
 	annibale_qrtr_attach_node(QRTR_NODE_MPSS, NULL);
 	modem_ssr_forget_clients();
+	modem_wds_route_remove();
 
 	/* qcom_pas_stop(): a crashed MPSS gets no stop request (qcom_q6v5_request_stop() returns when it is not running);
 	 * PAS_SHUTDOWN of the image is retried while TrustZone may still be decrypting it. */

@@ -4,13 +4,15 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-src = (Path(__file__).resolve().parents[2] / "xnu/files/bsd/dev/annibale/annibale_ipa.c").read_text()
+source_dir = Path(__file__).resolve().parents[2] / "xnu/files/bsd/dev/annibale"
+src = (source_dir / "annibale_ipa.c").read_text()
 def part(start, end):
     a = src.index(start)
     return src[a:src.index(end, a)]
 
 HARNESS = r'''
 #include <assert.h>
+#include <arpa/inet.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -67,11 +69,25 @@ static const uint8_t ip[] = {
     0x45, 0, 0, 29, 0, 0, 0x40, 0, 64, 17, 0x4e, 0x99, 192, 0, 2, 1, 198, 51, 100, 2,
     0x10, 0, 0x20, 0, 0, 9, 0, 0, 0x42,
 };
-static unsigned received;
+static unsigned received, received_arp;
+static uint8_t resolved_mac[6];
 static void (*after_receive)(void);
 static void ifnet_input(ifnet_t ifp, mbuf_t p, struct ifnet_stat_increment_param *stats)
 {
-    assert(ifp && !ipa_lock && p->header[12] == 8 && !p->header[13]);
+    assert(ifp && !ipa_lock && p->header[12] == 8);
+    if (p->header[13] == 6) {
+        static const uint8_t remote[] = {198, 51, 100, 2};
+        static const uint8_t handset[] = {192, 0, 2, 1};
+        assert(p->length == 28 && p->data[7] == 2);
+        assert(!memcmp(p->data + 14, remote, sizeof(remote)));
+        assert(!memcmp(p->data + 24, handset, sizeof(handset)));
+        assert(!memcmp(p->data + 8, p->header + 6, sizeof(resolved_mac)));
+        memcpy(resolved_mac, p->data + 8, sizeof(resolved_mac));
+        received_arp++;
+        mbuf_freem(p);
+        return;
+    }
+    assert(!p->header[13]);
     assert(p->data == p->header + ETHER_HDR_LEN && p->length == sizeof(ip));
     assert(!memcmp(p->data, ip, sizeof(ip)));
     assert(stats->packets_in == 1 && stats->bytes_in == ETHER_HDR_LEN + sizeof(ip));
@@ -85,8 +101,10 @@ static void ifnet_input(ifnet_t ifp, mbuf_t p, struct ifnet_stat_increment_param
 #define IF_MINMTU 72u
 #define IFF_UP 1
 #define IFF_RUNNING 2
+#ifndef KEV_DL_LINK_ON
 #define KEV_DL_LINK_ON 1
 #define KEV_DL_LINK_OFF 2
+#endif
 static unsigned mtu_now, links_on, links_off;
 static void (*after_set_mtu)(void);
 static void ifnet_set_mtu(ifnet_t ifp, unsigned mtu)
@@ -123,9 +141,26 @@ static int output_ip(void)
     mbuf_t m;
     unsigned chunks = 1;
     mbuf_allocpacket(0, ETHER_HDR_LEN + sizeof(ip), &chunks, &m);
+    if (received_arp != 0) {
+        assert(!memcmp(resolved_mac, ipa_gw_mac, sizeof(resolved_mac)));
+        memcpy(m->data, resolved_mac, sizeof(resolved_mac));
+    }
     m->data[12] = 8;
     memcpy(m->data + ETHER_HDR_LEN, ip, sizeof(ip));
     return ipa_output(ipa_ifp, m);
+}
+static void output_arp(const uint8_t target[4])
+{
+    static const uint8_t request[42] = {
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0x50, 0x44, 0x50, 0, 0, 8, 6,
+        0, 1, 8, 0, 6, 4, 0, 1, 2, 0x50, 0x44, 0x50, 0, 0, 192, 0, 2, 1,
+    };
+    mbuf_t packet;
+    unsigned chunks = 1;
+    mbuf_allocpacket(0, sizeof(request), &chunks, &packet);
+    memcpy(packet->data, request, sizeof(request));
+    memcpy(packet->data + 38, target, 4);
+    assert(ipa_output(ipa_ifp, packet) == 0);
 }
 static void withdraw_during_mtu_update(void)
 {
@@ -162,8 +197,14 @@ int main(void)
     assert(received == 2);
     annibale_ipa_rx_qmap(wire, sizeof(wire));
     assert(received == 3);
+    output_arp((const uint8_t[]){192, 0, 2, 1});
+    assert(received_arp == 0 && transmitted == 2);
+    output_arp((const uint8_t[]){198, 51, 100, 2});
+    assert(received_arp == 1 && transmitted == 2);
+    assert(output_ip() == 0 && transmitted == 3);
+    assert(!memcmp(wire + 4, ip, sizeof(ip)));
     annibale_ipa_set_tx_handler(NULL, 0);
-    assert(output_ip() == 0 && transmitted == 2 && ipa_state.tx_drops == 1);
+    assert(output_ip() == 0 && transmitted == 3 && ipa_state.tx_drops == 1);
     annibale_ipa_configure_v4(0, 0, 0, 0, 0, IPA_DEFAULT_MTU);
     assert(!ipa_link_up && mtu_now == 1500 && links_off == 1);
     assert(!strcmp(sysctl_cellular_ipv4, "0.0.0.0"));
@@ -182,7 +223,7 @@ with tempfile.TemporaryDirectory() as tmp:
     exe = source.with_suffix("")
     source.write_text(HARNESS)
     subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                    "-fno-sanitize-recover=all", str(source), "-o", str(exe)], check=True)
+                    "-fno-sanitize-recover=all", "-I", str(source_dir), str(source), "-o", str(exe)], check=True)
     output = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
     assert output.splitlines() == [
         "annibale-ipa: pdp_ip0 runtime configured=yes mtu=1400 link=up",

@@ -33,6 +33,11 @@ modem_wds_refresh_uim(void)
 
 	/* The WDS endpoint still owns its handle. Reconfirm registration before using it. */
 	wds_refresh = WDS_REFRESH_UIM;
+	if (modem_wds_manual_arg == 1) {
+		modem_wds_route_clear();
+		wds_data_wanted = false;
+		qmi_slots[SLOT_WDS].queried = false;
+	}
 	nas_serving_txn = 0;
 	qmi_slots[SLOT_NAS].queried = false;
 	if (wds_pending_txn != 0 && wds_pending_message == QMI_WDS_GET_RUNTIME_SETTINGS) {
@@ -54,7 +59,8 @@ modem_uim_change_endpoint(bool was_online)
 static void
 modem_uim_apply_status(enum modem_uim_rx_result result)
 {
-	if (result == UIM_RX_READY_REPLY && wds_refresh == WDS_REFRESH_UIM) {
+	if (result == UIM_RX_READY_REPLY && wds_refresh == WDS_REFRESH_UIM &&
+	    (modem_wds_manual_arg != 1 || modem_pin_wds_ready())) {
 		wds_refresh = WDS_REFRESH_NAS;
 		nas_serving_txn = 0;
 		qmi_slots[SLOT_NAS].queried = false;
@@ -95,8 +101,16 @@ modem_wds_receive(uint8_t flags, uint16_t txn, uint16_t message, const uint8_t *
 	}
 	wds_pending_txn = 0;
 	wds_pending_deadline = 0;
-	if (result != 0) {
+	if (modem_wds_manual_arg == 1 && message == QMI_WDS_STOP_NET_IF) {
+		printf("annibale-modem: WDS Stop reply node=%u port=%u txn=%u result=%u error=%u\n",
+		    qmi_slots[SLOT_WDS].node, qmi_slots[SLOT_WDS].port, txn, result, error);
+	} else if (result != 0) {
 		printf("annibale-modem: WDS response error msg=%#x txn=%u error=%u\n", message, txn, error);
+	}
+	if (result != 0) {
+		if (message == QMI_WDS_START_NET_IF && modem_wds_route_clear()) {
+			wds_data_wanted = false;
+		}
 		return 0;
 	}
 	if (message == QMI_WDS_STOP_NET_IF) {
@@ -131,7 +145,8 @@ modem_wds_poll(void)
 	}
 	if (wds_pending_txn != 0) {
 		if (wds_pending_deadline != 0 && mach_absolute_time() >= wds_pending_deadline) {
-			printf("annibale-modem: WDS response timeout msg=%#x txn=%u\n", wds_pending_message, wds_pending_txn);
+			printf("annibale-modem: WDS response timeout msg=%#x txn=%u node=%u port=%u\n",
+			    wds_pending_message, wds_pending_txn, slot->node, slot->port);
 			wds_pending_deadline = 0;
 			if (wds_pending_message == QMI_WDS_GET_RUNTIME_SETTINGS) {
 				wds_pending_txn = 0;
@@ -222,6 +237,29 @@ loc:
 			printf("annibale-modem: QMI LOC probe START (15s bounded)\n");
 		}
 	}
+}
+
+static int
+modem_wds_request(bool wanted)
+{
+	if (modem_wds_manual_arg == 1 && wanted) {
+		if (modem_no_wds_arg == 1 || modem_bb_arg != 0) {
+			return ENOTSUP;
+		}
+		/* An early request must be retried after confirming UIM and NAS. */
+		if (wds_refresh != WDS_REFRESH_NONE || modem_status.sim_state != 2 || !modem_pin_wds_ready() ||
+		    modem_status.reg_state != 1 || !qmi_slots[SLOT_WDS].online || !qmi_slots[SLOT_UIM].online ||
+		    !qmi_slots[SLOT_NAS].online || qmi_slots[SLOT_NAS].node != QRTR_NODE_MPSS) {
+			return EAGAIN;
+		}
+	}
+	if (!wanted) {
+		modem_wds_route_clear();
+	}
+	wds_data_wanted = wanted;
+	qmi_slots[SLOT_WDS].queried = false;
+	modem_qmi_poll_services();
+	return 0;
 }
 
 #endif /* _ANNIBALE_MODEM_POLL_INC_ */

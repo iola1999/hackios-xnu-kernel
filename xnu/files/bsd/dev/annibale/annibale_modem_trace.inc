@@ -24,9 +24,15 @@ modem_nas_trace_log(const char *event, unsigned port, unsigned txn, unsigned val
 	    (unsigned long long)nas_trace.ready, event, port, txn, value);
 }
 
+static void modem_wds_refresh_uim(void);
+
 static void
 modem_nas_trace_invalidate(const char *event, bool forget_mapping)
 {
+	if (nas_trace.ready != 0 && modem_pin_wds_enabled()) {
+		modem_wds_refresh_uim();
+		qmi_slots[SLOT_UIM].queried = false;
+	}
 	nas_trace.role = 0;
 	nas_trace.card_txn = 0;
 	nas_trace.serving_ready = 0;
@@ -91,6 +97,18 @@ modem_nas_trace_app(const struct uim_card_layout *layout, uint16_t app)
 	return NULL;
 }
 
+static bool
+modem_pin_wds_ready(void)
+{
+	if (!modem_pin_wds_enabled()) {
+		return true;
+	}
+	return nas_trace.ready != 0 && nas_trace.role == 1u && nas_trace.present_count == 1u &&
+	    (modem_pin.status.state < ANNIBALE_MODEM_PIN_PENDING ||
+	    (modem_pin.status.state == ANNIBALE_MODEM_PIN_ACCEPTED &&
+	    modem_pin_matches_target(nas_trace.app, nas_trace.physical[nas_trace.app >> 8])));
+}
+
 static void
 modem_nas_trace_card(const uint8_t *tlvs, uint16_t len, bool indication)
 {
@@ -125,8 +143,11 @@ modem_nas_trace_card(const uint8_t *tlvs, uint16_t len, bool indication)
 	if (indication) {
 		bool same_target = ready && role == 1u && nas_trace.present_count == 1u &&
 		    modem_pin_matches_target(app, nas_trace.physical[slot]);
-		/* A repeated READY for this target keeps its pending read. The reply still has to confirm idle. */
-		if (same_target && nas_trace.card_txn != 0 && nas_trace.card_txn == modem_pin.refresh_txn) {
+		bool same_confirmed = ready && nas_trace.ready != 0 && nas_trace.role == role &&
+		    nas_trace.app == app && modem_pin_wds_enabled() && modem_pin_wds_ready();
+		/* A repeated READY preserves the query that confirms idle or the confirmed session. */
+		if (same_confirmed ||
+		    (same_target && nas_trace.card_txn != 0 && nas_trace.card_txn == modem_pin.refresh_txn)) {
 			return;
 		}
 		modem_nas_trace_invalidate("uim-card", false);
@@ -200,7 +221,8 @@ modem_nas_trace_uim_rx(bool current, uint8_t flags, uint16_t message, uint16_t t
 	}
 	if (indication && !physical) {
 		modem_pin_invalidate(false);
-		if ((modem_pin.refresh_on_notice || modem_pin.refresh_txn != 0) &&
+		if ((modem_pin.refresh_on_notice || modem_pin.refresh_txn != 0 ||
+		    (modem_pin_wds_enabled() && nas_trace.ready != 0)) &&
 		    modem_nas_trace_uim_tlvs(tlvs, len, false)) {
 			modem_nas_trace_card(tlvs, len, true);
 		} else {

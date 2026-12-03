@@ -23,6 +23,7 @@ send = (ANN / "annibale_modem_send.inc").read_text()
 device = section("annibale_modem_dev.inc", "static int\nmodem_dev_open(", "static const struct cdevsw modem_cdevsw")
 ssr = section("annibale_modem_ssr.inc", "static void\nmodem_ssr_forget_clients(", "static void\nmodem_ssr_handle_crash(")
 wds_refresh_decl = section("annibale_modem_uim.inc", "enum modem_wds_refresh {", "enum modem_uim_rx_result {")
+wds_request = section("annibale_modem_poll.inc", "static int\nmodem_wds_request(", "#endif")
 declarations = section("annibale_modem.c", "enum annibale_modem_state_enum {", "/* ---- Sysctls")
 ids = section("annibale_modem.c", "#define QMI_WMS_EVENT_REPORT", "#define QMI_UIM_EVENT_REG")
 
@@ -38,6 +39,9 @@ test = r'''
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+static bool modem_wds_route_clear(void) { return false; }
+static int modem_wds_route_start(uint32_t destination) { (void)destination; return ENOTSUP; }
+
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -56,7 +60,7 @@ static struct annibale_modem_status modem_status;
 struct proc;
 static bool modem_lock;
 static uint16_t modem_uim_status_txn, wds_pending_txn, nas_serving_txn;
-static uint32_t wds_pkt_handle, dms_retry_at_tick;
+static uint32_t wds_pkt_handle, dms_retry_at_tick, modem_wds_manual_arg, modem_no_wds_arg, modem_bb_arg;
 static uint8_t dms_retry_count, rmtfs_callers[1];
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
 static bool wds_data_wanted;
@@ -66,6 +70,8 @@ static void lck_mtx_lock(bool *lock) { assert(!*lock); *lock = true; }
 static void lck_mtx_unlock(bool *lock) { assert(*lock); *lock = false; }
 static void modem_sync_sysctls(void) { assert(modem_lock); }
 static void modem_nas_forget_endpoint(void) { assert(0); }
+static void modem_wds_refresh_uim(void) { assert(0); }
+static bool modem_pin_wds_ready(void) { assert(0); return false; }
 static void modem_uim_change_endpoint(bool was_online) { (void)was_online; assert(0); }
 static void modem_nas_trace_service(unsigned slot, bool arrived, uint32_t node, uint32_t port)
 {
@@ -156,7 +162,7 @@ static int qrtr_send(void *ctx, uint32_t node, uint32_t port, const void *data, 
     return send_status;
 }
 static const struct { int (*send)(void *, uint32_t, uint32_t, const void *, size_t); } annibale_qrtr = { qrtr_send };
-''' + codecs + encoder + result + handlers + send + actions + rx + server + ssr + device + r'''
+''' + codecs + encoder + result + handlers + send + actions + rx + server + ssr + wds_request + device + r'''
 static void voice_wms_rx(unsigned slot, unsigned port, uint8_t flags, uint16_t msg,
                          const uint8_t *tlv, uint16_t len) {
     uint8_t frame[32];
@@ -299,7 +305,7 @@ static void test_control_permissions(void)
 {
     const unsigned before = submissions;
     const u_long controls[] = {ANNIBALE_MODEM_IOC_POLL, ANNIBALE_MODEM_IOC_DATA_CALL,
-        ANNIBALE_MODEM_IOC_VOICE_CMD, ANNIBALE_MODEM_IOC_SMS_SEND};
+        ANNIBALE_MODEM_IOC_VOICE_CMD, ANNIBALE_MODEM_IOC_SMS_SEND, ANNIBALE_MODEM_IOC_ROUTE_TEST_START};
     const char *const commands[] = {"poll", "data_up", "data_down", "hangup", "answer", "gps_start", "gps_stop"};
     struct annibale_modem_status readback = {0};
     struct uio read = { .output = (char *)&readback, .remaining = sizeof(readback) };

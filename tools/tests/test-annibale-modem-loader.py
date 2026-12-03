@@ -409,13 +409,19 @@ static int64_t host_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t 
 
 static uint32_t modem_boot_arg, modem_bb_arg, modem_uim_extended_arg, modem_no_wds_arg;
 static uint32_t modem_nas_trace_arg, modem_pin_verify_arg, modem_uim_config_arg, modem_nas_system_info_arg;
+static uint32_t modem_wds_manual_arg, boot_manual, boot_no_wds = 1;
+static bool wds_data_wanted = true;
 static void annibale_bb_start(void) {{ }}
 static bool modem_inited, worker_started;
 static int modem_cdevsw;
 static bool annibale_platform_is_annibale(void) {{ return true; }}
 static int PE_parse_boot_argn(const char *k, void *out, unsigned sz) {{
+    if (strcmp(k, "modem_wds_manual") == 0 && sz == 4) {{
+        memcpy(out, &boot_manual, 4);
+        return 1;
+    }}
     if ((strcmp(k, "modem") == 0 || strcmp(k, "modem_no_wds") == 0) && sz == 4) {{
-        uint32_t z = strcmp(k, "modem_no_wds") == 0;
+        uint32_t z = strcmp(k, "modem_no_wds") == 0 ? boot_no_wds : 0;
         memcpy(out, &z, 4);
         return 1;
     }}
@@ -442,7 +448,6 @@ static kern_return_t kernel_thread_start(void (*fn)(void *, int), void *a, threa
     (void)fn;(void)a;(void)th; worker_started = true; return 0;
 }}
 static void thread_deallocate(thread_t t) {{ (void)t; }}
-{init_fn}
 
 /* ---- 5. SMEM GLINK handshake, desc offsets, intents & reassembly harness ---- */
 #define SM8750_SMEM_SIZE                0x00040000ULL
@@ -826,6 +831,7 @@ static int annibale_ufs_part_read(const char *part_name, uint64_t off, void *buf
 }}
 
 {svc_host_src}
+{init_fn}
 
 static void test_modem_qmi_services(void) {{
     uint8_t req[256], tlvs[128];
@@ -1202,6 +1208,15 @@ int main(void) {{
     /* 3. modem=0 does NOT launch modem_worker_thread. */
     annibale_modem_init();
     assert(modem_inited && !worker_started && modem_no_wds_arg == 1);
+    assert(wds_data_wanted && wds_refresh == WDS_REFRESH_NONE);
+    modem_inited = false;
+    boot_manual = 1;
+    annibale_modem_init();
+    assert(modem_wds_manual_arg == 1 && wds_data_wanted && wds_refresh == WDS_REFRESH_NONE);
+    modem_inited = false;
+    boot_no_wds = 0;
+    annibale_modem_init();
+    assert(modem_wds_manual_arg == 1 && !wds_data_wanted && wds_refresh == WDS_REFRESH_UIM);
 
     /* 4. SMEM 421 crash reason sanitizes any >=5-digit identifier runs while preserving short error codes. */
     char sanitized[128];

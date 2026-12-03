@@ -151,7 +151,11 @@ static void modem_log_crash_reason(void) {{ crash_reason_logs++; }}
 static struct {{ bool queried; }} qmi_slots[SLOT_COUNT];
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
 static uint8_t dms_retry_count;
-static uint32_t dms_retry_at_tick, wds_pkt_handle;
+static uint32_t dms_retry_at_tick, wds_pkt_handle, modem_wds_manual_arg, modem_no_wds_arg, modem_bb_arg;
+static bool wds_data_wanted;
+static bool modem_wds_route_clear(void) {{ assert(modem_lock); return false; }}
+static void modem_wds_route_remove(void) {{ assert(!modem_lock); }}
+
 static uint16_t modem_uim_status_txn, nas_serving_txn;
 static void modem_wms_forget_sends(void) {{ assert(modem_lock == 1); }}
 static bool modem_nas_trace_enabled(void) {{ return false; }}
@@ -399,6 +403,13 @@ int main(void) {{
     assert(b >= 0 && (unsigned)b + 7u == n_events && strcmp(events[b + 1], "aoss off") == 0);
     assert(strcmp(events[b + 2], "arc cx.lvl 0") == 0 && strcmp(events[b + 6], "bcm MC0 0 0 keepalive") == 0);
     assert(mpss_offline && mpss_proxy_held == 0 && strstr(last_log, "did not start the image; left off"));
+
+    modem_wds_manual_arg = 1;
+    wds_data_wanted = true;
+    wds_pkt_handle = 42;
+    wds_refresh = WDS_REFRESH_NONE;
+    modem_ssr_forget_clients();
+    assert(!wds_data_wanted && !wds_pkt_handle && wds_refresh == WDS_REFRESH_UIM);
 
     printf("ok  test-annibale-modem-ssr (SMP2P SSR ack, err-fatal edge, handover, crash stop order, bounded restart)\n");
     return 0;

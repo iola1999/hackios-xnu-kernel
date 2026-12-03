@@ -218,6 +218,7 @@ struct annibale_modem_sms_cmd {
 #define ANNIBALE_MODEM_IOC_SMS_SEND      _IOW('M', 5, struct annibale_modem_sms_cmd)
 
 #include <sys/annibale_modem_pin.h>
+#include <sys/annibale_modem_route_test.h>
 
 /* ---- Sysctls under kern.annibale.* ------------------------------------------------------------------ */
 
@@ -329,6 +330,7 @@ static uint32_t wds_pkt_handle;
 static uint16_t wds_pending_txn, wds_pending_message;
 static uint64_t wds_pending_deadline;
 static bool wds_data_wanted = true;
+static uint32_t modem_wds_manual_arg;
 static uint8_t dms_retry_count;
 static uint32_t modem_tick, dms_retry_at_tick, loc_stop_tick;
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
@@ -399,6 +401,9 @@ extern int annibale_bb_pending(void);
 extern void annibale_bb_modem_reset(void);
 extern void annibale_bb_report(void);
 extern void annibale_tftp_poll(void (*rx_poll)(void));
+static bool modem_wds_route_clear(void);
+static void modem_wds_route_remove(void);
+
 #include "annibale_modem_ssr.inc"
 
 /* ---- SMEM GLINK IPCRTR transport with MPSS (partition 0 <-> 1) ------------------------------------- */
@@ -687,6 +692,7 @@ mpss_glink_poll_rx(void)
 
 #include "annibale_modem_send.inc"
 #include "annibale_modem_nas.inc"
+#include "annibale_modem_wds_route.inc"
 #include "annibale_modem_poll.inc"
 
 /* One standalone diagnostic query per boot. The worker and RX hold modem_lock. */
@@ -695,7 +701,7 @@ modem_uim_config_poll(void)
 {
 	const struct qmi_svc_slot *uim = &qmi_slots[SLOT_UIM];
 	if (modem_uim_config_arg != 1 || modem_boot_arg != 3 || modem_bb_arg != 0 ||
-	    modem_no_wds_arg != 1 || modem_uim_config_attempted || !uim->online ||
+	    (modem_no_wds_arg != 1 && modem_wds_manual_arg != 1) || modem_uim_config_attempted || !uim->online ||
 	    !uim->queried || uim->node != QRTR_NODE_MPSS) {
 		return;
 	}
@@ -802,7 +808,8 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		}
 		break;
 	case SLOT_WDS: {
-		if (from_node != qmi_slots[SLOT_WDS].node || from_port != qmi_slots[SLOT_WDS].port) {
+		if (!qmi_slots[SLOT_WDS].online || from_node != qmi_slots[SLOT_WDS].node ||
+		    from_port != qmi_slots[SLOT_WDS].port) {
 			break;
 		}
 		uint16_t reply = modem_wds_receive(qmi_flags, txn_id, msg_id, tlvs, tlv_len);
@@ -810,7 +817,13 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 			uint32_t ip = 0, gw = 0, mask = 0, d1 = 0, d2 = 0, mtu = 1500;
 			bool stopped = reply == QMI_WDS_STOP_NET_IF;
 
-			if (stopped || annibale_qmi_wds_parse_runtime(tlvs, tlv_len, &ip, &gw, &mask, &d1, &d2, &mtu)) {
+			bool configured = !stopped && annibale_qmi_wds_parse_runtime(tlvs, tlv_len, &ip, &gw, &mask, &d1, &d2, &mtu);
+			if (stopped) {
+				modem_wds_route_clear();
+			} else if (configured) {
+				modem_wds_route_set_source(ip);
+			}
+			if (stopped || configured) {
 				modem_status.ipv4_addr = ip;
 				modem_status.ipv4_gw = gw;
 				modem_status.ipv4_dns1 = d1;
@@ -890,6 +903,10 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 			return;
 		}
 		if (arrived || selected) {
+			if (modem_wds_manual_arg == 1 && qmi_slots[SLOT_NAS].online) {
+				modem_wds_refresh_uim();
+				qmi_slots[SLOT_UIM].queried = false;
+			}
 			modem_nas_forget_endpoint();
 		}
 	}
@@ -908,6 +925,14 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 		bool selected = qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port;
 		if ((arrived && !selected) || (!arrived && selected)) {
 			/* A lost endpoint's handle cannot be stopped through another endpoint. */
+			if (modem_wds_manual_arg == 1) {
+				if (qmi_slots[SLOT_WDS].online && (wds_pkt_handle != 0 || wds_pending_txn != 0)) {
+					printf("annibale-modem: WDS endpoint lost node=%u port=%u txn=%u\n",
+					    qmi_slots[SLOT_WDS].node, qmi_slots[SLOT_WDS].port, wds_pending_txn);
+				}
+				wds_data_wanted = false;
+			}
+			modem_wds_route_clear();
 			wds_pkt_handle = 0;
 			wds_pending_txn = 0;
 			wds_pending_deadline = 0;
@@ -1078,6 +1103,9 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 			annibale_bb_poll();
 			annibale_tftp_poll(mpss_glink_poll_rx);
 		}
+		if (modem_wds_manual_arg == 1) {
+			modem_wds_route_reconcile();
+		}
 		if (tick % 400 == 0) {
 			modem_mpss_discovery_report(tick, mpss_restart_count);
 			if (modem_bb_arg != 0) {
@@ -1086,6 +1114,7 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 		}
 		modem_sleep_ms(annibale_bb_pending() ? 2 : is_open ? 25 : 200);
 	}
+	modem_wds_route_remove();
 	annibale_bb_modem_reset();
 }
 
@@ -1112,6 +1141,11 @@ annibale_modem_init(void)
 	PE_parse_boot_argn("modem_uim_config", &modem_uim_config_arg, sizeof(modem_uim_config_arg));
 	PE_parse_boot_argn("modem_uim_extended", &modem_uim_extended_arg, sizeof(modem_uim_extended_arg));
 	PE_parse_boot_argn("bb", &modem_bb_arg, sizeof(modem_bb_arg));
+	PE_parse_boot_argn("modem_wds_manual", &modem_wds_manual_arg, sizeof(modem_wds_manual_arg));
+	if (modem_wds_manual_arg == 1 && modem_no_wds_arg != 1 && modem_bb_arg == 0) {
+		wds_data_wanted = false;
+		wds_refresh = WDS_REFRESH_UIM;
+	}
 
 	major = cdevsw_add(-1, &modem_cdevsw);
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "annibale-modem") == NULL) {

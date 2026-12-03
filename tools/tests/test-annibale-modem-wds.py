@@ -23,6 +23,8 @@ result_check = SVC[SVC.index("static bool\nsvc_qmi_read_result("):SVC.index("sta
 
 HARNESS = r'''
 #include <assert.h>
+#include <arpa/inet.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -70,6 +72,7 @@ static void modem_nas_trace_rx(uint32_t node, uint32_t port, uint16_t txn, const
 }
 static uint16_t modem_uim_config_txn;
 static void modem_pin_invalidate(bool session) { assert(session); }
+static bool modem_pin_wds_ready(void) { return true; }
 static void modem_nas_trace_service(unsigned slot, bool arrived, uint32_t node, uint32_t port)
 {
     (void)slot; (void)arrived; (void)node; (void)port;
@@ -87,7 +90,7 @@ static void annibale_ipa_configure_v4(uint32_t ip, uint32_t gw, uint32_t mask,
     ipa_mask = mask;
 }
 static struct { uint8_t uim_card, uim_err; } modem_loc_diag;
-static uint32_t modem_no_wds_arg;
+static uint32_t modem_no_wds_arg, modem_wds_manual_arg;
 static uint32_t modem_bb_arg, wds_pkt_handle, modem_tick, dms_retry_at_tick, loc_stop_tick;
 static uint16_t wds_pending_txn, wds_pending_message, nas_serving_txn;
 static uint64_t wds_pending_deadline, now;
@@ -136,6 +139,7 @@ static int modem_qmi_send(unsigned slot, uint16_t message, const void *tlvs, uin
 ''' + get16 + get32 + find_tlv + result_check + nas_codec + runtime + r'''
 #include "annibale_modem_uim.inc"
 #include "annibale_modem_nas.inc"
+#include "annibale_modem_wds_route.inc"
 #include "annibale_modem_poll.inc"
 
 static void receive_wds(uint32_t from_node, uint32_t from_port, uint16_t txn_id,
@@ -449,8 +453,198 @@ static void check_runtime(void)
     assert(modem_status.state == MODEM_STATE_QMI_READY);
 }
 
+static void check_manual(void)
+{
+    static const uint8_t start_ok[] = { 2, 4, 0, 0, 0, 0, 0, 1, 4, 0, 42, 0, 0, 0 };
+    static const uint8_t registered[] = { 2, 4, 0, 0, 0, 0, 0, 1, 6, 0, 1, 0, 0, 0, 1, 8 };
+    void *wds = (void *)(uintptr_t)SLOT_WDS;
+    modem_wds_manual_arg = 1;
+    wds_data_wanted = false;
+    wds_refresh = WDS_REFRESH_UIM;
+    qmi_slots[SLOT_UIM].online = true;
+    qmi_slots[SLOT_UIM].queried = true;
+    qmi_slots[SLOT_NAS].online = true;
+    qmi_slots[SLOT_NAS].port = 9;
+    modem_qmi_server_cb(wds, true, 0x01, 1, 0, QRTR_NODE_MPSS, 7);
+    assert(modem_wds_request(true) == EAGAIN && !wds_data_wanted);
+    modem_status.sim_state = 2;
+    modem_uim_apply_status(UIM_RX_READY_REPLY);
+    assert(modem_wds_request(true) == EAGAIN && !wds_data_wanted);
+    modem_qmi_poll_services();
+    assert(sent_count == 0 && nas_serving_txn != 0);
+    modem_nas_receive(QRTR_NODE_MPSS, 9, 2, nas_serving_txn,
+        QMI_NAS_GET_SERVING_SYSTEM, registered, sizeof(registered));
+    modem_qmi_poll_services();
+    assert(sent_count == 0 && wds_refresh == WDS_REFRESH_NONE);
+    modem_no_wds_arg = 1;
+    assert(modem_wds_request(true) == ENOTSUP && !wds_data_wanted);
+    modem_no_wds_arg = 0;
+    assert(modem_wds_request(true) == 0 && wds_data_wanted);
+    assert(sent_count == 1 && sent[0] == QMI_WDS_START_NET_IF);
+    uint16_t start_txn = wds_pending_txn;
+    modem_qmi_server_cb(wds, true, 0x01, 1, 0, QRTR_NODE_MPSS, 8);
+    receive_wds(0, 7, start_txn, QMI_WDS_START_NET_IF, start_ok, sizeof(start_ok));
+    modem_qmi_poll_services();
+    assert(!wds_pkt_handle && !wds_data_wanted && sent_count == 1);
+    assert(modem_wds_request(true) == 0 && sent_count == 2);
+    assert(modem_wds_request(false) == 0 && !wds_data_wanted && sent_count == 2);
+    receive_wds(0, 8, wds_pending_txn, QMI_WDS_START_NET_IF, start_ok, sizeof(start_ok));
+    modem_qmi_poll_services();
+    assert(sent_count == 3 && sent[2] == QMI_WDS_STOP_NET_IF);
+    puts("PASS: WDS manual mode requires an eligible explicit request per endpoint");
+}
+
+static void check_stop_log(void)
+{
+    static const uint8_t success[] = {2, 4, 0, 0, 0, 0, 0};
+    static const uint8_t failure[] = {2, 4, 0, 1, 0, 14, 0};
+    void *wds = (void *)(uintptr_t)SLOT_WDS;
+    struct qmi_svc_slot *slot = &qmi_slots[SLOT_WDS];
+
+    modem_wds_manual_arg = 1;
+    modem_qmi_server_cb(wds, true, 1, 1, 0, QRTR_NODE_MPSS, 7);
+    wds_pkt_handle = 42;
+    modem_wds_poll();
+    assert(wds_pending_txn == 1);
+    receive_wds(0, 8, 1, QMI_WDS_STOP_NET_IF, success, sizeof(success));
+    receive_wds(0, 7, 2, QMI_WDS_STOP_NET_IF, success, sizeof(success));
+    assert(wds_pending_txn == 1 && wds_pkt_handle == 42);
+    now = wds_pending_deadline;
+    modem_wds_poll();
+    receive_wds(0, 7, 1, QMI_WDS_STOP_NET_IF, success, sizeof(success));
+    receive_wds(0, 7, 1, QMI_WDS_STOP_NET_IF, success, sizeof(success));
+    assert(!wds_pending_txn && !wds_pkt_handle);
+
+    wds_pkt_handle = 42;
+    modem_wds_poll();
+    assert(wds_pending_txn == 2);
+    receive_wds(0, 7, 2, QMI_WDS_STOP_NET_IF, failure, sizeof(failure));
+    assert(!wds_pending_txn && wds_pkt_handle == 42);
+    slot->queried = false;
+    modem_wds_poll();
+    assert(wds_pending_txn == 3);
+    modem_qmi_server_cb(wds, false, 1, 1, 0, QRTR_NODE_MPSS, 7);
+    receive_wds(0, 7, 3, QMI_WDS_STOP_NET_IF, success, sizeof(success));
+    assert(!wds_pending_txn && !wds_pkt_handle);
+}
+
+struct in_ifaddr { uint32_t source, destination; };
+static struct in_ifaddr address;
+static bool route_live, drop_during_install;
+static int route_error;
+static unsigned route_installs, route_removals;
+
+int annibale_ipa_add_test_route(uint32_t ip, uint32_t destination, struct in_ifaddr **out)
+{
+    assert(!modem_lock && !route_live && *out == NULL);
+    ++route_installs;
+    if (route_error) {
+        return route_error;
+    }
+    address = (struct in_ifaddr){ip, destination};
+    route_live = true;
+    *out = &address;
+    if (drop_during_install) {
+        modem_qmi_server_cb((void *)(uintptr_t)SLOT_WDS, false, 1, 1, 0, 0, 7);
+    }
+    return 0;
+}
+
+void annibale_ipa_remove_test_route(struct in_ifaddr *ia)
+{
+    assert(!modem_lock && ia == &address && route_live);
+    route_live = false;
+    ++route_removals;
+}
+
+static int route_start(uint32_t target)
+{
+    lck_mtx_lock(&modem_lock);
+    int error = modem_wds_route_start(target);
+    lck_mtx_unlock(&modem_lock);
+    return error;
+}
+
+static void route_reply(uint16_t message, const uint8_t *tlvs, size_t size)
+{
+    receive_wds(0, 7, wds_pending_txn, message, tlvs, size);
+}
+
+static void check_route_lifecycle(void)
+{
+    static const uint8_t start_ok[] = { 2, 4, 0, 0, 0, 0, 0, 1, 4, 0, 42, 0, 0, 0 };
+    uint8_t settings[] = { 2, 4, 0, 0, 0, 0, 0, 0x1e, 4, 0, 8, 2, 0, 192 };
+    uint32_t target = htonl(0xc6336401u);
+    void *wds = (void *)(uintptr_t)SLOT_WDS;
+    modem_wds_manual_arg = 1;
+    qmi_slots[SLOT_UIM].online = qmi_slots[SLOT_UIM].queried = true;
+    qmi_slots[SLOT_NAS].online = qmi_slots[SLOT_NAS].queried = true;
+    modem_status.sim_state = 2;
+    modem_status.reg_state = 1;
+
+    for (unsigned i = 0; i < 3; i++) {
+        modem_qmi_server_cb(wds, true, 1, 1, 0, 0, 7);
+        assert(route_start(htonl(0x7f000001)) == EINVAL);
+        assert(route_start(target) == 0);
+        assert(route_start(target) == EBUSY);
+        modem_wds_route_reconcile();
+        assert(!route_live);
+        route_reply(QMI_WDS_START_NET_IF, start_ok, sizeof(start_ok));
+        modem_wds_poll();
+        route_reply(QMI_WDS_GET_RUNTIME_SETTINGS, settings, sizeof(settings));
+        drop_during_install = i == 2;
+        route_error = i == 1 ? EEXIST : 0;
+        modem_wds_route_reconcile();
+        unsigned attempts = route_installs;
+        modem_wds_route_reconcile();
+        assert(route_installs == attempts);
+        if (i == 0) {
+            assert(route_live && address.source == 0xc0000208u && address.destination == target);
+            qmi_slots[SLOT_WDS].queried = false;
+            modem_wds_poll();
+            route_reply(QMI_WDS_GET_RUNTIME_SETTINGS, start_ok, 7); /* Success, required IPv4 TLV omitted. */
+            modem_wds_route_reconcile();
+            assert(route_live && modem_status.state == MODEM_STATE_DATA_CONNECTED);
+            assert(modem_status.ipv4_addr == 0xc0000208u && route_installs == attempts && !route_removals);
+            qmi_slots[SLOT_WDS].queried = false;
+            modem_wds_poll();
+            settings[10] = 9;
+            route_reply(QMI_WDS_GET_RUNTIME_SETTINGS, settings, sizeof(settings));
+            modem_wds_route_reconcile();
+            assert(route_live && address.source == 0xc0000209u && route_removals == 1);
+            lck_mtx_lock(&modem_lock);
+            assert(modem_wds_request(false) == 0);
+            lck_mtx_unlock(&modem_lock);
+            modem_wds_route_reconcile();
+            assert(!route_live && route_removals == 2);
+            route_reply(QMI_WDS_STOP_NET_IF, start_ok, 7);
+        } else {
+            assert(!route_live);
+            if (i == 1) {
+                modem_qmi_server_cb(wds, false, 1, 1, 0, 0, 7);
+                modem_wds_route_reconcile();
+            }
+        }
+        assert(!wds_route_request.destination && !wds_pkt_handle);
+    }
+    assert(route_installs == 4 && route_removals == 3);
+    puts("PASS: explicit WDS route, runtime update, Stop, rollback and stale endpoint");
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "route") == 0) {
+        check_route_lifecycle();
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "stop-log") == 0) {
+        check_stop_log();
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "manual") == 0) {
+        check_manual();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "uim-start") == 0) {
         check_uim_loss(false);
         return 0;
@@ -573,7 +767,18 @@ with tempfile.TemporaryDirectory() as directory:
     subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
                     "-fno-sanitize-recover=all", "-I", str(ANN), str(source), "-o", str(exe)], check=True)
     modes = [sys.argv[1:]] if len(sys.argv) > 1 else [
-        [], ["endpoint"], ["uim-start"], ["uim-runtime"], ["uim-late-start"], ["uim-not-ready"],
+        [], ["endpoint"], ["uim-start"], ["uim-runtime"], ["uim-late-start"], ["uim-not-ready"], ["manual"], ["stop-log"], ["route"],
     ]
     for mode in modes:
-        subprocess.run([str(exe), *mode], check=True)
+        if mode == ["stop-log"]:
+            output = subprocess.check_output([str(exe), *mode], text=True)
+            wds_log = [line for line in output.splitlines() if line.startswith("annibale-modem: WDS ")]
+            assert wds_log == [
+                "annibale-modem: WDS response timeout msg=0x21 txn=1 node=0 port=7",
+                "annibale-modem: WDS Stop reply node=0 port=7 txn=1 result=0 error=0",
+                "annibale-modem: WDS Stop reply node=0 port=7 txn=2 result=1 error=14",
+                "annibale-modem: WDS endpoint lost node=0 port=7 txn=3",
+            ], wds_log
+            print("PASS: WDS Stop result, timeout, and endpoint loss logs")
+        else:
+            subprocess.run([str(exe), *mode], check=True)

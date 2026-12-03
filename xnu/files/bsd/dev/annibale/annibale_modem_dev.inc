@@ -61,13 +61,9 @@ modem_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		}
 		modem_qmi_poll_services();
 	} else if (strncmp(cmd, "data_up", 7) == 0) {
-		wds_data_wanted = true;
-		qmi_slots[SLOT_WDS].queried = false;
-		modem_qmi_poll_services();
+		err = modem_wds_request(true);
 	} else if (strncmp(cmd, "data_down", 9) == 0) {
-		wds_data_wanted = false;
-		qmi_slots[SLOT_WDS].queried = false;
-		modem_qmi_poll_services();
+		err = modem_wds_request(false);
 	} else if (strncmp(cmd, "hangup", 6) == 0) {
 		struct annibale_modem_voice_cmd vc = { .action = 3, .call_id = 1 };
 		modem_voice_action(&vc);
@@ -81,7 +77,7 @@ modem_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	}
 	modem_sync_sysctls();
 	lck_mtx_unlock(&modem_lock);
-	return 0;
+	return err;
 }
 
 static int
@@ -97,6 +93,7 @@ modem_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unuse
 	case ANNIBALE_MODEM_IOC_VERIFY_PIN:
 	case ANNIBALE_MODEM_IOC_POLL:
 	case ANNIBALE_MODEM_IOC_DATA_CALL:
+	case ANNIBALE_MODEM_IOC_ROUTE_TEST_START:
 	case ANNIBALE_MODEM_IOC_VOICE_CMD:
 	case ANNIBALE_MODEM_IOC_SMS_SEND:
 		err = suser(kauth_cred_get(), NULL);
@@ -131,9 +128,10 @@ modem_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unuse
 		modem_qmi_poll_services();
 		break;
 	case ANNIBALE_MODEM_IOC_DATA_CALL:
-		wds_data_wanted = (*(uint32_t *)data != 0);
-		qmi_slots[SLOT_WDS].queried = false;
-		modem_qmi_poll_services();
+		err = modem_wds_request(*(uint32_t *)data != 0);
+		break;
+	case ANNIBALE_MODEM_IOC_ROUTE_TEST_START:
+		err = modem_wds_route_start(*(uint32_t *)data);
 		break;
 	case ANNIBALE_MODEM_IOC_VOICE_CMD:
 		err = modem_voice_action((const struct annibale_modem_voice_cmd *)data);

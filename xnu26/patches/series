@@ -85,3 +85,8 @@
 83-bsd%kern%kern_event.c.patch
 84-osfmk%arm64%loose_ends.c.patch
 85-config%newvers.pl.patch
+86-bsd%net%route.c.patch
+87-bsd%net%route_private.h.patch
+88-bsd%netinet%in.c.patch
+89-bsd%netinet%in_var.h.patch
+90-bsd%netinet%raw_ip.c.patch

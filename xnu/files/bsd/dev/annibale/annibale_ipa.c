@@ -4,7 +4,6 @@
  * Registers pdp_ip0 (IFT_CELLULAR), frames QMAP packets and provides local L2 resolution.
  * The shared PAS staging code uses the active IPA node's ipa_gsi_region for ipa_fws.
  */
-
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
@@ -20,6 +19,7 @@
 #include <net/if_types.h>
 #include <net/kpi_interface.h>
 #include <netinet/in.h>
+#include <netinet/in_var.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/kern_event.h>
@@ -44,7 +44,6 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 #ifndef IFT_CELLULAR
 #define IFT_CELLULAR            0xff
 #endif
-
 /* SM8750 IPA v5.5 hardware & reserved memory regions from annibale.dtb */
 #define IPA_WRAPPER_PHYS        0x03e00000ULL
 #define IPA_WRAPPER_SIZE        0x00100000ULL
@@ -151,29 +150,7 @@ ipa_inject_ether_rx(const uint8_t *frame, size_t length)
 	ifnet_input(ipa_ifp, packet, &stats);
 }
 
-/* Synthesize an ARP reply for the point-to-point cellular gateway so IPv4 routes over Ethernet framing. */
-static void
-ipa_handle_arp(const uint8_t *frame, size_t len)
-{
-	uint8_t reply[42];
-
-	if (len < 42 || frame[14] != 0x00 || frame[15] != 0x01 ||
-	    frame[16] != 0x08 || frame[17] != 0x00 ||
-	    frame[20] != 0x00 || frame[21] != 0x01) {
-		return;
-	}
-	memcpy(reply, frame + 6, 6);
-	memcpy(reply + 6, ipa_gw_mac, 6);
-	reply[12] = 0x08;
-	reply[13] = 0x06;
-	memcpy(reply + 14, frame + 14, 6);
-	reply[20] = 0x00;
-	reply[21] = 0x02; /* ARP reply */
-	memcpy(reply + 22, ipa_gw_mac, 6);
-	memcpy(reply + 28, frame + 38, 4); /* target IP becomes sender IP */
-	memcpy(reply + 32, frame + 22, 10);
-	ipa_inject_ether_rx(reply, sizeof(reply));
-}
+#include "annibale_ipa_arp.inc"
 
 /* Receive a raw IPv4/IPv6 packet from MPSS/IPA and deliver it to pdp_ip0. */
 void
@@ -478,6 +455,7 @@ annibale_ipa_init(void)
 	    ipa_mux_id, IPA_DEFAULT_MTU);
 }
 
+#include "annibale_ipa_route.inc"
 /* ---- Shared SM8750 TrustZone PAS .mdt + .bNN firmware loader (for IPA & MPSS) ---------------------- */
 
 #define SCM_64                  (1ULL << 30)

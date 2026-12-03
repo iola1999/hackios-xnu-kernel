@@ -1,0 +1,104 @@
+diff --git a/bsd/net/route.c b/bsd/net/route.c
+index be3e442..58640d3 100644
+--- a/bsd/net/route.c
++++ b/bsd/net/route.c
+@@ -318,7 +318,7 @@ static struct rtentry *rtalloc1_common_locked(struct sockaddr *, int, uint32_t,
+     unsigned int);
+ static int rtrequest_common_locked(int, struct sockaddr *,
+     struct sockaddr *, struct sockaddr *, int, struct rtentry **,
+-    unsigned int);
++    unsigned int, struct ifaddr *);
+ static struct rtentry *rtalloc1_locked(struct sockaddr *, int, uint32_t);
+ static void rtalloc_ign_common_locked(struct route *, uint32_t, unsigned int);
+ static inline void sin6_set_ifscope(struct sockaddr *, unsigned int);
+@@ -1881,7 +1881,7 @@ rtrequest_locked(int req, struct sockaddr *dst, struct sockaddr *gateway,
+     struct sockaddr *netmask, int flags, struct rtentry **ret_nrt)
+ {
+ 	return rtrequest_common_locked(req, dst, gateway, netmask,
+-	           (flags & ~RTF_IFSCOPE), ret_nrt, IFSCOPE_NONE);
++	           (flags & ~RTF_IFSCOPE), ret_nrt, IFSCOPE_NONE, NULL);
+ }
+ 
+ int
+@@ -1896,7 +1896,7 @@ rtrequest_scoped_locked(int req, struct sockaddr *dst,
+ 	}
+ 
+ 	return rtrequest_common_locked(req, dst, gateway, netmask,
+-	           flags, ret_nrt, ifscope);
++	           flags, ret_nrt, ifscope, NULL);
+ }
+ 
+ /*
+@@ -1917,7 +1917,7 @@ rtrequest_scoped_locked(int req, struct sockaddr *dst,
+ static int
+ rtrequest_common_locked(int req, struct sockaddr *dst0,
+     struct sockaddr *gateway, struct sockaddr *netmask, int flags,
+-    struct rtentry **ret_nrt, unsigned int ifscope)
++    struct rtentry **ret_nrt, unsigned int ifscope, struct ifaddr *owner)
+ {
+ 	int error = 0;
+ 	rtentry_ref_t rt;
+@@ -2275,7 +2275,10 @@ rtrequest_common_locked(int req, struct sockaddr *dst0,
+ 			panic("rtrequest: RTF_GATEWAY but no gateway");
+ 			/* NOTREACHED */
+ 		}
+-		if (flags & RTF_IFSCOPE) {
++		if (owner != NULL) {
++			ifa = owner;
++			ifa_addref(ifa);
++		} else if (flags & RTF_IFSCOPE) {
+ 			ifa = ifa_ifwithroute_scoped_locked(flags, dst0,
+ 			    gateway, ifscope);
+ 		} else {
+@@ -3071,50 +3074,7 @@ rt_maskedcopy(const struct sockaddr *src, struct sockaddr *dst,
+ 	}
+ }
+ 
+-/*
+- * Lookup an AF_INET/AF_INET6 scoped or non-scoped route depending on the
+- * ifscope value passed in by the caller (IFSCOPE_NONE implies non-scoped).
+- */
+-static struct radix_node *
+-node_lookup(struct sockaddr *dst, struct sockaddr *netmask,
+-    unsigned int ifscope)
+-{
+-	struct radix_node_head *rnh;
+-	struct radix_node *rn;
+-	struct sockaddr_storage ss, mask;
+-	int af = dst->sa_family;
+-	struct matchleaf_arg ma = { .ifscope = ifscope };
+-	rn_matchf_t *f = rn_match_ifscope;
+-	void *w = &ma;
+-
+-	if (af != AF_INET && af != AF_INET6) {
+-		return NULL;
+-	}
+-
+-	rnh = rt_tables[af];
+-
+-	/*
+-	 * Transform dst into the internal routing table form,
+-	 * clearing out the scope ID field if ifscope isn't set.
+-	 */
+-	dst = sa_copy(dst, &ss, (ifscope == IFSCOPE_NONE) ? NULL : &ifscope);
+-
+-	/* Transform netmask into the internal routing table form */
+-	if (netmask != NULL) {
+-		netmask = ma_copy(af, netmask, &mask, ifscope);
+-	}
+-
+-	if (ifscope == IFSCOPE_NONE) {
+-		f = w = NULL;
+-	}
+-
+-	rn = rnh->rnh_lookup_args(dst, netmask, rnh, f, w);
+-	if (rn != NULL && (rn->rn_flags & RNF_ROOT)) {
+-		rn = NULL;
+-	}
+-
+-	return rn;
+-}
++#include "route_ifaddr.inc"
+ 
+ /*
+  * Lookup the AF_INET/AF_INET6 non-scoped default route.

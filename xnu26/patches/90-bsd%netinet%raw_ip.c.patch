@@ -1,0 +1,13 @@
+diff --git a/bsd/netinet/raw_ip.c b/bsd/netinet/raw_ip.c
+index 39c7f3d..e259aac 100644
+--- a/bsd/netinet/raw_ip.c
++++ b/bsd/netinet/raw_ip.c
+@@ -922,7 +922,7 @@ rip_ctlinput(
+ 			}
+ 			IFA_UNLOCK(&ia->ia_ifa);
+ 		}
+-		if (ia == NULL || (ia->ia_flags & IFA_ROUTE) ||
++		if (ia == NULL || ia->ia_kernel_owned || (ia->ia_flags & IFA_ROUTE) ||
+ 		    (ia->ia_ifa.ifa_debug & IFD_NOTREADY)) {
+ 			if (ia != NULL) {
+ 				IFA_UNLOCK(&ia->ia_ifa);

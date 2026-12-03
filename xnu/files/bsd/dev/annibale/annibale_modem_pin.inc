@@ -12,7 +12,14 @@ static bool
 modem_pin_enabled(void)
 {
 	return modem_pin_verify_arg == 1 && modem_boot_arg != 0 && modem_bb_arg == 0 &&
-	       modem_no_wds_arg == 1 && modem_uim_extended_arg == 0 && modem_nas_trace_enabled();
+	       (modem_no_wds_arg == 1 || modem_wds_manual_arg == 1) &&
+	       modem_uim_extended_arg == 0 && modem_nas_trace_enabled();
+}
+
+static bool
+modem_pin_wds_enabled(void)
+{
+	return modem_wds_manual_arg == 1 && modem_no_wds_arg != 1 && modem_pin_enabled();
 }
 
 static void
@@ -194,6 +201,9 @@ modem_pin_ready(uint16_t app, uint8_t physical)
 	if (modem_pin.need_nas && modem_pin_matches_target(app, physical) &&
 	    qmi_slots[SLOT_NAS].online && qmi_slots[SLOT_NAS].node == QRTR_NODE_MPSS) {
 		modem_pin.need_nas = modem_pin.refresh_on_notice = false;
-		(void)modem_qmi_send(SLOT_NAS, QMI_NAS_GET_SERVING_SYSTEM, NULL, 0);
+		/* Manual WDS schedules NAS after this UIM reply has completed. */
+		if (!modem_pin_wds_enabled()) {
+			(void)modem_qmi_send(SLOT_NAS, QMI_NAS_GET_SERVING_SYSTEM, NULL, 0);
+		}
 	}
 }

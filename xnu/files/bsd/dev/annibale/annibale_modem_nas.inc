@@ -87,7 +87,7 @@ static void
 modem_nas_system_info_submit(unsigned node, unsigned port)
 {
 	if (modem_nas_system_info_arg != 1 || !modem_nas_trace_enabled() ||
-	    modem_no_wds_arg != 1 || node != QRTR_NODE_MPSS || nas_trace.role != 1u ||
+	    (modem_no_wds_arg != 1 && modem_wds_manual_arg != 1) || node != QRTR_NODE_MPSS || nas_trace.role != 1u ||
 	    nas_trace.ready == 0 || nas_trace.serving_ready != nas_trace.ready || nas_trace.system_info_attempted) {
 		return;
 	}
@@ -162,13 +162,15 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 		if (annibale_qmi_nas_parse_serving(tlvs, tlv_len, &reg, &rat, &mcc, &mnc,
 		    modem_status.operator_name, sizeof(modem_status.operator_name))) {
 			/* Recovery still needs a matching reply after an indication supersedes its query. */
-			if (!response && wds_refresh == WDS_REFRESH_NAS && node == QRTR_NODE_MPSS && nas_serving_txn != 0) {
+			if (!response && wds_refresh == WDS_REFRESH_NAS && node == QRTR_NODE_MPSS &&
+			    (nas_serving_txn != 0 || (modem_wds_manual_arg == 1 && reg == 1))) {
 				slot->queried = false;
 			}
 			/* A valid indication supersedes any query sent before it. */
 			nas_serving_txn = 0;
 			modem_nas_set_registration(reg);
-			if (wds_refresh == WDS_REFRESH_NAS && response && node == QRTR_NODE_MPSS) {
+			if (wds_refresh == WDS_REFRESH_NAS && response && node == QRTR_NODE_MPSS &&
+			    (modem_wds_manual_arg != 1 || reg == 1)) {
 				wds_refresh = WDS_REFRESH_NONE;
 			}
 			modem_nas_trace_rx(node, port, response ? txn : 0, response ? "nas-response" : "nas-indication", reg);

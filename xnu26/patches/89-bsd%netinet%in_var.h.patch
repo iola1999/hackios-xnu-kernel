@@ -1,0 +1,28 @@
+diff --git a/bsd/netinet/in_var.h b/bsd/netinet/in_var.h
+index 9ab4428..93ecbd9 100644
+--- a/bsd/netinet/in_var.h
++++ b/bsd/netinet/in_var.h
+@@ -96,6 +96,8 @@ struct in_ifaddr {
+ #define ia_broadaddr    ia_dstaddr
+ 	struct sockaddr_in ia_sockmask; /* reserve space for general netmask */
+ 	TAILQ_ENTRY(in_ifaddr) ia_hash; /* hash bucket entry */
++	struct rtentry *ia_owned_route; /* Protected by rnh_lock. */
++	bool ia_kernel_owned; /* Immutable once published. */
+ };
+ 
+ static inline const struct in_ifaddr *
+@@ -572,6 +574,14 @@ extern uint8_t ims_get_mode(const struct in_multi *,
+     const struct ip_msource *, uint8_t);
+ extern int in_control(struct socket *, u_long cmd, caddr_t __sized_by(IOCPARM_LEN(cmd)),
+     struct ifnet *, struct proc *);
++/*
++ * Creates one /32 without an implicit subnet route. The caller holds the returned reference
++ * until its last operation and releases it with ifa_remref(). Remove also removes the scoped
++ * host route if it is still owned by this address and leaves the caller's reference intact.
++ */
++extern int in_ifaddr_create_owned(struct ifnet *, struct in_addr, struct in_ifaddr **);
++extern int in_ifaddr_add_owned_host_route(struct in_ifaddr *, struct in_addr);
++extern int in_ifaddr_remove_owned(struct in_ifaddr *);
+ extern int in_inithead(void **, int);
+ extern void in_rtqdrain(void);
+ extern struct radix_node *in_validate(struct radix_node *);

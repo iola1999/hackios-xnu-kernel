@@ -56,7 +56,7 @@ static struct { uint32_t node, port; bool queried, online; uint16_t next_txn; } 
     [SLOT_UIM] = { 0, 10, true, true, 0 },
 };
 static struct { uint32_t sim_state; } modem_status;
-static uint32_t modem_bb_arg, status_queries;
+static uint32_t modem_bb_arg, modem_wds_manual_arg, status_queries;
 
 __QMI_ENCODER__
 static int modem_qmi_send(unsigned slot, uint16_t message, const void *tlvs, unsigned size)
@@ -76,6 +76,7 @@ static int modem_qmi_send(unsigned slot, uint16_t message, const void *tlvs, uns
 __UIM_QUERY__
 static uint16_t nas_serving_txn;
 static void modem_wds_refresh_uim(void) { }
+static bool modem_pin_wds_ready(void) { return true; }
 __UIM_APPLY__
 
 static void modem_nas_trace_uim_rx(bool current, uint8_t flags, uint16_t msg,
