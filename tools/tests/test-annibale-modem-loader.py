@@ -12,6 +12,7 @@ ipa_src = (ANNIBALE / "annibale_ipa.c").read_text()
 adsp_fw_src = (ANNIBALE / "annibale_adsp_fw.inc").read_text()
 boot_inc = (ANNIBALE / "annibale_modem_boot.inc").read_text()
 svc_inc = (ANNIBALE / "annibale_modem_svc.inc").read_text()
+discovery_inc = (ANNIBALE / "annibale_modem_discovery.inc").read_text()
 modem_src = (ANNIBALE / "annibale_modem.c").read_text()
 qmi_src = (ANNIBALE / "annibale_qmi.c").read_text()
 qrtr_src = (ANNIBALE / "annibale_qrtr.c").read_text()
@@ -402,6 +403,10 @@ static int64_t host_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t 
 {ipa_loader_slice}
 {sanitize_fn}
 
+#include <sys/annibale_mpss_discovery.h>
+
+{discovery_inc}
+
 static uint32_t modem_boot_arg, modem_bb_arg, modem_uim_extended_arg, modem_no_wds_arg;
 static uint32_t modem_nas_trace_arg, modem_pin_verify_arg, modem_uim_config_arg, modem_nas_system_info_arg;
 static void annibale_bb_start(void) {{ }}
@@ -676,6 +681,9 @@ static void test_glink_mpss(void) {{
     /* Next poll consumes early_tx and returns RX_DONE_REUSE(lcid=1, iid=1). */
     mpss_glink_poll_rx();
     assert(qrtr_rx_count == 1 && qrtr_rx_len == 8u && memcmp(qrtr_rx_buf, "HELLO!!!", 8) == 0);
+    assert(mpss_discovery[MPSS_DISCOVERY_RX_FRAMES] == 0);
+    modem_mpss_discovery_arg = 1;
+
     assert(mpss_pop_tx(&tx) && tx.cmd == GLINK_CMD_RX_DONE_REUSE && tx.p1 == GLINK_OUR_CID && tx.p2 == 1u);
 
     /* 5d. Arbitrary remote intents (>16), TX_SHORT_DATA(24B), SIGNALS, READ_NOTIF, RX_INTENT_REQ, multi-frag reassembly + re-entrant mpss_qrtr_send. */
@@ -683,6 +691,7 @@ static void test_glink_mpss(void) {{
     mpss_push_rx(GLINK_CMD_INTENT, 7u, 2u, remote_intents, sizeof(remote_intents));
     uint8_t short_body[16] = {{ 0xaa }};
     mpss_push_rx(GLINK_CMD_TX_SHORT_DATA, 3u, 0x99u, short_body, sizeof(short_body));
+    mpss_push_rx(GLINK_CMD_TX_SHORT_DATA, 7u, 0x99u, short_body, sizeof(short_body));
     mpss_push_rx(GLINK_CMD_SIGNALS, 7u, 0x1u, NULL, 0);
     mpss_push_rx(GLINK_CMD_READ_NOTIF, 0u, 0u, NULL, 0);
     mpss_push_rx(GLINK_CMD_RX_INTENT_REQ, 7u, 0x5000u, NULL, 0);
@@ -706,6 +715,10 @@ static void test_glink_mpss(void) {{
     assert(mpss_glink_has_free_intent(4096u));
     assert(!mpss_glink_has_free_intent(4097u));
     assert(qrtr_rx_count == 2 && qrtr_rx_len == 160u && qrtr_rx_echo_rc == 0);
+    assert(mpss_discovery[MPSS_DISCOVERY_RX_FRAMES] == 1);
+    assert(mpss_discovery[MPSS_DISCOVERY_RX_BYTES] == 160);
+    assert(mpss_discovery[MPSS_DISCOVERY_RX_SHORT] == 1);
+    assert(mpss_discovery[MPSS_DISCOVERY_RX_REASSEMBLY] == 0);
     for (uint32_t i = 0; i < 160u; i++) assert(qrtr_rx_buf[i] == (uint8_t)(i + 1u));
 
     /* Expect: extra INTENT(0x5000), RX_INTENT_REQ_ACK(lcid=1,1), RX_DONE_REUSE(lcid=1,5), TX_DATA(lcid=1, iid=25). */
@@ -721,6 +734,11 @@ static void test_glink_mpss(void) {{
     static const uint8_t msg2[16] = {{ 0x5a }};
     assert(mpss_qrtr_send(msg2, sizeof(msg2)) == 0);
     assert(mpss_pop_tx(&tx) && tx.cmd == GLINK_CMD_TX_DATA && tx.p1 == GLINK_OUR_CID && tx.p2 == 25u);
+
+    mpss_push_rx(GLINK_CMD_TX_DATA_CONT, 7u, 2u, early_tx, sizeof(early_tx));
+    mpss_glink_poll_rx();
+    assert(qrtr_rx_count == 2 && mpss_discovery[MPSS_DISCOVERY_RX_REASSEMBLY] == 1);
+    assert(mpss_pop_tx(&tx) && tx.cmd == GLINK_CMD_RX_DONE_REUSE && tx.p2 == 2u);
 
     /* 5e. Queue-full guard without unsigned underflow when tail == head + 4; stall diag exercises SMEM+IPCC reads. */
     smem_wr(mpss_glink.desc_off + 4u, 100u); smem_wr(mpss_glink.desc_off + 0u, 104u);
@@ -796,7 +814,9 @@ static int annibale_qrtr_publish(struct annibale_qrtr_port *p, uint32_t svc, uin
     return 0;
 }}
 
+static bool fail_rmtfs_read;
 static int annibale_ufs_part_read(const char *part_name, uint64_t off, void *buf, uint64_t len) {{
+    if (fail_rmtfs_read) return EIO;
     if (strcmp(part_name, "modemst1") != 0 && strcmp(part_name, "modemst2") != 0 &&
         strcmp(part_name, "fsg") != 0 && strcmp(part_name, "fsc") != 0) return ENOENT;
     ufs_rd_calls++;
@@ -913,6 +933,15 @@ static void test_modem_qmi_services(void) {{
     rn = annibale_qmi_encode_msg(req, sizeof(req), 0x00u, 22u, QMI_RMTFS_RW_IOVEC, tlvs, (uint16_t)tp);
     ufs_rd_calls = 0; svc_rmtfs_rx(NULL, 0u, 0x33u, req, rn);
     assert(ufs_rd_calls > 0 && mock_rmtfs_shm[0x1000] == (uint8_t)((1024u ^ 0xa5u) & 0xffu));
+    assert(mpss_discovery[MPSS_DISCOVERY_RMTFS_UFS] == 2);
+    fail_rmtfs_read = true;
+    svc_rmtfs_rx(NULL, 0u, 0x33u, req, rn);
+    fail_rmtfs_read = false;
+    assert(mpss_discovery[MPSS_DISCOVERY_RMTFS_UFS] == 2 && mpss_discovery[MPSS_DISCOVERY_RMTFS_ZERO] == 2);
+    uint16_t rmt_result, rmt_error;
+    assert(svc_qmi_read_result(svc_last_resp + 7, svc_last_resp_len - 7, &rmt_result, &rmt_error));
+    assert(rmt_result == 0 && rmt_error == 0);
+    for (size_t i = 0; i < 1024; i++) assert(mock_rmtfs_shm[0x1000 + i] == 0);
 
     memset(mock_rmtfs_shm + 0x2000, 0x5c, 512u);
     uint32_t iov_w2[3] = {{ 2u, 0xcf202000u, 1u }};
@@ -934,6 +963,9 @@ static void test_modem_qmi_services(void) {{
     rn = annibale_qmi_encode_msg(req, sizeof(req), 0x00u, 24u, QMI_RMTFS_RW_IOVEC, tlvs, (uint16_t)tp);
     svc_rmtfs_rx(NULL, 0u, 0x33u, req, rn);
     assert(mock_rmtfs_shm[0x3000] == 0x5c && mock_rmtfs_shm[0x3200] == (uint8_t)((1536u ^ 0xa5u) & 0xffu));
+    assert(mpss_discovery[MPSS_DISCOVERY_RMTFS_PRELOAD] == rmtfs_parts[0].max_bytes / RMTFS_SECTOR_SIZE);
+    assert(mpss_discovery[MPSS_DISCOVERY_RMTFS_PRELOAD_MISSING] == 0);
+    assert(mpss_discovery[MPSS_DISCOVERY_RMTFS_SHADOW] == 2);
 
     /* GET_DEV_ERROR + CLOSE + DMS/UIM/LOC decoder checks + clean free of shadow buffer for ASan/LSan. */
     tp = 0;
@@ -1182,6 +1214,8 @@ int main(void) {{
 
     /* 6. APPS-side QMI servers (RMTFS 0x0e, MEMSHARE 0x34, SERVREG_LOCATOR 0x40) & QMI_LOC. */
     test_modem_qmi_services();
+    modem_mpss_discovery_report(400, 0);
+    modem_mpss_discovery_report(800, 0);
 
     printf("ok  test-annibale-modem-loader (relocatable ELF, PAS order, HYP_ASSIGN, modem=0 gate, SMEM 421, GLINK IPCRTR, RMTFS/MEMSHARE/SERVREG/LOC)\n");
     return 0;
@@ -1194,7 +1228,7 @@ with tempfile.TemporaryDirectory() as tmp:
     src.write_text(harness)
     subprocess.run([
         "cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-        "-I", str(ANNIBALE), "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+        "-I", str(ANNIBALE), "-I", str(ANNIBALE.parents[1]), "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
         str(src), "-o", str(exe),
     ], check=True)
     subprocess.run([str(exe)], check=True)

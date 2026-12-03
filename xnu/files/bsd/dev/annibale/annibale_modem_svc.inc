@@ -665,11 +665,14 @@ rmtfs_ensure_shadow(struct rmtfs_part_desc *p)
 		uint32_t chunk = (p->max_bytes - off > 65536u) ? 65536u : (p->max_bytes - off);
 		int err = annibale_ufs_part_read(p->ufs_part, off, p->shadow + off, chunk);
 		if (err != 0) {
+			annibale_mpss_discovery_add(MPSS_DISCOVERY_RMTFS_PRELOAD_MISSING,
+			    (p->max_bytes - off) / RMTFS_SECTOR_SIZE);
 			if (off == 0) {
 				printf("annibale-modem: rmtfs shadow preload %s failed (err=%d)\n", p->ufs_part, err);
 			}
 			break;
 		}
+		annibale_mpss_discovery_add(MPSS_DISCOVERY_RMTFS_PRELOAD, chunk / RMTFS_SECTOR_SIZE);
 	}
 	p->shadow_loaded = true;
 	printf("annibale-modem: rmtfs RAM write shadow armed for %s (%u KiB; UFS stays read-only)\n",
@@ -715,6 +718,7 @@ rmtfs_do_iovec(struct rmtfs_caller *c, bool is_write, uint32_t sector_addr,
 	if (p->shadow != NULL && p->shadow_loaded) {
 		svc_wcomb_write((volatile uint8_t *)(modem_dma_arena.rmtfs_va + buf_off),
 		    p->shadow + disk_off, (size_t)byte_len);
+		annibale_mpss_discovery_add(MPSS_DISCOVERY_RMTFS_SHADOW, num_sector);
 		c->rd_ops++;
 		return true;
 	}
@@ -728,6 +732,8 @@ rmtfs_do_iovec(struct rmtfs_caller *c, bool is_write, uint32_t sector_addr,
 			}
 			bzero(rmtfs_bounce, (size_t)chunk);
 		}
+		annibale_mpss_discovery_add(err == 0 ? MPSS_DISCOVERY_RMTFS_UFS : MPSS_DISCOVERY_RMTFS_ZERO,
+		    (uint32_t)(chunk / RMTFS_SECTOR_SIZE));
 		svc_wcomb_write((volatile uint8_t *)(modem_dma_arena.rmtfs_va + buf_off + done),
 		    rmtfs_bounce, (size_t)chunk);
 		done += chunk;

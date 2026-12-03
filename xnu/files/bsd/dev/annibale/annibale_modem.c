@@ -25,6 +25,7 @@
 #include <sys/proc.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_qmi.h>
+#include <sys/annibale_mpss_discovery.h>
 #include <sys/annibale_qrtr.h>
 #include <sys/annibale_rpmh.h>
 #include <sys/sysctl.h>
@@ -384,6 +385,7 @@ modem_sync_sysctls(void)
 
 #include "annibale_modem_proxy.inc"
 #include "annibale_modem_boot.inc"
+#include "annibale_modem_discovery.inc"
 #include "annibale_modem_svc.inc"
 static bool modem_nas_trace_enabled(void);
 static int modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tlv_len);
@@ -451,6 +453,7 @@ mpss_glink_poll_rx(void)
 	tail = smem_rd(mpss_glink.desc_off + 8u);
 	head = smem_rd(mpss_glink.desc_off + 12u);
 	if (tail >= mpss_glink.their_q_sz || head >= mpss_glink.their_q_sz) {
+		annibale_mpss_discovery_add(MPSS_DISCOVERY_RX_RESYNC, 1);
 		if (head < mpss_glink.their_q_sz) {
 			smem_wr(mpss_glink.desc_off + 8u, head);
 			(void)smem_rd(mpss_glink.desc_off + 8u);
@@ -585,6 +588,9 @@ mpss_glink_poll_rx(void)
 			ipcc_ring_mpss(IPCC_SIG_GLINK);
 			break;
 		case GLINK_CMD_TX_SHORT_DATA:
+			if (p1 == mpss_glink.their_cid && mpss_glink.their_cid != 0) {
+				annibale_mpss_discovery_add(MPSS_DISCOVERY_RX_SHORT, 1);
+			}
 			tail = (tail + 16u) % mpss_glink.their_q_sz;
 			break;
 		case GLINK_CMD_TX_DATA:
@@ -595,6 +601,7 @@ mpss_glink_poll_rx(void)
 
 			tail = (tail + 8u) % mpss_glink.their_q_sz;
 			if (aligned_frag > mpss_glink.their_q_sz) {
+				annibale_mpss_discovery_add(MPSS_DISCOVERY_RX_LENGTH, 1);
 				tail = head;
 				stop_loop = true;
 				break;
@@ -630,6 +637,11 @@ mpss_glink_poll_rx(void)
 
 					if (pkt != NULL) {
 						memcpy(pkt, mpss_glink.reasm_buf, pkt_len);
+						annibale_mpss_discovery_add(MPSS_DISCOVERY_RX_FRAMES, 1);
+						annibale_mpss_discovery_add(MPSS_DISCOVERY_RX_BYTES, pkt_len);
+					} else {
+						annibale_mpss_discovery_add(pkt_len == 0 ? MPSS_DISCOVERY_RX_REASSEMBLY :
+						    MPSS_DISCOVERY_RX_NOMEM, 1);
 					}
 					mpss_glink.reasm_active = false;
 					if ((mpss_glink.our_features & GLINK_FEATURE_INTENT_REUSE) != 0) {
@@ -657,6 +669,7 @@ mpss_glink_poll_rx(void)
 			mpss_glink_write_raw(GLINK_CMD_CLOSE_ACK, p1, 0, NULL, 0);
 			break;
 		default:
+			annibale_mpss_discovery_add(MPSS_DISCOVERY_RX_RESYNC, 1);
 			printf("annibale-modem: GLINK unknown cmd=%u p1=%u p2=%#x (resync tail=%u->%u)\n",
 			    cmd, p1, p2, tail, head);
 			tail = head;
@@ -1065,8 +1078,11 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 			annibale_bb_poll();
 			annibale_tftp_poll(mpss_glink_poll_rx);
 		}
-		if (modem_bb_arg != 0 && tick % 400 == 0) {
-			annibale_bb_report();
+		if (tick % 400 == 0) {
+			modem_mpss_discovery_report(tick, mpss_restart_count);
+			if (modem_bb_arg != 0) {
+				annibale_bb_report();
+			}
 		}
 		modem_sleep_ms(annibale_bb_pending() ? 2 : is_open ? 25 : 200);
 	}
@@ -1090,6 +1106,7 @@ annibale_modem_init(void)
 	PE_parse_boot_argn("modem", &modem_boot_arg, sizeof(modem_boot_arg));
 	PE_parse_boot_argn("modem_no_wds", &modem_no_wds_arg, sizeof(modem_no_wds_arg));
 	PE_parse_boot_argn("modem_nas_system_info", &modem_nas_system_info_arg, sizeof(modem_nas_system_info_arg));
+	PE_parse_boot_argn("mpss_diag", &modem_mpss_discovery_arg, sizeof(modem_mpss_discovery_arg));
 	PE_parse_boot_argn("modem_nas_trace", &modem_nas_trace_arg, sizeof(modem_nas_trace_arg));
 	PE_parse_boot_argn("modem_pin_verify", &modem_pin_verify_arg, sizeof(modem_pin_verify_arg));
 	PE_parse_boot_argn("modem_uim_config", &modem_uim_config_arg, sizeof(modem_uim_config_arg));

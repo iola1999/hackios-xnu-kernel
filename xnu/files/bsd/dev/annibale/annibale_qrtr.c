@@ -20,6 +20,7 @@
 #include <sys/errno.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_qrtr.h>
+#include <sys/annibale_mpss_discovery.h>
 #include <sys/systm.h>
 
 #define printf annibale_wifi_say
@@ -258,6 +259,18 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		break;
 	}
 	case QRTR_NEW_SERVER:
+		if (header->from_node == 0 && control->words[2] == 0 &&
+		    control->words[0] != 0 && control->words[3] != 0) {
+			enum annibale_mpss_discovery_counter counter;
+			switch (control->words[0]) {
+			case 0x29: counter = MPSS_DISCOVERY_NS_29; break;
+			case 0x0b: counter = MPSS_DISCOVERY_NS_UIM; break;
+			case 0x02: counter = MPSS_DISCOVERY_NS_DMS; break;
+			case 0x03: counter = MPSS_DISCOVERY_NS_NAS; break;
+			default: counter = MPSS_DISCOVERY_NS_OTHER; break;
+			}
+			annibale_mpss_discovery_add(counter, 1);
+		}
 		lck_mtx_lock(&qrtr_lock);
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 			if (qrtr_servers[i].there && qrtr_servers[i].node == control->words[2] && qrtr_servers[i].port == control->words[3]) {

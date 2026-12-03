@@ -48,6 +48,8 @@ void annibale_qrtr_attach_node(uint32_t peer_node, int (*send)(const void *data,
 void annibale_qrtr_input(const void *data, uint32_t length);
 
 #include <stdlib.h>
+#include <sys/annibale_mpss_discovery.h>
+#include "annibale_modem_discovery.inc"
 #include "qrtr_prod.inc"
 
 static unsigned node5_hellos, node5_new_srv_tftp, node5_new_srv_servreg, node5_lookup_hits, node5_lookup_end;
@@ -73,6 +75,44 @@ static int fake_node5_send(const void *data, uint32_t len) {
 
 static void dummy_rx(void *ctx, uint32_t n, uint32_t p, const void *d, size_t s) {
     (void)ctx; (void)n; (void)p; (void)d; (void)s;
+}
+
+
+static void mpss_advertise(uint16_t service, uint16_t port)
+{
+    struct qrtr_header header = {
+        .version = 1, .type = QRTR_NEW_SERVER, .from_node = 0, .from_port = QRTR_CONTROL,
+        .size = sizeof(struct qrtr_control), .to_node = QRTR_US, .to_port = QRTR_CONTROL,
+    };
+    struct qrtr_control control = {.command = QRTR_NEW_SERVER, .words = {service, 1, 0, port}};
+    uint8_t packet[sizeof(header) + sizeof(control)];
+    memcpy(packet, &header, sizeof(header));
+    memcpy(packet + sizeof(header), &control, sizeof(control));
+    annibale_qrtr_input(packet, sizeof(packet));
+}
+
+static void test_mpss_discovery(void)
+{
+    const uint16_t observed[] = {66, 43, 15, 21, 51, 51, 24, 22, 23, 23, 36, 65508, 49, 1071, 74, 17, 34};
+    const uint16_t ports[] = {1, 4, 18, 19, 20, 21, 24, 25, 26, 27, 28, 32, 33, 34, 37, 39, 40};
+    mpss_advertise(0x29, 41);
+    assert(!mpss_discovery[MPSS_DISCOVERY_NS_29]);
+    modem_mpss_discovery_arg = 1;
+    for (unsigned i = 0; i < sizeof(observed) / sizeof(observed[0]); i++) {
+        mpss_advertise(observed[i], ports[i]);
+    }
+    mpss_advertise(0, 0);
+    assert(mpss_discovery[MPSS_DISCOVERY_NS_OTHER] == 17);
+    assert(!mpss_discovery[MPSS_DISCOVERY_NS_29] && !mpss_discovery[MPSS_DISCOVERY_NS_UIM] &&
+           !mpss_discovery[MPSS_DISCOVERY_NS_DMS] && !mpss_discovery[MPSS_DISCOVERY_NS_NAS]);
+    mpss_advertise(0x29, 41);
+    mpss_advertise(0x03, 78);
+    mpss_advertise(0x0b, 89);
+    mpss_advertise(0x02, 104);
+    assert(mpss_discovery[MPSS_DISCOVERY_NS_29] == 1 && mpss_discovery[MPSS_DISCOVERY_NS_UIM] == 1 &&
+           mpss_discovery[MPSS_DISCOVERY_NS_DMS] == 1 && mpss_discovery[MPSS_DISCOVERY_NS_NAS] == 1);
+    modem_mpss_discovery_report(400, 0);
+    puts("MPSS discovery announcement replay: PASS");
 }
 
 int main(void) {
@@ -139,6 +179,7 @@ int main(void) {
     qrtr_control(&h, &c);
     assert(annibale_qrtr_mpss_server_find(0x2bu, &node, &port) == 0);
 
+    test_mpss_discovery();
     puts("QRTR node 5 local service publish (before/after attach) and lookup: PASS");
     return 0;
 }
@@ -156,8 +197,8 @@ with tempfile.TemporaryDirectory(prefix="qrtr-node5-") as d:
     exe = tmp / "test"
     src.write_text(HARNESS)
     subprocess.run([
-        "cc", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-function", "-Wno-unused-parameter",
+        "cc", "-std=gnu11", "-D_DARWIN_C_SOURCE", "-D__STDC_WANT_LIB_EXT1__=1", "-Wall", "-Wextra", "-Wno-unused-function", "-Wno-unused-parameter",
         "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-        "-I", str(tmp), "-I", str(ANN), str(src), "-o", str(exe),
+        "-I", str(tmp), "-I", str(ANN), "-I", str(ANN.parents[1]), str(src), "-o", str(exe),
     ], check=True)
     subprocess.run([str(exe)], check=True)
