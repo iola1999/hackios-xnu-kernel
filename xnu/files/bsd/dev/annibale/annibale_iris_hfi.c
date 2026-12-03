@@ -864,6 +864,7 @@ iris_dispatch_message(const uint8_t *msg, uint32_t len, struct iris_session *tar
 	}
 #endif
 	if (runtime_psc && s->error == 0) {
+		iris_say("runtime input PSC rejected sid=%u hdr=%u\n", hdr->session_id, hdr->header_id);
 		s->runtime_psc_rejected = true;
 		s->error = EOPNOTSUPP;
 	}

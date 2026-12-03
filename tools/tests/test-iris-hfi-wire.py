@@ -639,6 +639,13 @@ def verify(args, directory):
     result = run_cases(binary, cases, directory / 'candidate')
     report['variants']['candidate'] = result
     failures = [v['name'] for v in result if not v['passed']]
+    marker = 'runtime input PSC rejected sid='
+    marker_cases = {'buffer-raw-psc-last-settings': 1, 'buffer-raw-psc-last-late': 0,
+                    'buffer-raw-psc-last-info': 0, 'buffer-raw-valid': 0}
+    for name, count in marker_cases.items():
+        log = (directory / 'candidate' / (name + '.log')).read_text()
+        if log.count(marker) != count or (count and marker + '101 hdr=' not in log):
+            failures.append('runtime-psc-marker:' + name)
     details = (b'buffer identity sid=', b'expected input queued=', b'expected raw index=', b'data corrupt sid=')
     default_has_no_details = all(text not in binary.read_bytes() for text in details)
     diagnostic_dir = directory / 'buffer-diagnostics'
