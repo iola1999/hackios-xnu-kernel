@@ -1,11 +1,8 @@
 /*
  * SM8750 (annibale) IPA v5.5 cellular data path and iOS pdp_ip0 network interface.
  *
- * Registers the pdp_ip0 cellular interface (IFT_CELLULAR), handles QMAP (Qualcomm
- * Multiplexing and Aggregation Protocol) framing/deframing for mux_id 1..16, Synthesizes
- * local L2 resolution so the BSD IPv4/IPv6 stack routes over pdp_ip0 without custom
- * DLIL protocol plumbers, and optionally loads /fw/ipa_fws.mdt (PAS ID 15) into
- * ipa_fw_region (0x9b080000).
+ * Registers pdp_ip0 (IFT_CELLULAR), frames QMAP packets and provides local L2 resolution.
+ * The shared PAS staging code uses the active IPA node's ipa_gsi_region for ipa_fws.
  */
 
 #include <kern/clock.h>
@@ -52,8 +49,7 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 #define IPA_WRAPPER_PHYS        0x03e00000ULL
 #define IPA_WRAPPER_SIZE        0x00100000ULL
 #define IPA_GSI_PHYS            0x03e04000ULL
-#define IPA_FW_MEM_PHYS         0x9b080000ULL
-#define IPA_FW_MEM_SIZE         0x00010000ULL
+/* qcom,ipa@3e00000 binds ipa_fws and PAS 15 to ipa_gsi_region. */
 #define IPA_GSI_MEM_PHYS        0x9b090000ULL
 #define IPA_GSI_MEM_SIZE        0x0000a000ULL
 #define IPA_PAS_ID              15u
@@ -472,8 +468,8 @@ annibale_ipa_init(void)
 	ifnet_set_lladdr(ifp, ipa_lladdr, ETHER_ADDR_LEN);
 	bpfattach(ifp, DLT_EN10MB, ETHER_HDR_LEN);
 	ipa_ifp = ifp;
-	printf("annibale-ipa: pdp_ip0 attached (IPA v5.5 @ 0x%llx, fw_mem=0x%llx, mux_id=%u, mtu=%u)\n",
-	    IPA_WRAPPER_PHYS, IPA_FW_MEM_PHYS, ipa_mux_id, IPA_DEFAULT_MTU);
+	printf("annibale-ipa: pdp_ip0 attached (mux_id=%u, mtu=%u)\n",
+	    ipa_mux_id, IPA_DEFAULT_MTU);
 }
 
 /* ---- Shared SM8750 TrustZone PAS .mdt + .bNN firmware loader (for IPA & MPSS) ---------------------- */
@@ -994,12 +990,17 @@ annibale_load_mdt_image(const char *prefix, uint32_t pas_id, uint32_t alt_pas_id
     uint64_t mem_phys, uint64_t region_size, uint32_t *used_pas_out)
 {
 	char mdt_name[32];
-	uint64_t mdt_sz = 0, res1 = 0;
+	uint64_t mdt_sz = 0, res1 = 0, setup_size;
 	bool mdt_free = false, ok = false, reloc = false;
+	bool ipa_gsi = pas_id == IPA_PAS_ID;
 	uint8_t *mdt_buf;
 	uint32_t phnum, lowest = ~0u, highest_off = 0, base_paddr, span, active_pas = pas_id;
 	int64_t rc;
 
+	if (alt_pas_id == IPA_PAS_ID || ipa_gsi != (strcmp(prefix, "ipa_fws") == 0) ||
+	    (ipa_gsi && (alt_pas_id != 0 || mem_phys != IPA_GSI_MEM_PHYS || region_size != IPA_GSI_MEM_SIZE))) {
+		return false;
+	}
 	snprintf(mdt_name, sizeof(mdt_name), "%s.mdt", prefix);
 	mdt_buf = annibale_read_fw_file(mdt_name, &mdt_sz, &mdt_free);
 	if (mdt_buf == NULL || mdt_sz < 52 || mdt_sz > IPA_TZ_HDR_SLOT_SZ) {
@@ -1029,6 +1030,9 @@ annibale_load_mdt_image(const char *prefix, uint32_t pas_id, uint32_t alt_pas_id
 	}
 	if (lowest == ~0u) {
 		printf("annibale-ipa: %s has no loadable segments\n", mdt_name);
+		goto out;
+	}
+	if (ipa_gsi && (!reloc || (lowest & 0xfffu) != 0)) {
 		goto out;
 	}
 	base_paddr = reloc ? lowest : (uint32_t)mem_phys;
@@ -1089,14 +1093,16 @@ annibale_load_mdt_image(const char *prefix, uint32_t pas_id, uint32_t alt_pas_id
 	}
 	printf("annibale-ipa: PAS_INIT_IMAGE(%s, pas=%u) ok hdr_pa=%#llx mdt_sz=%llu\n",
 	    prefix, active_pas, hdr_pa, mdt_sz);
-	rc = annibale_tz_smc(SCM_PAS_MEM_SETUP, 3u, active_pas, mem_phys, region_size, 0, &res1);
+	/* The GSI firmware relocation length is the 4 KiB-rounded ELF span. */
+	setup_size = ipa_gsi ? span : region_size;
+	rc = annibale_tz_smc(SCM_PAS_MEM_SETUP, 3u, active_pas, mem_phys, setup_size, 0, &res1);
 	if (rc != 0 || res1 != 0) {
 		printf("annibale-ipa: PAS_MEM_SETUP(%s, pas=%u) returned %lld (%#llx)/%#llx\n",
 		    prefix, active_pas, rc, (uint64_t)rc, res1);
 		goto out;
 	}
 	printf("annibale-ipa: PAS_MEM_SETUP(%s, pas=%u) ok phys=%#llx sz=%#llx span=%#x\n",
-	    prefix, active_pas, mem_phys, region_size, span);
+	    prefix, active_pas, mem_phys, setup_size, span);
 	/* Map each segment and zeroing pass as bounded page-aligned windows to avoid multi-hundred-MiB kmem_alloc. */
 	for (uint32_t i = 0; i < phnum; i++) {
 		struct ipa_elf32_phdr ph;

@@ -2,6 +2,7 @@
 """Host ASan+UBSan unit tests for bounded/chunked carveout mapping in annibale_ipa.c."""
 
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -32,6 +33,7 @@ def extract_c_function(src: str, signature_prefix: str) -> str:
 assert "ml_io_map_unmappable(mem_phys, region_size" not in ipa_src
 assert "#define IPA_CARVEOUT_MAP_CHUNK" in ipa_src
 
+ipa_defines = "\n".join(re.findall(r"^#define IPA_(?:GSI_MEM_(?:PHYS|SIZE)|PAS_ID)\b.*", ipa_src, re.M))
 helpers_src = "\n\n".join([
     extract_c_function(ipa_src, "ipa_wcomb_copy("),
     extract_c_function(ipa_src, "ipa_wcomb_zero("),
@@ -61,14 +63,18 @@ typedef size_t vm_size_t;
 #define IPA_TZ_HDR_SLOTS 3u
 #define IPA_TZ_HDR_SLOT_SZ 0x10000u
 #define IPA_CARVEOUT_MAP_CHUNK  0x00400000ULL
+{ipa_defines}
 
 struct ipa_elf32_phdr {{
     uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
 }};
 
-#define MOCK_BASE 0x8bc00000ULL
+#define MPSS_TEST_BASE 0x8bc00000ULL
 #define MOCK_CAP  0x01000000ULL
 #define MOCK_REGION_REPORTED 0x0f600000ULL
+
+static uint64_t mock_base = MPSS_TEST_BASE;
+static struct {{ uint64_t pas, phys, size; unsigned calls; }} mock_setup;
 
 static uint8_t *mock_carveout;
 static uint8_t mock_hdr[IPA_TZ_HDR_SLOTS][IPA_TZ_HDR_SLOT_SZ];
@@ -87,7 +93,7 @@ static unsigned mock_file_count;
 static uint64_t active_map_pa, max_map_sz, total_mapped_bytes;
 static size_t active_map_sz;
 static bool map_open;
-static unsigned map_calls, unmap_calls, fail_on_map_call;
+static unsigned map_calls, unmap_calls, fail_on_map_call, pas_init_calls;
 
 static bool ipa_ensure_tz_hdr_pages(void) {{
     for (unsigned s = 0; s < IPA_TZ_HDR_SLOTS; s++) {{
@@ -97,11 +103,18 @@ static bool ipa_ensure_tz_hdr_pages(void) {{
     return true;
 }}
 static int64_t pas_init_try(uint32_t pas, uint64_t hdr_pa, uint64_t *res1) {{
-    (void)pas; (void)hdr_pa; *res1 = 0; return 0;
+    (void)pas; (void)hdr_pa;
+    pas_init_calls++;
+    *res1 = 0;
+    return 0;
 }}
 static int64_t annibale_tz_smc(uint64_t fn, uint64_t ai, uint64_t a0, uint64_t a1,
     uint64_t a2, uint64_t a3, uint64_t *res1_out) {{
-    (void)fn; (void)ai; (void)a0; (void)a1; (void)a2; (void)a3;
+    assert(fn == SCM_PAS_MEM_SETUP && ai == 3 && a3 == 0 && map_calls == 0);
+    mock_setup.pas = a0;
+    mock_setup.phys = a1;
+    mock_setup.size = a2;
+    mock_setup.calls++;
     *res1_out = 0;
     return 0;
 }}
@@ -114,19 +127,19 @@ static vm_offset_t ml_io_map_unmappable(vm_offset_t pa, vm_size_t sz, unsigned i
     if (fail_on_map_call != 0 && map_calls == fail_on_map_call) {{
         return 0;
     }}
-    assert(pa >= MOCK_BASE && (pa - MOCK_BASE) + sz <= MOCK_CAP);
+    assert(pa >= mock_base && (pa - mock_base) + sz <= MOCK_CAP);
     assert(sz <= IPA_CARVEOUT_MAP_CHUNK + PAGE_SIZE);
     map_open = true;
     active_map_pa = pa;
     active_map_sz = sz;
     if (sz > max_map_sz) max_map_sz = sz;
     total_mapped_bytes += sz;
-    return (vm_offset_t)(mock_carveout + (pa - MOCK_BASE));
+    return (vm_offset_t)(mock_carveout + (pa - mock_base));
 }}
 
 static void ml_io_unmap(vm_offset_t va, vm_size_t sz) {{
     assert(map_open);
-    assert(va == (vm_offset_t)(mock_carveout + (active_map_pa - MOCK_BASE)));
+    assert(va == (vm_offset_t)(mock_carveout + (active_map_pa - mock_base)));
     assert(sz == active_map_sz);
     map_open = false;
     unmap_calls++;
@@ -192,12 +205,68 @@ static void build_elf(uint8_t *mdt, uint32_t e_phoff, const struct ipa_elf32_phd
 static void reset_env(void) {{
     memset(mock_carveout, 0x5a, MOCK_CAP);
     mock_file_count = 0;
+    mock_setup.calls = 0;
+    pas_init_calls = 0;
     map_open = false;
     map_calls = 0;
     unmap_calls = 0;
     max_map_sz = 0;
     total_mapped_bytes = 0;
     fail_on_map_call = 0;
+}}
+
+static void test_k90_gsi_image(void) {{
+    /* Loadable entries from K90 ipa_fws.mdt; use synthetic segment contents. */
+    struct ipa_elf32_phdr phs[5] = {{
+        {{ .filesz = 0xd4, .flags = 0x07000000 }},
+        {{ .type = 1, .paddr = 0, .filesz = 0x4818, .memsz = 0x8100, .flags = 0x08000007 }},
+        {{ .type = 1, .paddr = 0x8100, .filesz = 0x80, .memsz = 0x80, .flags = 0x08000007 }},
+        {{ .type = 1, .paddr = 0x8180, .filesz = 0x3e8, .memsz = 0x3e8, .flags = 0x08000007 }},
+        {{ .filesz = 0xf98, .memsz = 0xf98, .flags = 0x02000000 }},
+    }};
+    const uint64_t phys = 0x9b090000, size = 0xa000;
+    const uint32_t pas = 15;
+    const size_t gsi_off = 0x10000;
+    uint8_t mdt[52 + 5 * 32], b01[0x4818], b02[0x80], b03[0x3e8];
+    uint32_t used_pas = 0;
+
+    mock_base = 0x9b080000;
+    reset_env();
+    build_elf(mdt, 52, phs, 5);
+    memset(b01, 0x11, sizeof(b01));
+    memset(b02, 0x22, sizeof(b02));
+    memset(b03, 0x33, sizeof(b03));
+    mock_files[0] = (struct mock_file){{ "ipa_fws.mdt", mdt, sizeof(mdt), true }};
+    mock_files[1] = (struct mock_file){{ "ipa_fws.b01", b01, sizeof(b01), false }};
+    mock_files[2] = (struct mock_file){{ "ipa_fws.b02", b02, sizeof(b02), true }};
+    mock_files[3] = (struct mock_file){{ "ipa_fws.b03", b03, sizeof(b03), false }};
+    mock_file_count = 4;
+
+    assert(!annibale_load_mdt_image("ipa_fws", pas, 0, mock_base, 0x10000, NULL));
+    assert(!annibale_load_mdt_image("ipa_fws", pas, 0, mock_base, size, NULL));
+    assert(!annibale_load_mdt_image("ipa_fws", pas, 0, phys, 0x10000, NULL));
+    assert(!annibale_load_mdt_image("ipa_fws", pas, 4, phys, size, NULL));
+    assert(!annibale_load_mdt_image("ipa_fws", 4, 0, phys, size, NULL));
+    assert(!annibale_load_mdt_image("modem", 4, pas, phys, size, NULL));
+    phs[3].memsz = 0xa001 - phs[3].paddr;
+    build_elf(mdt, 52, phs, 5);
+    assert(!annibale_load_mdt_image("ipa_fws", pas, 0, phys, size, NULL));
+    assert(pas_init_calls == 0 && mock_setup.calls == 0 && map_calls == 0);
+    phs[3].memsz = sizeof(b03);
+    build_elf(mdt, 52, phs, 5);
+
+    assert(annibale_load_mdt_image("ipa_fws", pas, 0, phys, size, &used_pas));
+    assert(used_pas == pas && pas_init_calls == 1 && mock_setup.calls == 1 && mock_setup.pas == pas);
+    assert(mock_setup.phys == phys && mock_setup.size == 0x9000);
+    assert(!map_open && map_calls == unmap_calls);
+    const uint8_t *gsi = mock_carveout + gsi_off;
+    assert(memcmp(gsi, b01, sizeof(b01)) == 0);
+    for (size_t i = sizeof(b01); i < 0x8100; i++) assert(gsi[i] == 0);
+    assert(memcmp(gsi + 0x8100, b02, sizeof(b02)) == 0);
+    assert(memcmp(gsi + 0x8180, b03, sizeof(b03)) == 0);
+    for (size_t i = 0x8568; i < 0x9000; i++) assert(gsi[i] == 0);
+    for (size_t i = 0; i < gsi_off; i++) assert(mock_carveout[i] == 0x5a);
+    for (size_t i = 0x9000; i < 0xc000; i++) assert(gsi[i] == 0x5a);
 }}
 
 int main(void) {{
@@ -215,9 +284,9 @@ int main(void) {{
 
     uint8_t mdt1[52 + 3 * 32];
     struct ipa_elf32_phdr phs1[3] = {{
-        {{ .type = 1, .paddr = (uint32_t)MOCK_BASE, .filesz = 52 + 3 * 32, .memsz = 0x1000, .flags = 0 }},
-        {{ .type = 1, .paddr = (uint32_t)MOCK_BASE + seg1_off, .filesz = seg1_filesz, .memsz = seg1_memsz, .flags = 0 }},
-        {{ .type = 1, .paddr = (uint32_t)MOCK_BASE + seg2_off, .filesz = seg2_filesz, .memsz = seg2_memsz, .flags = 0 }},
+        {{ .type = 1, .paddr = (uint32_t)mock_base, .filesz = 52 + 3 * 32, .memsz = 0x1000, .flags = 0 }},
+        {{ .type = 1, .paddr = (uint32_t)mock_base + seg1_off, .filesz = seg1_filesz, .memsz = seg1_memsz, .flags = 0 }},
+        {{ .type = 1, .paddr = (uint32_t)mock_base + seg2_off, .filesz = seg2_filesz, .memsz = seg2_memsz, .flags = 0 }},
     }};
     build_elf(mdt1, 52, phs1, 3);
 
@@ -237,7 +306,7 @@ int main(void) {{
     mock_file_count = 4;
 
     uint32_t used_pas = 99;
-    assert(annibale_load_mdt_image("modem", 4, 0, MOCK_BASE, MOCK_REGION_REPORTED, &used_pas));
+    assert(annibale_load_mdt_image("modem", 4, 0, mock_base, MOCK_REGION_REPORTED, &used_pas));
     assert(used_pas == 4);
     assert(!map_open && map_calls == unmap_calls && map_calls >= 6);
     assert(max_map_sz <= IPA_CARVEOUT_MAP_CHUNK + PAGE_SIZE);
@@ -256,12 +325,13 @@ int main(void) {{
     reset_env();
     mock_file_count = 4;
     fail_on_map_call = 3;
-    assert(!annibale_load_mdt_image("modem", 4, 0, MOCK_BASE, MOCK_REGION_REPORTED, &used_pas));
+    assert(!annibale_load_mdt_image("modem", 4, 0, mock_base, MOCK_REGION_REPORTED, &used_pas));
     assert(!map_open && map_calls == 3 && unmap_calls == 2);
 
     free(b00);
     free(b01);
     free(b02);
+    test_k90_gsi_image();
     free(mock_carveout);
     printf("PASS: annibale_ipa chunked page-aligned carveout map tests (ASan+UBSan)\\n");
     return 0;

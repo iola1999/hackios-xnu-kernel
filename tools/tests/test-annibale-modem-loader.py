@@ -103,8 +103,8 @@ ipa_loader_slice = re.sub(
     ipa_loader_slice,
 )
 ipa_loader_slice = ipa_loader_slice.replace('__builtin_arm_dsb(0xf);', 'host_dsb_count++;')
-# Forward-declare PE_parse_boot_argn before ipa_ensure_tz_hdr_pages since the C harness defines it below.
-ipa_loader_slice = "static int PE_parse_boot_argn(const char *k, void *out, unsigned sz);\n" + ipa_loader_slice
+ipa_defines = re.findall(r"^#define IPA_(?:GSI_MEM_(?:PHYS|SIZE)|PAS_ID)\b.*", ipa_src, re.M)
+ipa_loader_slice = "\n".join([*ipa_defines, "static int PE_parse_boot_argn(const char *, void *, unsigned);", ipa_loader_slice])
 
 sanitize_match = re.search(
     r"static void\nmodem_sanitize_crash_str\(.*?\n\}",
@@ -1052,7 +1052,7 @@ static size_t build_elf(uint8_t *out, uint16_t phnum, const struct ipa_elf32_phd
 }}
 
 int main(void) {{
-    /* 1. Relocatable ipa_fws (min_paddr = 0, span = 0x5000), arginfo 0x82 succeeds cleanly. */
+    /* 1. Relocatable modem (min_paddr = 0, span = 0x5000), arginfo 0x82 succeeds cleanly. */
     static uint8_t mdt[512], b02[128], b03[256];
     for (size_t i = 0; i < sizeof(b02); i++) b02[i] = (uint8_t)(0x10 + i);
     for (size_t i = 0; i < sizeof(b03); i++) b03[i] = (uint8_t)(0x80 ^ i);
@@ -1064,21 +1064,21 @@ int main(void) {{
     }};
     size_t mdt_sz = build_elf(mdt, 4, phs_reloc);
     mock_files.count = 3;
-    strcpy(mock_files.names[0], "ipa_fws.mdt"); mock_files.data[0] = mdt; mock_files.sizes[0] = mdt_sz;
-    strcpy(mock_files.names[1], "ipa_fws.b02"); mock_files.data[1] = b02; mock_files.sizes[1] = sizeof(b02);
-    strcpy(mock_files.names[2], "ipa_fws.b03"); mock_files.data[2] = b03; mock_files.sizes[2] = sizeof(b03);
+    strcpy(mock_files.names[0], "modem.mdt"); mock_files.data[0] = mdt; mock_files.sizes[0] = mdt_sz;
+    strcpy(mock_files.names[1], "modem.b02"); mock_files.data[1] = b02; mock_files.sizes[1] = sizeof(b02);
+    strcpy(mock_files.names[2], "modem.b03"); mock_files.data[2] = b03; mock_files.sizes[2] = sizeof(b03);
 
     reject_init_0x82 = false;
     memset(mock_carveout, 0xaa, sizeof(mock_carveout));
     uint32_t used_pas = 0;
-    assert(annibale_load_mdt_image("ipa_fws", 15, 0, 0x9b080000ULL, 0x10000ULL, &used_pas));
-    assert(used_pas == 15);
+    assert(annibale_load_mdt_image("modem", 4, 0, 0x9b080000ULL, 0x10000ULL, &used_pas));
+    assert(used_pas == 4);
     assert(mem_setup_before_map == 1 && map_calls >= 1 && map_calls == unmap_calls);
     assert(last_setup_size == 0x10000ULL);
     assert(cacheclean_calls >= 64); /* 64B dc civac across whole page */
     assert(smc_count == 2);
-    assert(strcmp(smc_seq[0], "INIT:15:0x82") == 0);
-    assert(strcmp(smc_seq[1], "SETUP:15:0x10000") == 0);
+    assert(strcmp(smc_seq[0], "INIT:4:0x82") == 0);
+    assert(strcmp(smc_seq[1], "SETUP:4:0x10000") == 0);
     assert(memcmp(mock_carveout + 0, b02, sizeof(b02)) == 0);
     for (size_t z = sizeof(b02); z < 0x1000; z++) assert(mock_carveout[z] == 0);
     assert(memcmp(mock_carveout + 0x2000, b03, sizeof(b03)) == 0);
@@ -1088,17 +1088,17 @@ int main(void) {{
     reject_init_0x82 = true;
     smc_count = 0;
     map_calls = 0;
-    assert(!annibale_load_mdt_image("ipa_fws", 15, 0, 0x9b080000ULL, 0x10000ULL, NULL));
-    assert(smc_count == 1 && strcmp(smc_seq[0], "INIT:15:0x82") == 0);
+    assert(!annibale_load_mdt_image("modem", 4, 0, 0x9b080000ULL, 0x10000ULL, NULL));
+    assert(smc_count == 1 && strcmp(smc_seq[0], "INIT:4:0x82") == 0);
     assert(map_calls == 0);
     reject_init_0x82 = false;
 
     /* 1c. With lowdma enabled, three distinct < 4 GiB slots (pas=38 slot 0, pas=4 slot 1, assign slot 2) with VM_WIMG_DEFAULT. */
     for (unsigned s = 0; s < IPA_TZ_HDR_SLOTS; s++) {{ ipa_tz_hdr_va[s] = 0; ipa_tz_hdr_pa[s] = 0; }}
     lowdma_enabled = true; lowdma_map_calls = 0; smc_count = 0; last_init_count = 0; map_calls = 0; unmap_calls = 0;
-    assert(annibale_load_mdt_image("ipa_fws", 38, 0, 0x9b080000ULL, 0x10000ULL, &used_pas) && used_pas == 38);
+    assert(annibale_load_mdt_image("modem", 38, 0, 0x9b080000ULL, 0x10000ULL, &used_pas) && used_pas == 38);
     assert(lowdma_map_calls == 1 && lowdma_map_fl == VM_WIMG_DEFAULT);
-    assert(annibale_load_mdt_image("ipa_fws", 4, 0, 0x9b080000ULL, 0x10000ULL, &used_pas) && used_pas == 4);
+    assert(annibale_load_mdt_image("modem", 4, 0, 0x9b080000ULL, 0x10000ULL, &used_pas) && used_pas == 4);
     assert(lowdma_map_calls == 1 && last_init_count == 2);
     assert(last_init_hdr_pas[0] == 0xcf6fc000ULL && last_init_hdr_pas[1] == 0xcf70c000ULL && ipa_tz_hdr_pa[2] == 0xcf71c000ULL);
     assert(smc_count == 4 && strcmp(smc_seq[0], "INIT:38:0x82") == 0 && strcmp(smc_seq[2], "INIT:4:0x82") == 0);
@@ -1164,7 +1164,7 @@ int main(void) {{
     }};
     mock_files.sizes[0] = build_elf(mdt, 2, phs_bad);
     map_calls = 0;
-    assert(!annibale_load_mdt_image("ipa_fws", 15, 0, 0x9b080000ULL, 0x10000ULL, NULL));
+    assert(!annibale_load_mdt_image("modem", 4, 0, 0x9b080000ULL, 0x10000ULL, NULL));
     assert(map_calls == 0);
 
     /* 3. modem=0 does NOT launch modem_worker_thread. */
