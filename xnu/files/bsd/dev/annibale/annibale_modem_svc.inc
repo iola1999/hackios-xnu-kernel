@@ -983,31 +983,7 @@ modem_dms_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uin
 }
 
 #include "annibale_modem_uim.inc"
-
-static void
-modem_wms_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len,
-    uint32_t *sms_rx_out, uint32_t *sms_tx_out)
-{
-	if (msg_id == 0x0001u /* QMI_WMS_EVENT_REPORT */ && qmi_flags == 0x04u) {
-		(*sms_rx_out)++;
-		printf("annibale-modem: QMI WMS incoming SMS indication (total_rx=%u, sender=***)\n",
-		    *sms_rx_out);
-	} else if (msg_id == 0x0001u && qmi_flags == 0x02u) {
-		uint16_t res = 0, err = 0;
-		svc_qmi_read_result(tlvs, tlv_len, &res, &err);
-		printf("annibale-modem: QMI WMS SET_EVENT_REPORT rsp res=%u err=%u\n", res, err);
-	} else if (msg_id == 0x0020u /* QMI_WMS_RAW_SEND */ && qmi_flags == 0x02u) {
-		uint16_t result, error;
-
-		if (svc_qmi_read_result(tlvs, tlv_len, &result, &error)) {
-			if (result == 0) {
-				(*sms_tx_out)++;
-			} else {
-				printf("annibale-modem: QMI WMS RAW_SEND error=%u\n", error);
-			}
-		}
-	}
-}
+#include "annibale_modem_wms.inc"
 
 static void
 modem_voice_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len,

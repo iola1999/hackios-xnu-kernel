@@ -16,7 +16,8 @@ def section(file, start, end):
 codecs = section("annibale_qmi.c", "static inline uint16_t get_16(", "static inline uint32_t get_32(") + section(
     "annibale_qmi.c", "const uint8_t *\nannibale_qmi_find_tlv(", "bool\nannibale_qmi_check_result(")
 result = section("annibale_modem_svc.inc", "static bool\nsvc_qmi_read_result(", "static void\nmodem_dms_handle_rx(")
-handlers = section("annibale_modem_svc.inc", "static void\nmodem_wms_handle_rx(", "static void\nmodem_loc_handle_rx(")
+handlers = (ANN / "annibale_modem_wms.inc").read_text() + section(
+    "annibale_modem_svc.inc", "static void\nmodem_voice_handle_rx(", "static void\nmodem_loc_handle_rx(")
 actions = section("annibale_modem.c", "static int\nmodem_voice_action(", "/* ---- Background bringup")
 declarations = section("annibale_modem.c", "struct annibale_modem_voice_cmd {", "#define ANNIBALE_MODEM_MAGIC")
 ids = section("annibale_modem.c", "#define QMI_WMS_EVENT_REPORT", "#define QMI_UIM_EVENT_REG")
@@ -85,6 +86,11 @@ static void voice_wms_rx(unsigned slot, unsigned port, uint8_t flags, uint16_t m
 static void test_voice_wms_lifecycle(void) {
     static const uint8_t active[] = {1, 8, 0, 1, 1, 3, 0, 0, 0, 0, 0};
     static const uint8_t result[] = {2, 4, 0, 0, 0, 0, 0};
+    static const uint8_t etws[] = {0x13, 4, 0, 0, 1, 0, 0};
+    static const uint8_t stored[] = {0x10, 5, 0, 1, 2, 0, 0, 0};
+    static const uint8_t transfer[] = {0x11, 9, 0, 1, 3, 0, 0, 0, 6, 1, 0, 0};
+    static const uint8_t broadcast[] = {0x11, 9, 0, 1, 3, 0, 0, 0, 7, 1, 0, 0};
+    static const uint8_t invalid_pdu_length[] = {0x11, 9, 0, 1, 3, 0, 0, 0, 6, 2, 0, 0};
     void *voice = (void *)(uintptr_t)SLOT_VOICE, *wms = (void *)(uintptr_t)SLOT_WMS;
     modem_qmi_server_cb(voice, true, 9, 1, 0, 0, 50);
     voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, active, sizeof(active));
@@ -108,17 +114,28 @@ static void test_voice_wms_lifecycle(void) {
     assert(modem_status.call_state == 3);
 
     modem_qmi_server_cb(wms, true, 5, 1, 0, 0, 60);
-    voice_wms_rx(SLOT_WMS, 60, 4, 1, result, sizeof(result));
+    voice_wms_rx(SLOT_WMS, 60, 4, 1, etws, sizeof(etws));
+    assert(modem_status.sms_received == 0);
+    voice_wms_rx(SLOT_WMS, 60, 4, 1, stored, sizeof(stored) - 1);
+    voice_wms_rx(SLOT_WMS, 60, 4, 1, transfer, sizeof(transfer) - 1);
+    voice_wms_rx(SLOT_WMS, 60, 4, 1, broadcast, sizeof(broadcast));
+    voice_wms_rx(SLOT_WMS, 60, 4, 1, invalid_pdu_length, sizeof(invalid_pdu_length));
+    uint8_t padded[7 + sizeof(stored) + 1] = {0};
+    size_t n = annibale_qmi_encode_msg(padded, sizeof(padded), 4, 1, 1, stored, sizeof(stored));
+    assert(n + 1 == sizeof(padded));
+    modem_qmi_rx_cb(wms, 0, 60, padded, sizeof(padded));
+    assert(modem_status.sms_received == 0);
+    voice_wms_rx(SLOT_WMS, 60, 4, 1, stored, sizeof(stored));
     voice_wms_rx(SLOT_WMS, 60, 2, QMI_WMS_RAW_SEND, result, sizeof(result));
     modem_qmi_server_cb(wms, false, 5, 1, 0, 0, 60);
-    voice_wms_rx(SLOT_WMS, 60, 4, 1, result, sizeof(result));
+    voice_wms_rx(SLOT_WMS, 60, 4, 1, stored, sizeof(stored));
     voice_wms_rx(SLOT_WMS, 60, 2, QMI_WMS_RAW_SEND, result, sizeof(result));
     assert(modem_status.sms_received == 1 && modem_status.sms_sent == 1);
     modem_qmi_server_cb(wms, true, 5, 1, 0, 0, 61);
-    voice_wms_rx(SLOT_WMS, 60, 4, 1, result, sizeof(result));
+    voice_wms_rx(SLOT_WMS, 60, 4, 1, transfer, sizeof(transfer));
     voice_wms_rx(SLOT_WMS, 60, 2, QMI_WMS_RAW_SEND, result, sizeof(result));
     assert(modem_status.sms_received == 1 && modem_status.sms_sent == 1);
-    voice_wms_rx(SLOT_WMS, 61, 4, 1, result, sizeof(result));
+    voice_wms_rx(SLOT_WMS, 61, 4, 1, transfer, sizeof(transfer));
     voice_wms_rx(SLOT_WMS, 61, 2, QMI_WMS_RAW_SEND, result, sizeof(result));
     assert(modem_status.sms_received == 2 && modem_status.sms_sent == 2);
 }

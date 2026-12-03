@@ -781,7 +781,7 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		}
 		break;
 	case SLOT_WMS:
-		if (qmi_slots[SLOT_WMS].online && from_node == qmi_slots[SLOT_WMS].node && from_port == qmi_slots[SLOT_WMS].port) {
+		if (qmi_slots[SLOT_WMS].online && from_node == qmi_slots[SLOT_WMS].node && from_port == qmi_slots[SLOT_WMS].port && (size_t)7 + tlv_len == size) {
 			modem_wms_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &modem_status.sms_received, &modem_status.sms_sent);
 		}
 		break;
