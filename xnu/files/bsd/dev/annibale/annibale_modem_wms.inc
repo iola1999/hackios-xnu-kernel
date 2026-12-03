@@ -1,3 +1,38 @@
+/* The selected WMS endpoint's outstanding Raw Send requests, under modem_lock. */
+static uint32_t wms_raw_send_pending[UINT16_MAX / 32u + 1u];
+
+static bool
+modem_wms_has_pending_send(uint16_t txn)
+{
+	return (wms_raw_send_pending[txn / 32u] & (1u << (txn % 32u))) != 0;
+}
+
+static inline uint16_t
+modem_wms_next_txn(uint16_t txn)
+{
+	for (unsigned i = 0; i < UINT16_MAX; i++) {
+		if (++txn == 0) {
+			txn = 1;
+		}
+		if (!modem_wms_has_pending_send(txn)) {
+			return txn;
+		}
+	}
+	return 0;
+}
+
+static inline void
+modem_wms_track_send(uint16_t txn)
+{
+	wms_raw_send_pending[txn / 32u] |= 1u << (txn % 32u);
+}
+
+static inline void
+modem_wms_forget_sends(void)
+{
+	memset(wms_raw_send_pending, 0, sizeof(wms_raw_send_pending));
+}
+
 /* WMS Event Report multiplexes stored messages, transfer routes and broadcast reports. */
 static bool
 modem_wms_has_mt_message(const uint8_t *tlvs, uint16_t len)
@@ -31,7 +66,7 @@ modem_wms_has_mt_message(const uint8_t *tlvs, uint16_t len)
 }
 
 static void
-modem_wms_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len,
+modem_wms_handle_rx(uint8_t qmi_flags, uint16_t msg_id, uint16_t txn, const uint8_t *tlvs, uint16_t tlv_len,
     uint32_t *sms_rx_out, uint32_t *sms_tx_out)
 {
 	if (msg_id == QMI_WMS_EVENT_REPORT && qmi_flags == 0x04u) {
@@ -46,10 +81,11 @@ modem_wms_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uin
 		if (svc_qmi_read_result(tlvs, tlv_len, &res, &err)) {
 			printf("annibale-modem: QMI WMS SET_EVENT_REPORT rsp res=%u err=%u\n", res, err);
 		}
-	} else if (msg_id == QMI_WMS_RAW_SEND && qmi_flags == 0x02u) {
+	} else if (msg_id == QMI_WMS_RAW_SEND && qmi_flags == 0x02u && modem_wms_has_pending_send(txn)) {
 		uint16_t result, error;
 
 		if (svc_qmi_read_result(tlvs, tlv_len, &result, &error)) {
+			wms_raw_send_pending[txn / 32u] &= ~(1u << (txn % 32u));
 			if (result == 0) {
 				(*sms_tx_out)++;
 			} else {

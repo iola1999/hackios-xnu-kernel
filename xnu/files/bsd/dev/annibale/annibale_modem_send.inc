@@ -1,0 +1,35 @@
+/* Standalone QMI submission and pending transaction publication under modem_lock. */
+static int
+modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tlv_len)
+{
+	struct qmi_svc_slot *s = &qmi_slots[slot_idx];
+	uint8_t buf[512];
+
+	if (!s->online || s->qrtr_port == NULL) {
+		return ENOTCONN;
+	}
+	uint16_t txn = (uint16_t)(s->next_txn + 1u);
+	if (slot_idx == SLOT_WMS) {
+		txn = modem_wms_next_txn(s->next_txn);
+		if (txn == 0) {
+			return EBUSY;
+		}
+	} else if (txn == 0) {
+		txn = 1;
+	}
+	s->next_txn = txn;
+	size_t n = annibale_qmi_encode_msg(buf, sizeof(buf), 0x00, txn, msg_id, tlvs, tlv_len);
+	if (n == 0) {
+		return EINVAL;
+	}
+	int error = annibale_qrtr.send(s->qrtr_port, s->node, s->port, buf, n);
+	modem_nas_trace_sent(slot_idx, msg_id, txn, error);
+	if (error == 0) {
+		if (slot_idx == SLOT_NAS && msg_id == QMI_NAS_GET_SERVING_SYSTEM) {
+			nas_serving_txn = txn;
+		} else if (slot_idx == SLOT_WMS && msg_id == QMI_WMS_RAW_SEND) {
+			modem_wms_track_send(txn);
+		}
+	}
+	return error;
+}

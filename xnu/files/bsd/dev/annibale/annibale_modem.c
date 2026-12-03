@@ -660,31 +660,7 @@ mpss_glink_poll_rx(void)
 
 /* ---- QMI Client State Machine (UIM, DMS, NAS, WDS, Voice, WMS) ------------------------------------- */
 
-static int
-modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tlv_len)
-{
-	struct qmi_svc_slot *s = &qmi_slots[slot_idx];
-	uint8_t buf[512];
-	size_t n;
-
-	if (!s->online || s->qrtr_port == NULL) {
-		return ENOTCONN;
-	}
-	if (++s->next_txn == 0) {
-		s->next_txn = 1;
-	}
-	n = annibale_qmi_encode_msg(buf, sizeof(buf), 0x00, s->next_txn, msg_id, tlvs, tlv_len);
-	if (n == 0) {
-		return EINVAL;
-	}
-	int error = annibale_qrtr.send(s->qrtr_port, s->node, s->port, buf, n);
-	modem_nas_trace_sent(slot_idx, msg_id, s->next_txn, error);
-	if (error == 0 && slot_idx == SLOT_NAS && msg_id == QMI_NAS_GET_SERVING_SYSTEM) {
-		nas_serving_txn = s->next_txn;
-	}
-	return error;
-}
-
+#include "annibale_modem_send.inc"
 #include "annibale_modem_nas.inc"
 #include "annibale_modem_poll.inc"
 
@@ -782,7 +758,7 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		break;
 	case SLOT_WMS:
 		if (qmi_slots[SLOT_WMS].online && from_node == qmi_slots[SLOT_WMS].node && from_port == qmi_slots[SLOT_WMS].port && (size_t)7 + tlv_len == size) {
-			modem_wms_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &modem_status.sms_received, &modem_status.sms_sent);
+			modem_wms_handle_rx(qmi_flags, msg_id, txn_id, tlvs, tlv_len, &modem_status.sms_received, &modem_status.sms_sent);
 		}
 		break;
 	case SLOT_LOC: {
@@ -870,10 +846,14 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 			}
 		}
 	}
-	if (slot_idx == SLOT_VOICE) {
+	if (slot_idx == SLOT_VOICE || slot_idx == SLOT_WMS) {
 		bool selected = qmi_slots[slot_idx].online && qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port;
-		if ((arrived && !selected) || (!arrived && selected)) {
-			modem_status.call_state = 0;
+		if (arrived != selected) {
+			if (slot_idx == SLOT_VOICE) {
+				modem_status.call_state = 0;
+			} else {
+				modem_wms_forget_sends();
+			}
 		}
 	}
 	if (arrived) {
@@ -1077,6 +1057,10 @@ modem_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	if (copy_len <= 0) {
 		return 0;
 	}
+	err = suser(kauth_cred_get(), NULL);
+	if (err != 0) {
+		return err;
+	}
 	err = uiomove(cmd, copy_len, uio);
 	if (err != 0) {
 		return err;
@@ -1116,6 +1100,22 @@ modem_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag
 {
 	int err = 0;
 
+	/* The node also serves status readers. Authorize control using the current thread's credential. */
+	switch (cmd) {
+	case ANNIBALE_MODEM_IOC_GET_STATUS:
+		break;
+	case ANNIBALE_MODEM_IOC_POLL:
+	case ANNIBALE_MODEM_IOC_DATA_CALL:
+	case ANNIBALE_MODEM_IOC_VOICE_CMD:
+	case ANNIBALE_MODEM_IOC_SMS_SEND:
+		err = suser(kauth_cred_get(), NULL);
+		if (err != 0) {
+			return err;
+		}
+		break;
+	default:
+		return ENOTTY;
+	}
 	lck_mtx_lock(&modem_lock);
 	switch (cmd) {
 	case ANNIBALE_MODEM_IOC_GET_STATUS:

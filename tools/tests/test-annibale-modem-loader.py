@@ -978,10 +978,10 @@ static void test_modem_qmi_services(void) {{
         assert(sim_st == 2u);
 
         tp = 0; svc_tlv_put_result(tlvs, sizeof(tlvs), &tp, 0u, 0u);
-        modem_wms_handle_rx(0x02u, 0x0001u, tlvs, (uint16_t)tp, &sms_rx, &sms_tx);
+        modem_wms_handle_rx(0x02u, 0x0001u, 1, tlvs, (uint16_t)tp, &sms_rx, &sms_tx);
         assert(sms_rx == 0u);
         const uint8_t mt_ind[] = {{ 0x10, 5, 0, 1, 2, 0, 0, 0 }};
-        modem_wms_handle_rx(0x04u, 0x0001u, mt_ind, sizeof(mt_ind), &sms_rx, &sms_tx);
+        modem_wms_handle_rx(0x04u, 0x0001u, 1, mt_ind, sizeof(mt_ind), &sms_rx, &sms_tx);
         assert(sms_rx == 1u);
 
         uint32_t call_st = 0;

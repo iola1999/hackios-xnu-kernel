@@ -27,7 +27,7 @@ production = (
     + section(codec, "bool\nannibale_qmi_nas_parse_serving(", "/* WDS")
     + section(svc, "static bool\nsvc_qmi_read_result(", "static void\nmodem_dms_handle_rx(")
     + '#include "annibale_modem_uim.inc"\n#include "annibale_modem_trace.inc"\n'
-    + section(modem, "static int\nmodem_qmi_send(", '#include "annibale_modem_nas.inc"')
+    + (ann / "annibale_modem_send.inc").read_text()
     + (ann / "annibale_modem_nas.inc").read_text()
     + section(poll, "static int\nmodem_uim_query_status(", "#define WDS_RESPONSE_SECONDS")
     + rx
@@ -48,7 +48,7 @@ enum { SLOT_UIM, SLOT_NAS, SLOT_WDS, SLOT_VOICE, SLOT_WMS, SLOT_COUNT, QRTR_NODE
 ''' + section(modem, "enum annibale_modem_state_enum {", "struct annibale_modem_status {") + r'''
 enum { QMI_NAS_GET_SERVING_SYSTEM = 0x24, QMI_NAS_GET_SIGNAL_STRENGTH = 0x20,
        QMI_NAS_GET_SIG_INFO = 0x4f, QMI_NAS_SIG_INFO_IND = 0x51,
-       QMI_UIM_GET_CARD_STATUS = 0x2f, QMI_UIM_GET_SLOTS_STATUS = 0x47 };
+       QMI_UIM_GET_CARD_STATUS = 0x2f, QMI_UIM_GET_SLOTS_STATUS = 0x47, QMI_WMS_RAW_SEND = 0x20 };
 struct qmi_svc_slot { uint32_t node, port; bool online, queried; uint16_t next_txn; void *qrtr_port; };
 static struct qmi_svc_slot qmi_slots[SLOT_COUNT];
 static struct { unsigned state, sim_state, call_state, reg_state, mcc, mnc, signal_bars; int rsrp_dbm; char operator_name[20], rat[8];
@@ -68,6 +68,9 @@ static void annibale_ipa_configure_v4(uint32_t ip, uint32_t gw, uint32_t mask,
 static bool modem_lock;
 static void lck_mtx_lock(bool *lock) { assert(!*lock); *lock = true; }
 static void lck_mtx_unlock(bool *lock) { assert(*lock); *lock = false; }
+static uint16_t modem_wms_next_txn(uint16_t txn) { (void)txn; assert(0); return 0; }
+static void modem_wms_track_send(uint16_t txn) { (void)txn; assert(0); }
+static void modem_wms_forget_sends(void) { assert(modem_lock); }
 static uint64_t mach_absolute_time(void)
 {
     static uint64_t ticks;

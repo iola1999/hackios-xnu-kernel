@@ -48,6 +48,7 @@ modem_ssr_forget_clients(void)
 	}
 	modem_uim_extended_txn = 0;
 	nas_serving_txn = 0;
+	modem_wms_forget_sends();
 	for (unsigned i = 0; i < SLOT_COUNT; i++) {
 		qmi_slots[i].queried = false;
 	}
