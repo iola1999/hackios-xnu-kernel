@@ -112,10 +112,12 @@ static void push_psc(uint32_t sid)
 	size_t n; uint8_t *data = read_blob(psc_path, &n); put32(data + 4, sid);
 	push_message(data, n); free(data);
 }
-static uint32_t last_close_id;
+static uint32_t last_close_id, psc_retained_sid;
 static void firmware_packet(uint32_t sid, const uint8_t *p)
 {
 	uint32_t type = get32(p + 4), port = get32(p + 16), id = get32(p + 20);
+	if (sid == psc_retained_sid && sid != 0 && (type == 0x01000006u || type == 0x01000004u))
+		assert(free_calls == 0 && g_iris.sessions[0].raw[0].kva);
 	if (type == 0x01000006u) reply(sid, type, id, port, port == stop_port ? stop_mode : 0);
 	if (type == 0x01000004u) {
 		last_close_id = id;
@@ -249,6 +251,71 @@ static void return_check(struct iris_session *s, const char *name)
 	if (strstr(name, "short")) data = 1;
 	if (strstr(name, "readonly")) flags = 16;
 	if (strstr(name, "psc-last")) flags = 0x20000000u;
+	if (strstr(name, "psc-last")) {
+		const uint32_t old_sid = s->wire_session_id;
+		const unsigned old_tx = tx_size;
+		psc_retained_sid = old_sid;
+		s->draining = true;
+		if (strstr(name, "empty")) data = 0;
+		if (strstr(name, "overflow")) {
+			uint8_t msg[96] = {0};
+			put32(msg, sizeof(msg)); put32(msg + 4, sid); put32(msg + 28, 2);
+			put32(msg + 32, 32); put32(msg + 36, 0x06000004u);
+			put32(msg + 64, 32); put32(msg + 68, 0x06000007u);
+			push_message(msg, sizeof(msg));
+			assert(iris_receive(s, NULL) == -EIO);
+			assert(iris_hfi_session_close(s) == EIO && s->opened && free_calls == 0 && tx_size == old_tx);
+			return;
+		}
+		if (strstr(name, "settings")) push_psc(sid);
+		else if (strstr(name, "info")) reply(sid, 0x06000007u, 0, 0, 0);
+		else emit_buffer(sid, port, type, index, base, size, data, 0x1234, flags);
+		assert(iris_receive(s, NULL) == -EOPNOTSUPP);
+		assert(!s->drain_last && s->raw_state[0] == IRIS_RAW_QUEUED);
+		assert(s->raw[0].kva && free_calls == 0 && tx_size == old_tx);
+		if (strstr(name, "bad-raw"))
+			emit_buffer(old_sid, 2, 2, 0, base + 4096, size, data, 0x1234, flags);
+		if (strstr(name, "late") || strstr(name, "retry")) {
+			push_psc(old_sid);
+			emit_buffer(old_sid, 2, 2, 0, base, size, data, 0x1234, flags);
+			reply(old_sid, 0x06000007u, 0, 0, 0);
+		}
+		if (strstr(name, "no-stop")) { stop_port = 2; stop_mode = 6; }
+		if (strstr(name, "no-close")) close_mode = 6;
+		if (strstr(name, "wrong-close")) close_mode = 4;
+		if (strstr(name, "failed-close")) close_mode = 5;
+		if (strstr(name, "retry")) {
+			close_mode = 6;
+			assert(iris_hfi_session_close(s) == ETIMEDOUT && free_calls == 0 && s->opened);
+			reply(old_sid, 0x01000004u, last_close_id, 0, 0);
+			/* A delayed positive ACK for the previous command must not complete this retry. */
+			assert(iris_hfi_session_close(s) == ETIMEDOUT && free_calls == 0 && s->opened);
+			close_mode = 0;
+		}
+		const bool hard_failure = strstr(name, "bad-raw") || close_mode == 5;
+		int expected = hard_failure ? EIO : stop_mode || close_mode ? ETIMEDOUT : 0;
+		assert(iris_hfi_session_close(s) == expected);
+		assert(expected ? free_calls == 0 && s->opened && s->raw[0].kva :
+		    free_calls != 0 && !s->opened && !s->raw[0].kva);
+		if (strstr(name, "late")) {
+			const unsigned after_close = free_calls;
+			const uint32_t width = s->width, height = s->height, codec = s->codec_type;
+			struct iris_session *other = &g_iris.sessions[1];
+			*other = (struct iris_session){ .active = true, .session_id = 2, .wire_session_id = old_sid + 1,
+			    .width = width, .height = height, .codec_type = codec };
+			if (expected == 0) {
+				*s = (struct iris_session){ .active = true, .session_id = 1, .wire_session_id = old_sid + 2,
+				    .width = width, .height = height, .codec_type = codec };
+				open_output(s);
+			}
+			open_output(other);
+			emit_buffer(old_sid, 2, 2, 0, base, size, data, 0x1234, flags);
+			assert(iris_receive(other, NULL) == 1 && other->error == 0 && s->error == 0);
+			assert(other->raw_state[0] == IRIS_RAW_QUEUED && s->raw_state[0] == IRIS_RAW_QUEUED);
+			assert(other->raw[0].kva && s->raw[0].kva && free_calls == after_close);
+		}
+		return;
+	}
 	emit_buffer(sid, port, type, index, base, size, data, 0x1234, flags);
 	int r = iris_receive(s, NULL);
 	if (strstr(name, "valid")) {
@@ -554,7 +621,9 @@ static void corrupt_check(struct iris_session *s, const char *name)
 		int expected = strstr(name, "reject-psc") ? EOPNOTSUPP : EIO;
 		assert(received == -expected && s->error == expected && s->input_queued);
 		assert(s->raw_state[0] == IRIS_RAW_QUEUED && free_calls == 0 && copyout_calls == 0);
-		assert(iris_hfi_session_close(s) == expected && free_calls == 0);
+		bool host_psc = expected == EOPNOTSUPP;
+		assert(iris_hfi_session_close(s) == (host_psc ? 0 : expected));
+		assert(free_calls == (host_psc ? 11 : 0));
 		return;
 	}
 	assert(received == 1 && s->error == 0);

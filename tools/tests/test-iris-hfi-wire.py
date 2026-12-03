@@ -248,7 +248,11 @@ def write_fixtures(directory):
     names += [f'close-error-{mode}' for mode in range(1, 8)]
     for kind in ('input', 'raw'):
         names += [f'buffer-{kind}-{field}' for field in ('wrong-sid', 'index', 'base', 'port', 'size', 'overflow')]
-    names += ['buffer-raw-short', 'buffer-raw-readonly', 'buffer-raw-psc-last']
+    names += ['buffer-raw-short', 'buffer-raw-readonly', 'buffer-raw-psc-last',
+              'buffer-raw-psc-last-empty', 'buffer-raw-psc-last-info', 'buffer-raw-psc-last-late',
+              'buffer-raw-psc-last-settings', 'buffer-raw-psc-last-no-stop', 'buffer-raw-psc-last-late-no-close',
+              'buffer-raw-psc-last-wrong-close', 'buffer-raw-psc-last-failed-close',
+              'buffer-raw-psc-last-bad-raw', 'buffer-raw-psc-last-retry', 'buffer-raw-psc-last-overflow']
     names += ['corrupt-' + mode for mode in (
         'full', 'short', 'empty', 'multiple', 'zero-tag', 'input-held', 'drain',
         'no-buffer', 'bitstream-only', 'close', 'close-stop', 'close-tlb',

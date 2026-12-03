@@ -372,6 +372,7 @@ struct iris_session {
 	bool                drain_ack;
 	bool                drain_last;
 	bool                psc_rejected;   /* input PSC failed host checks before RAW START */
+	bool                runtime_psc_rejected; /* host rejected a change after RAW START */
 	bool                is_10bit;       /* HEVC Main 10 P010 (2 B/pixel) output negotiated */
 	uint32_t            started_ports;
 	uint32_t            drain_packet_id;

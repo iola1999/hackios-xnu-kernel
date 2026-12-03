@@ -69,9 +69,22 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 		if (pkt->port != HFI_PORT_RAW || hb->index >= s->raw_count ||
 		    s->raw_state[hb->index] != IRIS_RAW_QUEUED || hb->data_offset != 0 ||
 		    hb->base_address != s->raw[hb->index].iova || hb->buffer_size != s->raw[hb->index].size) return EIO;
+		/* PSC_LAST is a reconfiguration boundary, not a successful drain. The
+		 * fixed-geometry ABI cannot supply a new pool. Keep this RAW mapping
+		 * and ownership bookkeeping until matched STOP and CLOSE replies. */
+		if ((hb->flags & HFI_BUF_FW_FLAG_PSC_LAST) != 0) {
+#if ANNIBALE_IRIS_BUFFER_DIAGNOSTICS
+			iris_say("PSC_LAST RAW sid=%u index=%u bytes=%u\n",
+			    s->wire_session_id, hb->index, hb->data_size);
+#endif
+			if (s->closing && s->runtime_psc_rejected) return 0;
+			if (!s->closing && (s->started_ports & (1u << HFI_PORT_RAW)) != 0)
+				s->runtime_psc_rejected = true;
+			return EOPNOTSUPP;
+		}
 		struct hfi_buffer returned = *hb;
-		/* Native LAST/PSC_LAST handling precedes the internal-DPB READONLY check. */
-		if ((returned.flags & (HFI_BUF_FW_FLAG_LAST | HFI_BUF_FW_FLAG_PSC_LAST)) != 0) {
+		/* Native drain LAST handling precedes the internal-DPB READONLY check. */
+		if ((returned.flags & HFI_BUF_FW_FLAG_LAST) != 0) {
 			returned.data_size = 0;
 			returned.flags &= ~HFI_BUF_FW_FLAG_READONLY;
 		}
@@ -81,7 +94,6 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 		    s->uv_stride * (s->height / 2u - 1u) + row_bytes;
 		/* Damaged frames can be empty or short; their bytes are never copied to userland. */
 		if (!data_corrupt && returned.data_size != 0 && returned.data_size < needed) return EIO;
-		if ((returned.flags & HFI_BUF_FW_FLAG_PSC_LAST) != 0) return EOPNOTSUPP;
 		s->raw_done[hb->index] = returned;
 		s->raw_state[hb->index] = data_corrupt ? IRIS_RAW_RETURNED_CORRUPT : IRIS_RAW_RETURNED;
 		if ((returned.flags & HFI_BUF_FW_FLAG_LAST) != 0 && s->draining) s->drain_last = true;

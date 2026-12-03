@@ -637,6 +637,7 @@ iris_read_property(struct iris_session *s, const struct hfi_packet *pkt)
 	    ((index == PSC_DEPTH || index == PSC_CODED || index == PSC_COLOR) &&
 	    pkt->payload_info == HFI_PAYLOAD_32_PACKED));
 	if (!info_ok || pkt->size - sizeof(*pkt) < size) return EIO;
+	if (s->closing && s->runtime_psc_rejected) return 0;
 	memcpy(&s->psc_values[index], (const uint8_t *)pkt + sizeof(*pkt), size);
 	s->psc_seen |= 1u << index;
 	return 0;
@@ -814,11 +815,13 @@ iris_dispatch_message(const uint8_t *msg, uint32_t len, struct iris_session *tar
 		data_corrupt |= pkt->type == HFI_INFO_DATA_CORRUPT;
 		off += pkt->size;
 	}
-	if (psc) {
-		if (s->closing || (s->started_ports & (1u << HFI_PORT_RAW)) != 0) {
-			s->error = EOPNOTSUPP;
-			return s == target ? s->error : 0;
-		}
+	if (s->closing && s->runtime_psc_rejected) psc = false;
+	bool runtime_psc = psc && !s->closing && (s->started_ports & (1u << HFI_PORT_RAW)) != 0;
+	if (psc && s->closing) {
+		s->error = EOPNOTSUPP;
+		return s == target ? s->error : 0;
+	}
+	if (psc && !runtime_psc) {
 		s->psc_seen = 0;
 		memset(s->psc_values, 0, sizeof(s->psc_values));
 	}
@@ -840,10 +843,14 @@ iris_dispatch_message(const uint8_t *msg, uint32_t len, struct iris_session *tar
 #endif
 		if (pkt->type == HFI_INFO_BUFFER_OVERFLOW) error = EIO;
 		if (pkt->type == HFI_INFO_HFI_FLAG_DRAIN_LAST && s->draining) s->drain_last = true;
-		if (pkt->type == HFI_INFO_HFI_FLAG_PSC_LAST) error = EOPNOTSUPP;
+		if (pkt->type == HFI_INFO_HFI_FLAG_PSC_LAST) {
+			if (!s->closing && (s->started_ports & (1u << HFI_PORT_RAW)) != 0)
+				s->runtime_psc_rejected = true;
+			if (!(s->closing && s->runtime_psc_rejected)) error = EOPNOTSUPP;
+		}
 		if (error != 0) {
 			if (s->error == 0) iris_trace_reply_error(s, hdr, pkt, error, "property");
-			s->error = error;
+			if (s->error == 0 || error != EOPNOTSUPP) s->error = error;
 		}
 		off += pkt->size;
 	}
@@ -856,6 +863,10 @@ iris_dispatch_message(const uint8_t *msg, uint32_t len, struct iris_session *tar
 		}
 	}
 #endif
+	if (runtime_psc && s->error == 0) {
+		s->runtime_psc_rejected = true;
+		s->error = EOPNOTSUPP;
+	}
 	/* A malformed later property must also precede BUFFER ownership changes. */
 	if (s->error != 0) return s == target ? s->error : 0;
 	for (uint32_t off = sizeof(*hdr); off < len; ) {
@@ -1155,12 +1166,11 @@ iris_hfi_session_close(struct iris_session *s)
 {
 	s->closing = true;
 	if (s->opened) {
-		/* A PSC rejected by the host checks leaves the firmware session paused before RAW
-		 * START, with no firmware error. Native close stops the bitstream port and closes the
-		 * session from that state, so the normal STOP/CLOSE sequence below applies and the slot
-		 * is released. Firmware and protocol errors still keep the DMA. */
+		/* Host PSC rejection leaves DMA intact until the normal STOP/CLOSE ACKs.
+		 * Firmware and protocol errors still keep the DMA. */
 		if (s->psc_rejected && s->error == EOPNOTSUPP && g_iris.hw_ready &&
 		    (s->started_ports & (1u << HFI_PORT_RAW)) == 0) s->error = 0;
+		if (s->runtime_psc_rejected && s->error == EOPNOTSUPP && g_iris.hw_ready) s->error = 0;
 		if (s->error != 0 || !g_iris.hw_ready) return s->error != 0 ? s->error : EIO;
 		uint32_t flags = HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_RESPONSE_REQUIRED |
 		    HFI_HOST_FLAGS_NON_DISCARDABLE;
