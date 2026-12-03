@@ -10,6 +10,7 @@ QMI = (ANN / "annibale_qmi.c").read_text()
 get16 = QMI[QMI.index("static inline uint16_t get_16("):QMI.index("static inline uint32_t get_32(")]
 get32 = QMI[QMI.index("static inline uint32_t get_32("):].splitlines()[0] + "\n"
 runtime = QMI[QMI.index("bool\nannibale_qmi_wds_parse_runtime("):]
+nas_codec = QMI[QMI.index("bool\nannibale_qmi_nas_parse_serving("):QMI.index("/* WDS")]
 modem = (ANN / "annibale_modem.c").read_text()
 state_enum = modem[modem.index("enum annibale_modem_state_enum {"):modem.index("struct annibale_modem_status {")]
 wds_constants = "\n".join(line for line in modem.splitlines() if line.startswith("#define QMI_WDS_"))
@@ -34,18 +35,26 @@ enum {
     QMI_UIM_EVENT_REG = 1, QMI_UIM_GET_SLOTS_STATUS, QMI_UIM_GET_CARD_STATUS,
     QMI_DMS_GET_OPERATING_MODE, QMI_NAS_GET_SERVING_SYSTEM, QMI_NAS_GET_SIG_INFO,
     QMI_WMS_EVENT_REPORT, QMI_LOC_GET_SUPPORTED_MSGS, QMI_LOC_GET_SUPPORTED_FIELDS,
-    QMI_LOC_INFORM_CLIENT_REV, QMI_LOC_START
+    QMI_LOC_INFORM_CLIENT_REV, QMI_LOC_START, QMI_NAS_SIG_INFO_IND, QMI_NAS_GET_SIGNAL_STRENGTH
 };
 static struct qmi_svc_slot { bool online, queried; uint16_t next_txn; uint32_t node, port; } qmi_slots[SLOT_COUNT];
-static struct { uint32_t reg_state, ipv4_addr, ipv4_gw, ipv4_dns1, ipv4_dns2, mtu, state, sim_state, call_state; }
+static struct {
+    uint32_t reg_state, ipv4_addr, ipv4_gw, ipv4_dns1, ipv4_dns2, mtu, state, sim_state, call_state, signal_bars;
+    uint16_t mcc, mnc;
+    int16_t rsrp_dbm;
+    char operator_name[32], rat[16];
+}
     modem_status = { .reg_state = 1, .state = MODEM_STATE_REGISTERED };
 static unsigned sync_count, ipa_count, modem_lock;
 static uint32_t ipa_ip, ipa_mask;
 static void modem_sync_sysctls(void) { assert(modem_lock == 1); sync_count++; }
 static void lck_mtx_lock(unsigned *lock) { assert(*lock == 0); *lock = 1; }
 static void lck_mtx_unlock(unsigned *lock) { assert(*lock == 1); *lock = 0; }
-static void modem_nas_forget_endpoint(void) { assert(0); }
 static void modem_wms_forget_sends(void) { assert(0); }
+static void modem_nas_trace_rx(uint32_t node, uint32_t port, uint16_t txn, const char *event, uint8_t reg)
+{
+    (void)node; (void)port; (void)txn; (void)event; (void)reg;
+}
 static void modem_nas_trace_service(unsigned slot, bool arrived, uint32_t node, uint32_t port)
 {
     (void)slot; (void)arrived; (void)node; (void)port;
@@ -62,10 +71,10 @@ static void annibale_ipa_configure_v4(uint32_t ip, uint32_t gw, uint32_t mask,
     ipa_ip = ip;
     ipa_mask = mask;
 }
-static uint16_t modem_uim_extended_txn;
-static uint32_t modem_uim_extended_arg, modem_no_wds_arg;
+static struct { uint8_t uim_card, uim_err; } modem_loc_diag;
+static uint32_t modem_no_wds_arg;
 static uint32_t modem_bb_arg, wds_pkt_handle, modem_tick, dms_retry_at_tick, loc_stop_tick;
-static uint16_t wds_pending_txn, wds_pending_message;
+static uint16_t wds_pending_txn, wds_pending_message, nas_serving_txn;
 static uint64_t wds_pending_deadline, now;
 static bool wds_data_wanted = true, loc_reg_ok, loc_probe_started;
 static const uint8_t loc_start_tlvs[] = { 0 };
@@ -95,6 +104,12 @@ static int modem_qmi_send(unsigned slot, uint16_t message, const void *tlvs, uin
     if (slot == SLOT_NAS) {
         assert(message == QMI_NAS_GET_SERVING_SYSTEM || message == QMI_NAS_GET_SIG_INFO);
         nas_count++;
+        if (++qmi_slots[slot].next_txn == 0) qmi_slots[slot].next_txn = 1;
+        if (message == QMI_NAS_GET_SERVING_SYSTEM) nas_serving_txn = qmi_slots[slot].next_txn;
+        return 0;
+    }
+    if (slot == SLOT_UIM) {
+        qmi_slots[slot].next_txn++;
         return 0;
     }
     assert(slot == SLOT_WDS && sent_count < sizeof(sent) / sizeof(sent[0]));
@@ -103,7 +118,9 @@ static int modem_qmi_send(unsigned slot, uint16_t message, const void *tlvs, uin
     return 0;
 }
 
-''' + get16 + get32 + find_tlv + result_check + runtime + r'''
+''' + get16 + get32 + find_tlv + result_check + nas_codec + runtime + r'''
+#include "annibale_modem_uim.inc"
+#include "annibale_modem_nas.inc"
 #include "annibale_modem_poll.inc"
 
 static void receive_wds(uint32_t from_node, uint32_t from_port, uint16_t txn_id,
@@ -172,6 +189,155 @@ static void check_endpoint(void)
         receive_wds(0, next, new_txn, QMI_WDS_GET_RUNTIME_SETTINGS, settings, sizeof(settings));
         assert(ipa_ip == 0xc0000208 && ipa_count == previous + 3);
     }
+}
+
+static void check_uim_loss(bool runtime_in_flight)
+{
+    static const uint8_t start_ok[] = { 2, 4, 0, 0, 0, 0, 0, 1, 4, 0, 42, 0, 0, 0 };
+    static const uint8_t settings[] = { 2, 4, 0, 0, 0, 0, 0, 0x1e, 4, 0, 8, 2, 0, 192 };
+    static const uint8_t registered[] = { 2, 4, 0, 0, 0, 0, 0, 1, 6, 0, 1, 0, 0, 0, 1, 8 };
+    uint8_t card[] = {
+        2, 4, 0, 0, 0, 0, 0,
+        0x10, 29, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1,
+        1, 0, 0, 0, 0, 1,
+        2, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    void *uim = (void *)(uintptr_t)SLOT_UIM;
+    void *nas = (void *)(uintptr_t)SLOT_NAS;
+    void *wds = (void *)(uintptr_t)SLOT_WDS;
+
+    modem_qmi_server_cb(uim, true, 0x0b, 1, 0, QRTR_NODE_MPSS, 4);
+    modem_qmi_server_cb(nas, true, 0x03, 1, 0, QRTR_NODE_MPSS, 5);
+    modem_qmi_server_cb(wds, true, 0x01, 1, 0, QRTR_NODE_MPSS, 7);
+    modem_status.sim_state = 2;
+    modem_qmi_send(SLOT_NAS, QMI_NAS_GET_SERVING_SYSTEM, NULL, 0);
+    modem_nas_receive(0, 5, 2, nas_serving_txn, QMI_NAS_GET_SERVING_SYSTEM, registered, sizeof(registered));
+    modem_qmi_send(SLOT_NAS, QMI_NAS_GET_SERVING_SYSTEM, NULL, 0);
+    qmi_slots[SLOT_NAS].queried = true;
+    uint16_t old_nas_txn = nas_serving_txn;
+    if (runtime_in_flight) {
+        modem_wds_poll();
+        receive_wds(0, 7, wds_pending_txn, QMI_WDS_START_NET_IF, start_ok, sizeof(start_ok));
+        modem_wds_poll();
+        assert(sent_count == 2 && sent[1] == QMI_WDS_GET_RUNTIME_SETTINGS && wds_pending_txn != 0);
+    }
+    uint16_t stale_txn = wds_pending_txn;
+    modem_qmi_server_cb(uim, false, 0x0b, 1, 0, QRTR_NODE_MPSS, 4);
+    assert(modem_status.sim_state == 0 && modem_status.reg_state == 1 &&
+        !qmi_slots[SLOT_NAS].queried && nas_serving_txn == 0);
+    if (runtime_in_flight) {
+        receive_wds(0, 7, stale_txn, QMI_WDS_GET_RUNTIME_SETTINGS, settings, sizeof(settings));
+        assert(ipa_count == 0 && modem_status.ipv4_addr == 0);
+    } else {
+        modem_wds_poll();
+        assert(sent_count == 0);
+    }
+    unsigned previous = sent_count;
+    modem_qmi_poll_services();
+    uint16_t offline_txn = nas_serving_txn;
+    modem_nas_receive(0, 5, 2, offline_txn, QMI_NAS_GET_SERVING_SYSTEM, registered, sizeof(registered));
+    modem_wds_poll();
+    assert(sent_count == previous && qmi_slots[SLOT_NAS].queried);
+
+    modem_qmi_server_cb(uim, true, 0x0b, 1, 0, QRTR_NODE_MPSS, 6);
+    assert(!qmi_slots[SLOT_NAS].queried);
+    modem_qmi_poll_services();
+    uint16_t before_card_txn = nas_serving_txn;
+    uint16_t card_txn = modem_uim_status_txn;
+    assert(before_card_txn != 0 && card_txn != 0);
+    modem_nas_receive(0, 5, 2, old_nas_txn, QMI_NAS_GET_SERVING_SYSTEM, registered, sizeof(registered));
+    modem_nas_receive(0, 5, 2, offline_txn, QMI_NAS_GET_SERVING_SYSTEM, registered, sizeof(registered));
+    modem_nas_receive(0, 5, 2, before_card_txn, QMI_NAS_GET_SERVING_SYSTEM, registered, sizeof(registered));
+    modem_uim_apply_status(modem_uim_handle_rx(2, 0x2f, card, sizeof(card),
+        &modem_status.sim_state, card_txn - 1, true));
+    modem_wds_poll();
+    assert(wds_refresh == WDS_REFRESH_UIM && sent_count == previous);
+    modem_qmi_send(SLOT_NAS, QMI_NAS_GET_SERVING_SYSTEM, NULL, 0);
+    before_card_txn = nas_serving_txn;
+    modem_uim_apply_status(modem_uim_handle_rx(2, 0x2f, card, sizeof(card),
+        &modem_status.sim_state, card_txn, true));
+    assert(wds_refresh == WDS_REFRESH_NAS && !qmi_slots[SLOT_NAS].queried && nas_serving_txn == 0);
+    modem_qmi_poll_services();
+    uint16_t fresh_txn = nas_serving_txn;
+    assert(fresh_txn != 0 && fresh_txn != before_card_txn);
+    modem_qmi_server_cb(uim, true, 0x0b, 1, 0, QRTR_NODE_MPSS, 6);
+    modem_nas_receive(0, 5, 2, before_card_txn, QMI_NAS_GET_SERVING_SYSTEM, registered, sizeof(registered));
+    modem_wds_poll();
+    assert(nas_serving_txn == fresh_txn && sent_count == previous);
+    modem_nas_receive(0, 5, 2, fresh_txn, QMI_NAS_GET_SERVING_SYSTEM, registered, sizeof(registered));
+    modem_wds_poll();
+    assert(sent_count == previous + 1);
+    assert(sent[previous] == (runtime_in_flight ? QMI_WDS_GET_RUNTIME_SETTINGS : QMI_WDS_START_NET_IF));
+    if (runtime_in_flight) {
+        uint16_t fresh_wds_txn = wds_pending_txn;
+        assert(fresh_wds_txn != stale_txn);
+        receive_wds(0, 7, stale_txn, QMI_WDS_GET_RUNTIME_SETTINGS, settings, sizeof(settings));
+        assert(ipa_count == 0 && wds_pending_txn == fresh_wds_txn);
+        receive_wds(0, 7, fresh_wds_txn, QMI_WDS_GET_RUNTIME_SETTINGS, settings, sizeof(settings));
+        assert(ipa_count == 1 && ipa_ip == 0xc0000208);
+        modem_qmi_server_cb(uim, true, 0x0b, 1, 0, QRTR_NODE_MPSS, 8);
+        assert(ipa_count == 1 && ipa_ip == 0xc0000208 && wds_pkt_handle == 42);
+    }
+    puts("PASS: UIM withdrawal and fresh NAS confirmation");
+}
+
+static void check_uim_late_start(void)
+{
+    static const uint8_t start_ok[] = { 2, 4, 0, 0, 0, 0, 0, 1, 4, 0, 42, 0, 0, 0 };
+    static const uint8_t stop_ok[] = { 2, 4, 0, 0, 0, 0, 0 };
+    void *uim = (void *)(uintptr_t)SLOT_UIM;
+    void *wds = (void *)(uintptr_t)SLOT_WDS;
+    modem_qmi_server_cb(uim, true, 0x0b, 1, 0, QRTR_NODE_MPSS, 4);
+    modem_qmi_server_cb(wds, true, 0x01, 1, 0, QRTR_NODE_MPSS, 7);
+    modem_wds_poll();
+    uint16_t start_txn = wds_pending_txn;
+    assert(sent_count == 1 && start_txn != 0);
+    modem_qmi_server_cb(uim, true, 0x0b, 1, 0, QRTR_NODE_MPSS, 6);
+    receive_wds(0, 7, start_txn, QMI_WDS_START_NET_IF, start_ok, sizeof(start_ok));
+    modem_wds_poll();
+    assert(wds_pkt_handle == 42 && sent_count == 1 && ipa_count == 0);
+    wds_data_wanted = false;
+    qmi_slots[SLOT_WDS].queried = false;
+    modem_wds_poll();
+    assert(sent_count == 2 && sent[1] == QMI_WDS_STOP_NET_IF);
+    receive_wds(0, 7, wds_pending_txn, QMI_WDS_STOP_NET_IF, stop_ok, sizeof(stop_ok));
+    assert(wds_pkt_handle == 0 && ipa_ip == 0);
+    puts("PASS: UIM replacement retains late Start handle for Stop");
+}
+
+static void check_uim_not_ready(void)
+{
+    static const uint8_t card_absent[] = {0x10, 15, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 1, 0, 0, 0, 0, 0, 0};
+    static const uint8_t card_ready[] = {
+        2, 4, 0, 0, 0, 0, 0,
+        0x10, 29, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1,
+        1, 0, 0, 0, 0, 1,
+        2, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    modem_qmi_server_cb((void *)(uintptr_t)SLOT_UIM, true, 0x0b, 1, 0, QRTR_NODE_MPSS, 4);
+    modem_qmi_server_cb((void *)(uintptr_t)SLOT_WDS, true, 0x01, 1, 0, QRTR_NODE_MPSS, 7);
+    modem_status.sim_state = 2;
+    modem_uim_apply_status(modem_uim_handle_rx(4, 0x32, card_absent, sizeof(card_absent),
+        &modem_status.sim_state, 0, true));
+    assert(modem_status.sim_state == 0 && modem_status.reg_state == 1);
+    modem_wds_poll();
+    assert(sent_count == 0);
+    assert(modem_uim_query_status() == 0);
+    uint16_t prior_txn = modem_uim_status_txn;
+    modem_uim_apply_status(modem_uim_handle_rx(4, 0x32, card_absent, sizeof(card_absent),
+        &modem_status.sim_state, 0, true));
+    assert(prior_txn != 0 && modem_uim_status_txn == 0);
+    modem_uim_apply_status(modem_uim_handle_rx(2, 0x2f, card_ready, sizeof(card_ready),
+        &modem_status.sim_state, prior_txn, true));
+    assert(wds_refresh == WDS_REFRESH_UIM);
+    modem_uim_apply_status(modem_uim_handle_rx(4, 0x32, card_ready + 7, sizeof(card_ready) - 7,
+        &modem_status.sim_state, 0, true));
+    assert(wds_refresh == WDS_REFRESH_UIM && modem_uim_status_txn != 0 &&
+        modem_uim_status_txn != prior_txn);
+    modem_wds_poll();
+    assert(sent_count == 0);
+    puts("PASS: same UIM endpoint discards registration after a confirmed non-ready state");
 }
 
 static void check_runtime(void)
@@ -250,6 +416,22 @@ static void check_runtime(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "uim-start") == 0) {
+        check_uim_loss(false);
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "uim-runtime") == 0) {
+        check_uim_loss(true);
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "uim-late-start") == 0) {
+        check_uim_late_start();
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "uim-not-ready") == 0) {
+        check_uim_not_ready();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "endpoint") == 0) {
         check_endpoint();
         puts("PASS: WDS endpoint replacement and withdrawal");
@@ -355,4 +537,8 @@ with tempfile.TemporaryDirectory() as directory:
     source.write_text(HARNESS)
     subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
                     "-fno-sanitize-recover=all", "-I", str(ANN), str(source), "-o", str(exe)], check=True)
-    subprocess.run([str(exe), *sys.argv[1:]], check=True)
+    modes = [sys.argv[1:]] if len(sys.argv) > 1 else [
+        [], ["endpoint"], ["uim-start"], ["uim-runtime"], ["uim-late-start"], ["uim-not-ready"],
+    ]
+    for mode in modes:
+        subprocess.run([str(exe), *mode], check=True)

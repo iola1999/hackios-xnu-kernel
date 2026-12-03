@@ -17,11 +17,59 @@ modem_uim_query_status(void)
 	bool diagnostic = modem_uim_extended_arg == 1;
 	int error = modem_qmi_send(SLOT_UIM, QMI_UIM_GET_CARD_STATUS, diagnostic ? request : NULL,
 	    diagnostic ? sizeof(request) : 0);
-	modem_uim_extended_txn = diagnostic && error == 0 ? qmi_slots[SLOT_UIM].next_txn : 0;
+	modem_uim_status_txn = (diagnostic || wds_refresh != WDS_REFRESH_NONE) && error == 0 ?
+	    qmi_slots[SLOT_UIM].next_txn : 0;
 	return error;
 }
 
 #define WDS_RESPONSE_SECONDS 45u
+
+static void
+modem_wds_refresh_uim(void)
+{
+	if (modem_bb_arg != 0 || modem_no_wds_arg == 1) {
+		return;
+	}
+
+	/* The WDS endpoint still owns its handle. Reconfirm registration before using it. */
+	wds_refresh = WDS_REFRESH_UIM;
+	nas_serving_txn = 0;
+	qmi_slots[SLOT_NAS].queried = false;
+	if (wds_pending_txn != 0 && wds_pending_message == QMI_WDS_GET_RUNTIME_SETTINGS) {
+		wds_pending_txn = 0;
+		wds_pending_deadline = 0;
+		qmi_slots[SLOT_WDS].queried = false;
+	}
+}
+
+static void
+modem_uim_change_endpoint(bool was_online)
+{
+	modem_status.sim_state = 0;
+	if (was_online || wds_refresh != WDS_REFRESH_NONE) {
+		modem_wds_refresh_uim();
+	}
+}
+
+static void
+modem_uim_apply_status(enum modem_uim_rx_result result)
+{
+	if (result == UIM_RX_READY_REPLY && wds_refresh == WDS_REFRESH_UIM) {
+		wds_refresh = WDS_REFRESH_NAS;
+		nas_serving_txn = 0;
+		qmi_slots[SLOT_NAS].queried = false;
+	} else if (result == UIM_RX_NOT_READY && wds_refresh != WDS_REFRESH_UIM) {
+		modem_wds_refresh_uim();
+		if (wds_refresh == WDS_REFRESH_UIM) {
+			qmi_slots[SLOT_UIM].queried = false;
+		}
+	} else if (result == UIM_RX_REQUERY && wds_refresh == WDS_REFRESH_NAS) {
+		modem_wds_refresh_uim();
+	}
+	if (result == UIM_RX_REQUERY && modem_bb_arg == 0 && modem_uim_query_status() != 0) {
+		qmi_slots[SLOT_UIM].queried = false;
+	}
+}
 
 static uint16_t
 modem_wds_receive(uint8_t flags, uint16_t txn, uint16_t message, const uint8_t *tlvs, uint16_t size)
@@ -104,7 +152,7 @@ modem_wds_poll(void)
 		memcpy(stop_tlv + 3, &wds_pkt_handle, sizeof(wds_pkt_handle));
 		message = QMI_WDS_STOP_NET_IF;
 		error = modem_qmi_send(SLOT_WDS, message, stop_tlv, sizeof(stop_tlv));
-	} else if (modem_status.reg_state != 1) {
+	} else if (wds_refresh != WDS_REFRESH_NONE || modem_status.reg_state != 1) {
 		return;
 	} else if (wds_pkt_handle == 0) {
 		message = QMI_WDS_START_NET_IF;

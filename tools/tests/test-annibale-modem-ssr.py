@@ -10,6 +10,7 @@ ANNIBALE = ROOT / "xnu/files/bsd/dev/annibale"
 
 modem_src = (ANNIBALE / "annibale_modem.c").read_text()
 boot_inc = (ANNIBALE / "annibale_modem_boot.inc").read_text()
+uim_inc = (ANNIBALE / "annibale_modem_uim.inc").read_text()
 ssr_inc = (ANNIBALE / "annibale_modem_ssr.inc").read_text()
 proxy_inc = (ANNIBALE / "annibale_modem_proxy.inc").read_text()
 
@@ -43,6 +44,7 @@ smp2p_types = between(boot_inc, "struct modem_smp2p_item {", "static void\nsmem_
 flags_decl = between(boot_inc, "static volatile bool mpss_pas_dtb_authed", "static uint32_t\nsmem_find_mpss_item(")
 read_slave = between(boot_inc, "static bool\nsmp2p_mpss_read_slave(", "static void\nmodem_sanitize_crash_str(")
 glink_tick = between(boot_inc, "static void\nmodem_worker_glink_tick(", "static bool\nmodem_pas_shutdown_active(")
+wds_refresh_decl = between(uim_inc, "enum modem_wds_refresh {", "enum modem_uim_rx_result {")
 
 harness = rf'''
 #include <assert.h>
@@ -150,13 +152,14 @@ static struct {{ bool queried; }} qmi_slots[SLOT_COUNT];
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
 static uint8_t dms_retry_count;
 static uint32_t dms_retry_at_tick, wds_pkt_handle;
-static uint16_t modem_uim_extended_txn, nas_serving_txn;
+static uint16_t modem_uim_status_txn, nas_serving_txn;
 static void modem_wms_forget_sends(void) {{ assert(modem_lock == 1); }}
 static bool modem_nas_trace_enabled(void) {{ return false; }}
 static void modem_nas_trace_invalidate(const char *event, bool forget_mapping) {{
     (void)event; (void)forget_mapping; assert(0);
 }}
 static uint16_t wds_pending_txn;
+{wds_refresh_decl}
 static struct {{
     uint32_t state, sim_state, reg_state, signal_bars, call_state;
     int32_t rsrp_dbm;
@@ -311,6 +314,7 @@ int main(void) {{
     for (unsigned i = 0; i < SLOT_COUNT; i++) qmi_slots[i].queried = true;
     loc_rev_done = loc_reg_sent = loc_reg_ok = loc_probe_started = loc_probe_stopped = true;
     dms_retry_count = 3; wds_pkt_handle = 9; wds_pending_txn = 13; nas_serving_txn = 14;
+    wds_refresh = WDS_REFRESH_NAS;
     modem_status.state = MODEM_STATE_REGISTERED; modem_status.reg_state = 1;
     modem_status.signal_bars = 3; modem_status.rsrp_dbm = -90;
     modem_status.mcc = 1; modem_status.mnc = 2;
@@ -334,6 +338,7 @@ int main(void) {{
     assert(!loc_rev_done && !loc_reg_sent && !loc_reg_ok && !loc_probe_started && !loc_probe_stopped);
     assert(nas_serving_txn == 0 && modem_status.reg_state == 0 && !modem_status.mcc && !modem_status.mnc);
     assert(dms_retry_count == 0 && wds_pkt_handle == 0 && wds_pending_txn == 0 && !rmtfs_callers[1].open && !rmtfs_callers[2].open);
+    assert(wds_refresh == WDS_REFRESH_NONE);
     assert(modem_status.state == MODEM_STATE_OFF && modem_status.signal_bars == 0 && modem_status.rsrp_dbm == -140);
     assert(strcmp(modem_status.rat, "None") == 0 && modem_status.operator_name[0] == 0 && sysctl_syncs > 0);
     assert(mock_tcsr_lock == 0 && mpss_crash_count == 1 && mpss_restart_count == 1);

@@ -22,6 +22,7 @@ actions = section("annibale_modem.c", "static int\nmodem_voice_action(", "/* ---
 send = (ANN / "annibale_modem_send.inc").read_text()
 device = section("annibale_modem.c", "static int\nmodem_dev_open(", "static const struct cdevsw modem_cdevsw")
 ssr = section("annibale_modem_ssr.inc", "static void\nmodem_ssr_forget_clients(", "static void\nmodem_ssr_handle_crash(")
+wds_refresh_decl = section("annibale_modem_uim.inc", "enum modem_wds_refresh {", "enum modem_uim_rx_result {")
 declarations = section("annibale_modem.c", "enum annibale_modem_state_enum {", "/* ---- Sysctls")
 ids = section("annibale_modem.c", "#define QMI_WMS_EVENT_REPORT", "#define QMI_UIM_EVENT_REG")
 
@@ -44,7 +45,7 @@ test = r'''
 #include <sys/ioctl.h>
 #include <sys/types.h>
 
-''' + ids + declarations + r'''
+''' + ids + declarations + wds_refresh_decl + r'''
 #define QMI_NAS_GET_SERVING_SYSTEM 0x24u
 #define QMI_LOC_START 0x22u
 #define QMI_LOC_STOP 0x23u
@@ -54,7 +55,7 @@ static struct qmi_svc_slot qmi_slots[SLOT_COUNT];
 static struct annibale_modem_status modem_status;
 struct proc;
 static bool modem_lock;
-static uint16_t modem_uim_extended_txn, wds_pending_txn, nas_serving_txn;
+static uint16_t modem_uim_status_txn, wds_pending_txn, nas_serving_txn;
 static uint32_t wds_pkt_handle, dms_retry_at_tick;
 static uint8_t dms_retry_count, rmtfs_callers[1];
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
@@ -65,6 +66,7 @@ static void lck_mtx_lock(bool *lock) { assert(!*lock); *lock = true; }
 static void lck_mtx_unlock(bool *lock) { assert(*lock); *lock = false; }
 static void modem_sync_sysctls(void) { assert(modem_lock); }
 static void modem_nas_forget_endpoint(void) { assert(0); }
+static void modem_uim_change_endpoint(bool was_online) { (void)was_online; assert(0); }
 static void modem_nas_trace_service(unsigned slot, bool arrived, uint32_t node, uint32_t port)
 {
     (void)slot; (void)arrived; (void)node; (void)port;

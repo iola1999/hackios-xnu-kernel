@@ -51,8 +51,10 @@ svc_qmi_read_result(const uint8_t *tlvs, uint16_t tlv_len, uint16_t *res, uint16
 
 __UIM_INC__
 
-enum { SLOT_UIM, QRTR_NODE_MPSS = 0, QMI_UIM_GET_CARD_STATUS = 0x002f };
-static struct { uint32_t node, port; bool queried, online; uint16_t next_txn; } qmi_slots[] = { { 0, 10, true, true, 0 } };
+enum { SLOT_UIM, SLOT_NAS, SLOT_COUNT, QRTR_NODE_MPSS = 0, QMI_UIM_GET_CARD_STATUS = 0x002f };
+static struct { uint32_t node, port; bool queried, online; uint16_t next_txn; } qmi_slots[SLOT_COUNT] = {
+    [SLOT_UIM] = { 0, 10, true, true, 0 },
+};
 static struct { uint32_t sim_state; } modem_status;
 static uint32_t modem_bb_arg, status_queries;
 
@@ -72,6 +74,9 @@ static int modem_qmi_send(unsigned slot, uint16_t message, const void *tlvs, uns
     return 0;
 }
 __UIM_QUERY__
+static uint16_t nas_serving_txn;
+static void modem_wds_refresh_uim(void) { }
+__UIM_APPLY__
 
 static void modem_nas_trace_uim_rx(bool current, uint8_t flags, uint16_t msg,
     uint16_t txn, const uint8_t *tlvs, uint16_t len)
@@ -82,7 +87,7 @@ static void modem_nas_trace_uim_rx(bool current, uint8_t flags, uint16_t msg,
 static void deliver_slot_event(uint32_t from_node, uint32_t from_port, uint8_t qmi_flags,
                                uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len)
 {
-    const uint16_t txn_id = modem_uim_extended_txn;
+    const uint16_t txn_id = modem_uim_status_txn;
     const size_t size = (size_t)7 + tlv_len;
     switch (SLOT_UIM) {
 __UIM_DISPATCH__
@@ -234,14 +239,14 @@ int main(void) {
     };
     modem_uim_extended_arg = 1;
     assert(modem_uim_query_status() == 0);
-    uint16_t txn = modem_uim_extended_txn;
+    uint16_t txn = modem_uim_status_txn;
     deliver_slot_event(0, 99, 2, 0x2f, sample, sizeof(sample));
-    assert(modem_uim_extended_txn == txn);
+    assert(modem_uim_status_txn == txn);
     modem_uim_handle_rx(2, 0x2f, sample, sizeof(sample), &sim, txn + 1, true);
-    assert(modem_uim_extended_txn == txn);
+    assert(modem_uim_status_txn == txn);
     modem_status.sim_state = 99;
     deliver_slot_event(0, 10, 2, 0x2f, sample, sizeof(sample));
-    assert(modem_uim_extended_txn == 0 && modem_status.sim_state == 99);
+    assert(modem_uim_status_txn == 0 && modem_status.sim_state == 99);
     uint8_t dual[sizeof(sample) + sizeof(msg1) - 7];
     memcpy(dual, sample, sizeof(sample));
     memcpy(dual + sizeof(sample), msg1 + 7, sizeof(msg1) - 7);
@@ -255,32 +260,32 @@ int main(void) {
 
     modem_bb_arg = 0;
     assert(modem_uim_query_status() == 0);
-    txn = modem_uim_extended_txn;
+    txn = modem_uim_status_txn;
     deliver_slot_event(0, 10, 4, 0x32, msg2, sizeof(msg2) - 1);
-    assert(modem_uim_extended_txn == txn);
+    assert(modem_uim_status_txn == txn);
     deliver_slot_event(0, 10, 4, 0x48, msg3 + 7, sizeof(msg3) - 8);
-    assert(modem_uim_extended_txn == txn);
+    assert(modem_uim_status_txn == txn);
     uint8_t duplicate_phys[2 * (sizeof(msg3) - 7)];
     memcpy(duplicate_phys, msg3 + 7, sizeof(msg3) - 7);
     memcpy(duplicate_phys + sizeof(msg3) - 7, msg3 + 7, sizeof(msg3) - 7);
     deliver_slot_event(0, 10, 4, 0x48, duplicate_phys, sizeof(duplicate_phys));
-    assert(modem_uim_extended_txn == txn);
+    assert(modem_uim_status_txn == txn);
     modem_status.sim_state = 99;
     deliver_slot_event(0, 10, 2, 0x2f, msg1, sizeof(msg1));
-    assert(modem_status.sim_state == 2 && modem_uim_extended_txn == 0);
+    assert(modem_status.sim_state == 2 && modem_uim_status_txn == 0);
 
     assert(modem_uim_query_status() == 0);
-    txn = modem_uim_extended_txn;
+    txn = modem_uim_status_txn;
     deliver_slot_event(0, 10, 4, 0x32, msg2, sizeof(msg2));
-    assert(!modem_uim_extended_txn && modem_status.sim_state == 1);
+    assert(!modem_uim_status_txn && modem_status.sim_state == 1);
     modem_uim_handle_rx(2, 0x2f, msg1, sizeof(msg1), &modem_status.sim_state, txn, true);
     assert(modem_status.sim_state == 1);
 
     assert(modem_uim_query_status() == 0);
-    txn = modem_uim_extended_txn;
+    txn = modem_uim_status_txn;
     const unsigned before = status_queries;
     deliver_slot_event(0, 10, 4, 0x48, msg3 + 7, sizeof(msg3) - 7);
-    assert(status_queries == before + 1 && modem_uim_extended_txn != 0 && modem_uim_extended_txn != txn);
+    assert(status_queries == before + 1 && modem_uim_status_txn != 0 && modem_uim_status_txn != txn);
     printf("PASS: annibale_modem_uim multi-slot 0x002e/0x002f/0x0032/0x0047 (ASan+UBSan)\n");
     return 0;
 }
@@ -298,7 +303,9 @@ def main() -> None:
     end = qmi.index("const uint8_t *\nannibale_qmi_find_tlv", start)
     poll = UIM_INC.with_name("annibale_modem_poll.inc").read_text()
     query = poll[poll.index("static int\nmodem_uim_query_status"):poll.index("#define WDS_RESPONSE_SECONDS")]
+    apply = poll[poll.index("static void\nmodem_uim_apply_status"):poll.index("static uint16_t\nmodem_wds_receive")]
     code = code.replace("__QMI_ENCODER__", put + "\n" + qmi[start:end]).replace("__UIM_QUERY__", query)
+    code = code.replace("__UIM_APPLY__", apply)
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / "test_modem_uim.c"
         exe = Path(td) / "test_modem_uim"

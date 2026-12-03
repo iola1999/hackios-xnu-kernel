@@ -30,6 +30,8 @@ production = (
     + (ann / "annibale_modem_send.inc").read_text()
     + (ann / "annibale_modem_nas.inc").read_text()
     + section(poll, "static int\nmodem_uim_query_status(", "#define WDS_RESPONSE_SECONDS")
+    + "static void modem_wds_refresh_uim(void) { assert(0); }\n"
+    + section(poll, "static void\nmodem_uim_apply_status(", "static uint16_t\nmodem_wds_receive(")
     + rx
     + section(modem, "static void\nmodem_qmi_server_cb(", "static void\nmodem_open_qmi_clients(")
     + section(ssr, "static void\nmodem_ssr_forget_clients(", "static void\nmodem_ssr_handle_crash(")
@@ -71,6 +73,12 @@ static void lck_mtx_unlock(bool *lock) { assert(*lock); *lock = false; }
 static uint16_t modem_wms_next_txn(uint16_t txn) { (void)txn; assert(0); return 0; }
 static void modem_wms_track_send(uint16_t txn) { (void)txn; assert(0); }
 static void modem_wms_forget_sends(void) { assert(modem_lock); }
+static void modem_uim_change_endpoint(bool was_online)
+{
+    (void)was_online;
+    assert(modem_lock);
+    modem_status.sim_state = 0;
+}
 static uint64_t mach_absolute_time(void)
 {
     static uint64_t ticks;
@@ -129,23 +137,23 @@ static void test_uim_lifecycle(void) {
     uim_server(true, 42);
     /* Seed the published result of a prior UIM read; this test only drives service events. */
     modem_status.sim_state = 2;
-    modem_uim_extended_txn = 11;
+    modem_uim_status_txn = 11;
     uim_server(false, 99);
-    assert(published_sim == 2 && modem_uim_extended_txn == 11);
+    assert(published_sim == 2 && modem_uim_status_txn == 11);
     uim_server(false, 42);
-    assert(!published_sim && !modem_status.sim_state && !modem_uim_extended_txn);
+    assert(!published_sim && !modem_status.sim_state && !modem_uim_status_txn);
     uim_server(true, 42);
     modem_status.sim_state = 1;
-    modem_uim_extended_txn = 12;
+    modem_uim_status_txn = 12;
     uim_server(true, 43);
-    assert(!published_sim && !modem_status.sim_state && !modem_uim_extended_txn);
+    assert(!published_sim && !modem_status.sim_state && !modem_uim_status_txn);
     assert(qmi_slots[SLOT_UIM].online && qmi_slots[SLOT_UIM].port == 43);
     modem_status.sim_state = 1;
-    modem_uim_extended_txn = 13;
+    modem_uim_status_txn = 13;
     qmi_slots[SLOT_UIM].queried = true;
     uim_server(true, 43);
     assert(published_sim == 1 && modem_status.sim_state == 1);
-    assert(!modem_uim_extended_txn && !qmi_slots[SLOT_UIM].queried);
+    assert(!modem_uim_status_txn && !qmi_slots[SLOT_UIM].queried);
 }
 
 static void test_nas(void) {

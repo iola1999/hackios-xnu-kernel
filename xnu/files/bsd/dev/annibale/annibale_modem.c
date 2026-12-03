@@ -691,11 +691,9 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		bool current = qmi_slots[SLOT_UIM].online && from_node == QRTR_NODE_MPSS &&
 		    from_port == qmi_slots[SLOT_UIM].port && (size_t)7 + tlv_len == size;
 		modem_nas_trace_uim_rx(current, qmi_flags, msg_id, txn_id, tlvs, tlv_len);
-		if (qmi_slots[SLOT_UIM].online && from_node == qmi_slots[SLOT_UIM].node && from_port == qmi_slots[SLOT_UIM].port &&
-		    modem_uim_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &modem_status.sim_state, txn_id, current) && modem_bb_arg == 0) {
-			if (modem_uim_query_status() != 0) {
-				qmi_slots[SLOT_UIM].queried = false;
-			}
+		if (qmi_slots[SLOT_UIM].online && from_node == qmi_slots[SLOT_UIM].node && from_port == qmi_slots[SLOT_UIM].port) {
+			modem_uim_apply_status(modem_uim_handle_rx(qmi_flags, msg_id, tlvs, tlv_len,
+			    &modem_status.sim_state, txn_id, current));
 		}
 		break;
 	}
@@ -821,10 +819,10 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 	if (slot_idx == SLOT_UIM) {
 		bool selected = qmi_slots[slot_idx].online && qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port;
 		if (arrived || qmi_slots[slot_idx].port == port) {
-			modem_uim_extended_txn = 0;
+			modem_uim_status_txn = 0;
 		}
 		if ((arrived && !selected) || (!arrived && selected)) {
-			modem_status.sim_state = 0;
+			modem_uim_change_endpoint(qmi_slots[slot_idx].online);
 		}
 	}
 	if (slot_idx == SLOT_WDS) {

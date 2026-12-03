@@ -89,6 +89,9 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 			/* A valid indication supersedes any query sent before it. */
 			nas_serving_txn = 0;
 			modem_nas_set_registration(reg);
+			if (wds_refresh == WDS_REFRESH_NAS && response && node == QRTR_NODE_MPSS) {
+				wds_refresh = WDS_REFRESH_NONE;
+			}
 			modem_nas_trace_rx(node, port, response ? txn : 0, response ? "nas-response" : "nas-indication", reg);
 			if (mcc != 0) {
 				modem_status.mcc = mcc;
