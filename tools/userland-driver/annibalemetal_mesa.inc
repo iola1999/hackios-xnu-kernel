@@ -16,6 +16,7 @@ static struct {
 	__typeof__(&rwa_buffer_fill_nowait) buffer_fill_nowait;
 	__typeof__(&rwa_texture_copy) texture_copy;
 	__typeof__(&rwa_texture_copy_nowait) texture_copy_nowait;
+	__typeof__(&rwa_texture_rotate) texture_rotate;
 	__typeof__(&rwa_texture_generate_mipmaps) texture_generate_mipmaps;
 	__typeof__(&rwa_texture_from_buffer) texture_from_buffer;
 	__typeof__(&rwa_buffer_textures_refresh) buffer_textures_refresh;
@@ -131,6 +132,7 @@ mesa_available(void)
 	*(void **)&mesa.buffer_fill_nowait = dlsym(mesa.handle, "rwa_buffer_fill_nowait");
 	*(void **)&mesa.texture_copy = dlsym(mesa.handle, "rwa_texture_copy");
 	*(void **)&mesa.texture_copy_nowait = dlsym(mesa.handle, "rwa_texture_copy_nowait");
+	*(void **)&mesa.texture_rotate = dlsym(mesa.handle, "rwa_texture_rotate");
 	*(void **)&mesa.texture_generate_mipmaps = dlsym(mesa.handle, "rwa_texture_generate_mipmaps");
 	*(void **)&mesa.texture_from_buffer = dlsym(mesa.handle, "rwa_texture_from_buffer");
 	*(void **)&mesa.buffer_textures_refresh = dlsym(mesa.handle, "rwa_buffer_textures_refresh");

@@ -21,6 +21,10 @@ static void require(BOOL value, const char *message) {
     __atomic_add_fetch(&checks, 1, __ATOMIC_RELAXED);
 }
 static void rw_print(const char *format, ...) { (void)format; }
+static unsigned rw_g32_probe_limit(void) { return 0; }
+static void rw_g32_probe_tex_create(const struct rwa_texture_shape *shape, int has_surface) {
+    (void)shape; (void)has_surface;
+}
 #define RW_ONCE(...) rw_print(__VA_ARGS__)
 static void say(char *why, size_t size, const char *format, ...) {
     va_list args; va_start(args, format); vsnprintf(why, size, format, args); va_end(args);
@@ -143,8 +147,20 @@ static void destroy_texture(struct rwa_texture *texture) {
 static int pass(struct rwa_texture *texture, bool begin, char *why, size_t size) {
     (void)texture; (void)begin; (void)why; (void)size; return 0;
 }
+static BOOL fail_rotation;
+static int rotate(struct rwa_texture *logical, struct rwa_texture *storage, bool load,
+                  char *why, size_t size) {
+    require(logical && storage, "rotation work passes both images");
+    if (fail_rotation && !load) {
+        snprintf(why, size, "rotation store refused");
+        return -1;
+    }
+    recorded++;
+    return 0;
+}
 static struct {
     __typeof__(&rwa_flush) flush;
+    __typeof__(&rotate) texture_rotate;
     __typeof__(&rwa_fence_take) fence_take;
     __typeof__(&rwa_fence_wait) fence_wait;
     __typeof__(&rwa_fence_release) fence_release;
@@ -163,7 +179,7 @@ static struct {
     __typeof__(&rwa_dispatch_threadgroup) dispatch_threadgroup;
     __typeof__(&rwa_dispatch_buffers) dispatch_buffers;
     __typeof__(&rwa_dispatch) dispatch;
-} mesa = {.flush = rwa_flush, .fence_take = take, .fence_wait = rwa_fence_wait,
+} mesa = {.flush = rwa_flush, .texture_rotate = rotate, .fence_take = take, .fence_wait = rwa_fence_wait,
           .fence_release = rwa_fence_release, .finish = legacy_finish,
           .buffer_textures_writeback = writeback, .texture_rgb2p_pass = pass, .texture_destroy = destroy_texture};
 
@@ -259,7 +275,8 @@ static dispatch_semaphore_t annibale_queue_semaphore(AnnibaleMetalCommandQueue *
 - (struct rwa_compute *)compute { return (void *)self; }
 @end
 @interface AnnibaleMetalTexture : NSObject {
-    AnnibaleMetalDevice *_owner; struct rwa_texture *_texture; struct rwa_texture_shape _shape;
+    @public struct rwa_texture *_rotationStorage;
+    @private AnnibaleMetalDevice *_owner; struct rwa_texture *_texture; struct rwa_texture_shape _shape;
     CFTypeRef _iosurface; NSUInteger _iosurfacePlane; id _parentTexture, _buffer;
 }
 - (instancetype)initWithAnnibaleDevice:(AnnibaleMetalDevice *)device texture:(struct rwa_texture *)texture
@@ -269,6 +286,7 @@ static dispatch_semaphore_t annibale_queue_semaphore(AnnibaleMetalCommandQueue *
 @implementation AnnibaleMetalTexture
 #include "texture-extracts.inc"
 - (struct rwa_texture *)mesaTexture { return _texture; }
+- (struct rwa_texture *)annibaleRotationStorage { return _rotationStorage; }
 @end
 #include "work-extract.inc"
 
@@ -290,7 +308,8 @@ static dispatch_semaphore_t annibale_queue_semaphore(AnnibaleMetalCommandQueue *
 - (NSError *)error;
 - (id)device;
 @end
-static int rw_run_copy(AnnibaleMetalWork *work, char *why, size_t size) {
-    if (work->copyKind == RW_COPY_ERROR) { snprintf(why, size, "original encoding failure"); return -1; }
+static int rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size) {
+#include "rotation-extract.inc"
+    if (work->copyKind == RW_COPY_ERROR) { snprintf(why, why_size, "original encoding failure"); return -1; }
     recorded++; return 0;
 }

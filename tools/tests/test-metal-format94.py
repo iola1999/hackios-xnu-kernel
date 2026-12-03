@@ -102,7 +102,8 @@ static struct {
     struct rwa_render *(*render_create_linked)(struct rwa_device *,const void *,size_t,
         const char *,const void *,size_t,const char *,const struct rwa_linked_function *,
         unsigned,const struct rwa_render_shape *,struct rwa_render_info *,char *,size_t);
-} mesa = {create_texture, from_buffer, create_render, NULL};
+    int (*texture_rotate)(struct rwa_texture *, struct rwa_texture *, bool, char *, size_t);
+} mesa = {create_texture, from_buffer, create_render, NULL, NULL};
 #define RW_LINKED_MAX 1
 #define rw_stitch_dump_linked(...) ((void)0)
 #define rw_dump_pipeline_air(...) ((void)0)
@@ -125,6 +126,7 @@ static struct {
 #define rw_combined_rgb2p(...) nil
 #define rw_surface_through_copy(...) nil
 @interface AnnibaleMetalDevice : NSObject { @public struct rwa_device *_mesa; }
+- (id)newRotatedTextureWithShape:(const struct rwa_texture_shape *)shape iosurface:(void *)surface;
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d;
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p;
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error;
@@ -278,6 +280,7 @@ def build(preserve, revision):
     code = PREFIX + types + probe + HARNESS
     code += "\n@implementation AnnibaleMetalDevice\n"
     code += "- (struct rwa_device *)mesaDevice { return _mesa; }\n"
+    code += '- (id)newRotatedTextureWithShape:(const struct rwa_texture_shape *)s iosurface:(void *)f { (void)s; (void)f; abort(); }\n'
     code += '- (id)fail:(NSError **)e with:(NSString *)s { if(e) *e=[NSError errorWithDomain:s code:1 userInfo:nil]; return nil; }\n'
     code += body(device, "- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor\n")
     code += body(device, "- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor")

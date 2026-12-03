@@ -11,7 +11,8 @@
 enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_COPY_MIPMAP,
 	                   RW_COPY_BUFFER_TEXTURE, RW_COPY_ERROR, RW_COPY_CLEAR,
 	                   RW_COPY_RGB2P_BEGIN, RW_COPY_RGB2P_END, RW_COPY_FILL,
-	                   RW_COPY_SIGNAL_EVENT, RW_COPY_WAIT_EVENT };
+	                   RW_COPY_SIGNAL_EVENT, RW_COPY_WAIT_EVENT,
+	                   RW_COPY_ROTATION_LOAD, RW_COPY_ROTATION_STORE };
 
 @protocol AnnibaleSharedEventSPI <NSObject>
 - (uint64_t)signaledValue;

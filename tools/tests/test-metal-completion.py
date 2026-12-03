@@ -69,6 +69,9 @@ def prepare(folder):
               extract(AIR / 'air_metal_bind.inc', 'int\nrwa_flush('),
               extract(AIR / 'air_metal_reflect_vertex.inc', 'int\nrwa_finish('), fence]
     (folder / 'air-extracts.inc').write_text('\n\n'.join(blocks) + '\n')
+    rotation = extract(SOURCE / 'annibalemetal_blit.inc',
+                       'if (work->copyKind == RW_COPY_ROTATION_LOAD || work->copyKind == RW_COPY_ROTATION_STORE)')
+    (folder / 'rotation-extract.inc').write_text(rotation + '\n')
     blocks = [extract(SOURCE / 'annibalemetal_texture.inc', '- (instancetype)initWithAnnibaleDevice:'),
               extract(SOURCE / 'annibalemetal_texture.inc', '- (void)dealloc')]
     (folder / 'texture-extracts.inc').write_text('\n\n'.join(blocks) + '\n')
@@ -174,7 +177,8 @@ def main():
     prepare(folder)
     binary, compilation = build(folder)
     scenarios = ['normal', 'error', 'error-timeout', 'timeout', 'legacy-error', 'legacy-timeout', 'legacy-gpu-timeout',
-                 'oom', 'worker-failure', 'interleave', 'clear-timeout', 'fallback-lock', 'resources', 'phase']
+                 'oom', 'worker-failure', 'interleave', 'clear-timeout', 'fallback-lock', 'resources', 'phase',
+                 'rotation-failure']
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(lambda name: execute(folder, name, [str(binary), name]), scenarios))
     summary = {'compile': compilation, 'scenarios': dict(zip(scenarios, results))}

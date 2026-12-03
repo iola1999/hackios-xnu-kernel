@@ -652,9 +652,15 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 - (void)endEncoding
 {
 	if (_ended) return;
-	[self recordPassClear];
-	[self recordRGB2PPass:NO];
+	[self recordPassClearBeforeEnding:YES];
+	[self recordImportedColorPass:NO];
 	rw_record_resolve_blits(_commandBuffer, _colorCount, _color, _resolveTo, _colorLevel, _colorSlice, _resolveLevel, _resolveSlice);
+	for (unsigned i = 0; i < _colorCount; i++) {
+		/* Keep the encoder's resolve target through both work recordings. */
+		if (_color[i] != nil) [self recordRotatedColor:_resolveTo[i] ?: _resolve[i] load:NO];
+		[_resolveTo[i] release];
+		_resolveTo[i] = nil;
+	}
 	_ended = YES;
 	[super endEncoding];
 	_commandBuffer = nil;

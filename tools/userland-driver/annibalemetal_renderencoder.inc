@@ -386,7 +386,7 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
 	id _fragmentSamplers[RW_MAX_BUFFERS], _vertexSamplers[RW_MAX_BUFFERS];
 	unsigned _vertexBufferCount, _fragmentBufferCount;
 	unsigned _fragmentTextureCount, _fragmentSamplerCount, _vertexTextureCount, _vertexSamplerCount;
-	BOOL _ended, _complained, _rgb2pBegun;
+	BOOL _ended, _complained, _importedColorPassBegun;
 }
 
 - (instancetype)initWithAnnibaleCommandBuffer:(AnnibaleMetalCommandBuffer *)commandBuffer
@@ -658,15 +658,32 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 	_hasBlendColor = YES;
 }
 
-- (void)recordRGB2PPass:(BOOL)begin
+- (void)recordRotatedColor:(id)texture load:(BOOL)load
 {
-	if (_rgb2pBegun == begin) return;
+	if (![texture isKindOfClass:[AnnibaleMetalTexture class]] ||
+	    [(AnnibaleMetalTexture *)texture annibaleRotationStorage] == NULL)
+		return;
+	AnnibaleMetalWork *work = [[AnnibaleMetalWork alloc] init];
+	work->copyKind = load ? RW_COPY_ROTATION_LOAD : RW_COPY_ROTATION_STORE;
+	work->textureCount = 1;
+	work->textures[0] = texture;
+	[_commandBuffer recordWork:work];
+	[work release];
+}
+
+- (void)recordImportedColorPass:(BOOL)begin
+{
+	if (_importedColorPassBegun == begin) return;
 	for (unsigned i = 0; i < _colorCount; i++) {
 		NSUInteger format = [_color[i] pixelFormat];
-		if (format != 540 && format != 542 && format != 543 && format != 544) continue;
 		BOOL duplicate = NO;
 		for (unsigned j = 0; j < i; j++) duplicate |= _color[j] == _color[i];
 		if (duplicate) continue;
+		if (format != 540 && format != 542 && format != 543 && format != 544) {
+			if (!begin || _loadAction[i] == MTLLoadActionLoad)
+				[self recordRotatedColor:_color[i] load:begin];
+			continue;
+		}
 		AnnibaleMetalWork *work = [[AnnibaleMetalWork alloc] init];
 		work->copyKind = begin ? RW_COPY_RGB2P_BEGIN : RW_COPY_RGB2P_END;
 		work->textureCount = 1;
@@ -674,17 +691,31 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 		[_commandBuffer recordWork:work];
 		[work release];
 	}
-	_rgb2pBegun = begin;
+	_importedColorPassBegun = begin;
 }
 
-- (void)recordPassClear
+- (void)recordPassClearBeforeEnding:(BOOL)ending
 {
-	if (_ended || (!_clears && !_clearsDepth && !_clearsStencil)) return;
-	[self recordRGB2PPass:YES];
+	if (_ended) return;
+	unsigned resolveMask = 0;
+	if (ending && !_importedColorPassBegun) {
+		/* A pass without a draw still resolves the multisample attachment at its end. */
+		for (unsigned i = 0; i < _colorCount; i++) {
+			AnnibaleMetalTexture *resolve = _resolve[i];
+			if (_color[i] != nil && [resolve isKindOfClass:[AnnibaleMetalTexture class]] &&
+			    [resolve annibaleRotationStorage])
+				resolveMask |= 1u << i;
+		}
+	}
+	if (!_clears && !_clearsDepth && !_clearsStencil && !resolveMask) return;
+	[self recordImportedColorPass:YES];
 	AnnibaleMetalWork *work = [[AnnibaleMetalWork alloc] init];
 	work->copyKind = RW_COPY_CLEAR;
 	work->colorCount = _colorCount;
-	for (unsigned i = 0; i < _colorCount; i++) work->color[i] = _color[i];
+	for (unsigned i = 0; i < _colorCount; i++) {
+		work->color[i] = _color[i];
+		if (resolveMask & (1u << i)) work->resolve[i] = _resolve[i];
+	}
 	work->clears = _clears;
 	work->discards = _discards;
 	for (unsigned i = 0; i < 8; i++) {
@@ -713,9 +744,7 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
      instanceCount:(NSUInteger)instances
       baseInstance:(NSUInteger)baseInstance
 {
-	if (_ended) return;
-	[self recordPassClear];
-	if (count == 0 || instances == 0) return;
+	if (_ended || count == 0 || instances == 0) return;
 	AnnibaleMetalWork *work = [[AnnibaleMetalWork alloc] init];
 
 	if (_pipeline == nil || (_colorCount == 0 && _depth == nil)) {
@@ -741,7 +770,8 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 		[work release];
 		return;
 	}
-	[self recordRGB2PPass:YES];
+	[self recordPassClearBeforeEnding:NO];
+	[self recordImportedColorPass:YES];
 	/* Said at the draw and not at the pass, because it is the pipeline that knows:
 	 * Metal drops a [[depth]] write when there is no depth attachment, and so does
 	 * this -- but a caller measuring such a shader would otherwise be left reading a

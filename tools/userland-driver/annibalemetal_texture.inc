@@ -109,6 +109,9 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 		mesa.texture_destroy(_texture);
 		_texture = NULL;
 	}
+	if (_rotationStorage != NULL) {
+		mesa.texture_destroy(_rotationStorage);
+	}
 	if (_iosurface != NULL) {
 		CFRelease(_iosurface);
 	}
@@ -510,9 +513,14 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 }
 - (NSUInteger)protectionOptions  { return 0; }
 - (NSUInteger)unfilteredResourceOptions { return [self resourceOptions]; }
-/* Zero is "not rotated": this texture is not a rotated view of a display surface, which is
- * the only thing in Metal that sets this. */
-- (NSUInteger)rotation { return 0; }
+/* Rotation is set only for a display attachment with transposed IOSurface storage. */
+- (NSUInteger)rotation { return _rotationStorage != NULL ? 3 : 0; }
+- (struct rwa_texture *)annibaleRotationStorage { return _rotationStorage; }
+
+- (void)annibaleSetRotationStorage:(struct rwa_texture *)storage
+{
+	_rotationStorage = storage;
+}
 /*
  * The identifier an argument buffer would hold for this texture. This driver has no
  * argument buffers -- the device answers no to every tier of them -- and the compiler
@@ -737,6 +745,47 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 	return MAX([super deviceLinearReadOnlyTextureAlignmentBytes], 64);
 }
 
+- (id)newRotatedTextureWithShape:(const struct rwa_texture_shape *)logical
+                       iosurface:(void *)surface
+{
+	char why[768] = { 0 };
+	struct ann_surface selected;
+	struct rwa_texture_shape physical = *logical;
+	physical.width = logical->height;
+	physical.height = logical->width;
+	physical.usage |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	if (ann_surface_plane(surface, 0, (const struct ann_texture_shape *)&physical,
+	    &selected, NULL, why, sizeof(why)) != 0 ||
+	    selected.width != physical.width || selected.height != physical.height ||
+	    selected.planes != 0) {
+		rw_print("rotated framebuffer requires matching BGRA8 IOSurface storage: %s\n", why);
+		return nil;
+	}
+	int client_memory = 0;
+	struct rwa_texture *storage = ann_texture_for_surface(_mesa, &selected, 0,
+	    (const struct ann_texture_shape *)&physical, &client_memory, why, sizeof(why));
+	if (storage == NULL) {
+		rw_print("rotated framebuffer could not import its IOSurface: %s\n", why);
+		return nil;
+	}
+	struct rwa_texture_shape render = *logical;
+	render.usage |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	struct rwa_texture *texture = mesa.texture_create(_mesa, &render, why, sizeof(why));
+	if (texture == NULL) {
+		mesa.texture_destroy(storage);
+		rw_print("rotated framebuffer could not allocate its render texture: %s\n", why);
+		return nil;
+	}
+	AnnibaleMetalTexture *made = [[AnnibaleMetalTexture alloc] initWithAnnibaleDevice:self
+	    texture:texture shape:logical iosurface:surface plane:0];
+	if (made == nil) {
+		mesa.texture_destroy(storage);
+		return nil;
+	}
+	[made annibaleSetRotationStorage:storage];
+	return made;
+}
+
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
 {
 	char why[768] = { 0 };
@@ -763,6 +812,24 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 	shape.mip_levels = (unsigned)[d mipmapLevelCount];
 	shape.sample_count = (unsigned)[d sampleCount];
 	shape.usage = (unsigned)[d usage];
+	SEL rotationSelector = sel_registerName("rotation");
+	NSUInteger rotation = [d respondsToSelector:rotationSelector]
+	    ? ((NSUInteger (*)(id, SEL))objc_msgSend)(d, rotationSelector) : 0;
+	if (rotation != 0) {
+		SEL framebufferOnly = sel_registerName("framebufferOnly");
+		if (rotation != 3 || p != 0 || shape.pixel_format != MTLPixelFormatBGRA8Unorm ||
+		    shape.type != MTLTextureType2D || shape.depth != 1 || shape.array_length != 1 ||
+		    shape.mip_levels != 1 || shape.sample_count != 1 || d.width > UINT32_MAX ||
+		    d.height > UINT32_MAX || !(shape.usage & MTLTextureUsageRenderTarget) ||
+		    ![d respondsToSelector:framebufferOnly] ||
+		    !((BOOL (*)(id, SEL))objc_msgSend)(d, framebufferOnly) ||
+		    mesa.texture_rotate == NULL || mesa.texture_create == NULL) {
+			rw_print("unsupported rotated IOSurface descriptor: rotation %lu format %u\n",
+			    (unsigned long)rotation, shape.pixel_format);
+			return nil;
+		}
+		return [self newRotatedTextureWithShape:&shape iosurface:s];
+	}
 	if (shape.pixel_format == 500 || shape.pixel_format == 505)
 		return rw_combined_yuv(self, d, s, p, &shape);
 	if (shape.pixel_format == 540 || shape.pixel_format == 542 || shape.pixel_format == 543 ||

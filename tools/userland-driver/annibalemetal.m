@@ -962,7 +962,7 @@ struct gem_close { uint32_t handle, pad; };
 /* Every form of every draw method records through this one, indexed or not: the thirteen
  * lines that copy the encoder's state into the work item are the same either way, and two
  * copies of them are how one form ends up carrying state the other does not. */
-- (void)recordPassClear;
+- (void)recordPassClearBeforeEnding:(BOOL)ending;
 - (void)recordDraw:(NSUInteger)primitive
        vertexStart:(NSUInteger)start
 	     count:(NSUInteger)count
@@ -1017,6 +1017,7 @@ struct rw_g32_vattr_meta;
 @interface AnnibaleMetalTexture : _MTLResource {
 	AnnibaleMetalDevice *_owner;
 	struct rwa_texture *_texture;
+	struct rwa_texture *_rotationStorage;
 	struct rwa_texture_shape _shape;
 	CFTypeRef _iosurface;
 	NSUInteger _iosurfacePlane;
@@ -1034,6 +1035,8 @@ struct rw_g32_vattr_meta;
 	iosurface:(CFTypeRef)surface plane:(NSUInteger)plane;
 - (void)annibaleApplyDescriptorSwizzle:(id)descriptor;
 @property (readonly) struct rwa_texture *mesaTexture;
+@property (readonly) struct rwa_texture *annibaleRotationStorage;
+- (void)annibaleSetRotationStorage:(struct rwa_texture *)storage;
 /* The buffer a texture made by -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]
  * lies over: kept alive by the texture and answered by -buffer, as Metal does. */
 - (void)annibaleSetBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow;

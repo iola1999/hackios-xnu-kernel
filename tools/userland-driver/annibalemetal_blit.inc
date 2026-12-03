@@ -20,11 +20,17 @@ rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size)
 		snprintf(why, why_size, "AIR library lacks RGB2P render-pass support");
 		return -1;
 	}
+	if (work->copyKind == RW_COPY_ROTATION_LOAD || work->copyKind == RW_COPY_ROTATION_STORE) {
+		AnnibaleMetalTexture *texture = work->textures[0];
+		return mesa.texture_rotate([texture mesaTexture], [texture annibaleRotationStorage],
+		    work->copyKind == RW_COPY_ROTATION_LOAD, why, why_size);
+	}
 	if (work->copyKind == RW_COPY_CLEAR) {
-		struct rwa_texture *color[8] = { 0 };
+		struct rwa_texture *color[8] = { 0 }, *resolve[8] = { 0 };
 		id owner = work->depth;
 		for (unsigned i = 0; i < work->colorCount; i++) {
 			color[i] = [work->color[i] mesaTexture];
+			resolve[i] = [work->resolve[i] mesaTexture];
 			if (work->color[i]) owner = work->color[i];
 		}
 		struct rwa_texture *depth = [work->depth mesaTexture];
@@ -32,7 +38,7 @@ rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size)
 			snprintf(why, why_size, "clear depth attachment is not an AIR texture");
 			return -1;
 		}
-		struct rwa_draw pass = { .color = color, .color_count = work->colorCount,
+		struct rwa_draw pass = { .color = color, .color_count = work->colorCount, .resolve = resolve,
 			.clear_color = work->clears ? &work->clearColor[0][0] : NULL,
 			.discard = work->discards, .depth = depth,
 			.clear_depth = work->clearsDepth ? &work->clearDepth : NULL,
@@ -387,11 +393,7 @@ rw_record_resolve_blits(AnnibaleMetalCommandBuffer *cb, unsigned colorCount, id 
 {
 	for (unsigned i = 0; i < colorCount && i < 8; i++) {
 		id from = color[i], to = resolveTo[i];
-		if (from == nil || to == nil) {
-			[resolveTo[i] release];
-			resolveTo[i] = nil;
-			continue;
-		}
+		if (from == nil || to == nil) continue;
 		AnnibaleMetalWork *w = [[AnnibaleMetalWork alloc] init];
 		unsigned fw = (unsigned)MAX([(id<MTLTexture>)from width], 1ul);
 		unsigned fh = (unsigned)MAX([(id<MTLTexture>)from height], 1ul);
@@ -412,7 +414,5 @@ rw_record_resolve_blits(AnnibaleMetalCommandBuffer *cb, unsigned colorCount, id 
 		w->copySize[2] = 1;
 		[cb recordWork:w];
 		[w release];
-		[resolveTo[i] release];
-		resolveTo[i] = nil;
 	}
 }

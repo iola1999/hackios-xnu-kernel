@@ -1,5 +1,6 @@
 #ifndef AIR_METAL_COPY_H
 #define AIR_METAL_COPY_H
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -49,6 +50,11 @@ int rwa_texture_copy_nowait(struct rwa_texture *src, unsigned src_level, unsigne
                             const unsigned src_origin[3], struct rwa_texture *dst,
                             unsigned dst_level, unsigned dst_slice, const unsigned dst_origin[3],
                             const unsigned size[3], char *why, size_t why_size);
+
+/* Rotate single-level BGRA8 attachments between transposed dimensions on one context.
+ * Store maps logical (x, y) to storage (y, height - 1 - x). Load is its inverse. */
+int rwa_texture_rotate(struct rwa_texture *logical, struct rwa_texture *storage,
+                       bool load, char *why, size_t why_size);
 
 /* Downsamples level 0 into each level above it, for every layer. The blits are recorded on
  * the device's context in the order they are asked for, which is what makes the level 0

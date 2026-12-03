@@ -54,6 +54,33 @@ static void pending_release(void) {
     pthread_mutex_lock(&rwa_lock); reference(backend.screen, &backend.pending, NULL); pthread_mutex_unlock(&rwa_lock);
     for (unsigned i = 1; i <= submitted; i++) require(fences[i].refs == 0, "all submission fence references released");
 }
+static void rotation_failure(void) {
+    AnnibaleMetalCommandBuffer *buffer = make_buffer(NO); callbacks(buffer);
+    struct rwa_texture_shape shape = { .width = 2, .height = 3 };
+    struct rwa_texture *logical = calloc(1, sizeof(*logical));
+    struct rwa_texture *storage = calloc(1, sizeof(*storage));
+    texture_alive += 2;
+    AnnibaleMetalTexture *texture = [[AnnibaleMetalTexture alloc]
+        initWithAnnibaleDevice:owner texture:logical shape:&shape iosurface:NULL plane:0];
+    texture->_rotationStorage = storage;
+    fail_rotation = YES;
+    const unsigned kinds[] = {RW_COPY_ROTATION_LOAD, RW_COPY_ROTATION_STORE, RW_COPY_ROTATION_LOAD};
+    for (unsigned i = 0; i < 3; i++) {
+        AnnibaleMetalWork *work = [AnnibaleMetalWork new];
+        work->copyKind = kinds[i]; work->textureCount = 1; work->textures[0] = texture;
+        [buffer recordWork:work]; [work release];
+    }
+    [texture release];
+    commit_thread = pthread_self(); [buffer commit];
+    require(wait_count(&wait_entries, 1), "failed rotation still waits on earlier work");
+    require([[[buffer error] localizedDescription] containsString:@"rotation store refused"],
+            "rotation failure reaches command buffer error");
+    require(rw_work_stats[RW_WORK_COPY].count == 1, "work after failed rotation is not executed");
+    require(texture_alive == 2, "failed rotation images stay alive until completion");
+    resolve_fence(1, YES); drain(buffer);
+    require([buffer status] == RW_CB_ERROR, "failed rotation completes with error");
+    [buffer release]; pending_release();
+}
 static void asynchronous(BOOL fails, BOOL timeout, BOOL legacy) {
     if (legacy) mesa.fence_take = NULL;
     AnnibaleMetalCommandBuffer *buffer = make_buffer(fails); callbacks(buffer);
@@ -175,6 +202,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     else if (!strcmp(argv[1], "clear-timeout")) interleave(YES);
     else if (!strcmp(argv[1], "fallback-lock")) uncommitted_serialization();
     else if (!strcmp(argv[1], "resources")) resources();
+    else if (!strcmp(argv[1], "rotation-failure")) rotation_failure();
     else if (!strcmp(argv[1], "phase")) phase_reads();
     else require(NO, "known scenario");
     dispatch_sync(queue->handlerQueue, ^{});
