@@ -316,7 +316,7 @@ def main() -> None:
     end = qmi.index("const uint8_t *\nannibale_qmi_find_tlv", start)
     poll = UIM_INC.with_name("annibale_modem_poll.inc").read_text()
     query = poll[poll.index("static int\nmodem_uim_query_status"):poll.index("#define WDS_RESPONSE_SECONDS")]
-    apply = poll[poll.index("static void\nmodem_uim_apply_status"):poll.index("static uint16_t\nmodem_wds_receive")]
+    apply = poll[poll.index("static void\nmodem_uim_apply_status"):poll.index("static void\nmodem_wds_log_start_failure")]
     code = code.replace("__QMI_ENCODER__", put + "\n" + qmi[start:end]).replace("__UIM_QUERY__", query)
     code = code.replace("__UIM_APPLY__", apply)
     with tempfile.TemporaryDirectory() as td:

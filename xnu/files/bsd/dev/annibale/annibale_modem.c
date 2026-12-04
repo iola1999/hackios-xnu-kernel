@@ -828,7 +828,7 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		if ((size_t)7 + tlv_len == size) {
 			modem_wds_diag_receive(qmi_flags, txn_id, msg_id, tlvs, tlv_len);
 		}
-		uint16_t reply = modem_wds_receive(qmi_flags, txn_id, msg_id, tlvs, tlv_len);
+		uint16_t reply = modem_wds_receive(qmi_flags, txn_id, msg_id, tlvs, tlv_len, (size_t)7 + tlv_len == size);
 		if (reply != 0) {
 			uint32_t ip = 0, gw = 0, mask = 0, d1 = 0, d2 = 0, mtu = 1500;
 			bool stopped = reply == QMI_WDS_STOP_NET_IF;

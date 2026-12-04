@@ -41,7 +41,7 @@ static int modem_uim_query_status(void);
     + (ann / "annibale_modem_nas.inc").read_text()
     + section(poll, "static int\nmodem_uim_query_status(", "#define WDS_RESPONSE_SECONDS")
     + section(poll, "#define WDS_RESPONSE_SECONDS", "static void\nmodem_uim_change_endpoint(")
-    + section(poll, "static void\nmodem_uim_apply_status(", "static uint16_t\nmodem_wds_receive(")
+    + section(poll, "static void\nmodem_uim_apply_status(", "static void\nmodem_wds_log_start_failure(")
     + section(poll, "static void\nmodem_wds_poll(", "#endif")
     + section(modem, "/* One standalone diagnostic query", "static void\nmodem_qmi_rx_cb(")
     + rx

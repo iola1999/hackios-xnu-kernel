@@ -77,8 +77,55 @@ modem_uim_apply_status(enum modem_uim_rx_result result)
 	}
 }
 
+static void
+modem_wds_log_start_failure(uint16_t txn, const uint8_t *tlvs, uint16_t len, bool complete)
+{
+	int call_end = -1, verbose_type = -1, verbose_reason = 0;
+	bool have_result = false;
+	while (complete && len >= 3u) {
+		uint8_t tag = tlvs[0];
+		uint16_t size = tlvs[1] | ((uint16_t)tlvs[2] << 8);
+		const uint8_t *value = tlvs + 3;
+		if (size > len - 3u) {
+			break;
+		}
+		if (tag == 2u) {
+			if (have_result || size != 4u || value[0] != 1u || value[1] != 0u) {
+				break;
+			}
+			have_result = true;
+		} else if (tag == 0x10u) {
+			call_end = call_end == -1 && size == 2u ? value[0] | ((uint16_t)value[1] << 8) : -2;
+		} else if (tag == 0x11u) {
+			if (verbose_type == -1 && size == 4u) {
+				verbose_type = value[0] | ((uint16_t)value[1] << 8);
+				verbose_reason = (int16_t)(value[2] | ((uint16_t)value[3] << 8));
+			} else {
+				verbose_type = -2;
+			}
+		}
+		tlvs += 3u + size;
+		len -= 3u + size;
+	}
+	if (len != 0 || !have_result) {
+		call_end = verbose_type = -2;
+	}
+	char basic[10], verbose[16];
+	if (call_end >= 0) {
+		snprintf(basic, sizeof(basic), "%d", call_end);
+	}
+	if (verbose_type >= 0) {
+		snprintf(verbose, sizeof(verbose), "%d/%d", verbose_type, verbose_reason);
+	}
+	const struct qmi_svc_slot *wds = &qmi_slots[SLOT_WDS];
+	printf("annibale-modem: WDS Start reason node=%u port=%u txn=%u call_end=%s verbose=%s\n",
+	    wds->node, wds->port, txn, call_end >= 0 ? basic : call_end == -1 ? "absent" : "malformed",
+	    verbose_type >= 0 ? verbose : verbose_type == -1 ? "absent" : "malformed");
+}
+
 static uint16_t
-modem_wds_receive(uint8_t flags, uint16_t txn, uint16_t message, const uint8_t *tlvs, uint16_t size)
+modem_wds_receive(uint8_t flags, uint16_t txn, uint16_t message, const uint8_t *tlvs, uint16_t size,
+    bool complete)
 {
 	uint16_t result, error;
 	uint32_t handle = 0;
@@ -106,6 +153,9 @@ modem_wds_receive(uint8_t flags, uint16_t txn, uint16_t message, const uint8_t *
 		    qmi_slots[SLOT_WDS].node, qmi_slots[SLOT_WDS].port, txn, result, error);
 	} else if (result != 0) {
 		printf("annibale-modem: WDS response error msg=%#x txn=%u error=%u\n", message, txn, error);
+		if (message == QMI_WDS_START_NET_IF) {
+			modem_wds_log_start_failure(txn, tlvs, size, complete);
+		}
 	}
 	if (result != 0) {
 		if (message == QMI_WDS_START_NET_IF && modem_wds_route_clear()) {
