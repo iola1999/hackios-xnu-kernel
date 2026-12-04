@@ -262,12 +262,7 @@ modem_qmi_poll_services(void)
 		modem_qmi_send(SLOT_NAS, QMI_NAS_GET_SIG_INFO, NULL, 0);
 	}
 	modem_wds_poll();
-	if (qmi_slots[SLOT_WMS].online && !qmi_slots[SLOT_WMS].queried) {
-		static const uint8_t wms_tlvs[] = { 0x10, 0x01, 0x00, 0x01 };
-		if (modem_qmi_send(SLOT_WMS, QMI_WMS_EVENT_REPORT, wms_tlvs, sizeof(wms_tlvs)) == 0) {
-			qmi_slots[SLOT_WMS].queried = true;
-		}
-	}
+	modem_wms_poll_events();
 loc:
 	if (qmi_slots[SLOT_LOC].online && !qmi_slots[SLOT_LOC].queried) {
 		static const uint8_t loc_fields_tlvs[] = { 0x01, 0x02, 0x00, 0x21, 0x00 };

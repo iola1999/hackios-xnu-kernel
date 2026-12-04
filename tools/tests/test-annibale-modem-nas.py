@@ -108,7 +108,8 @@ static void lck_mtx_lock(bool *lock) { assert(!*lock); *lock = true; }
 static void lck_mtx_unlock(bool *lock) { assert(*lock); *lock = false; }
 static uint16_t modem_wms_next_txn(uint16_t txn) { (void)txn; assert(0); return 0; }
 static void modem_wms_track_send(uint16_t txn) { (void)txn; assert(0); }
-static void modem_wms_forget_sends(void) { assert(modem_lock); }
+static void modem_wms_poll_events(void) { assert(!qmi_slots[SLOT_WMS].online); }
+static void modem_wms_forget_endpoint(void) { assert(modem_lock); }
 static void modem_uim_change_endpoint(bool was_online)
 {
     (void)was_online;

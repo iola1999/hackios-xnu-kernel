@@ -7,6 +7,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 loader_fixture = Path(__file__).with_name("annibale-modem-loader.fixture.c").read_text()
+wms_fixture = Path(__file__).with_name("annibale-modem-loader-wms.fixture.c").read_text()
 ANNIBALE = ROOT / "xnu/files/bsd/dev/annibale"
 
 ipa_src = (ANNIBALE / "annibale_ipa.c").read_text().replace(
@@ -210,6 +211,7 @@ struct ipa_elf32_phdr {{ uint32_t type, offset, vaddr, paddr, filesz, memsz, fla
 #define UID_ROOT 0
 #define GID_WHEEL 0
 
+{wms_fixture}
 #define SCM_64                  (1ULL << 30)
 #define SCM_SIP                 (2ULL << 24)
 #define SCM_CALL(svc, cmd)      ((uint64_t)(svc) << 8 | (cmd))
@@ -907,8 +909,9 @@ static int annibale_qrtr_publish(struct annibale_qrtr_port *p, uint32_t svc, uin
 }}
 
 static bool fail_rmtfs_read;
+static uint64_t fail_rmtfs_at = UINT64_MAX;
 static int annibale_ufs_part_read(const char *part_name, uint64_t off, void *buf, uint64_t len) {{
-    if (fail_rmtfs_read) return EIO;
+    if (fail_rmtfs_read || off == fail_rmtfs_at) return EIO;
     if (strcmp(part_name, "modemst1") != 0 && strcmp(part_name, "modemst2") != 0 &&
         strcmp(part_name, "fsg") != 0 && strcmp(part_name, "fsc") != 0) return ENOENT;
     ufs_rd_calls++;
@@ -1020,13 +1023,16 @@ static void test_modem_qmi_services(void) {{
     tv = annibale_qmi_find_tlv(svc_last_resp + 7, svc_last_resp_len - 7, 0x10u, &tl);
     uint64_t rmt_pa = 0; assert(tv != NULL && tl == 8u); memcpy(&rmt_pa, tv, 8u); assert(rmt_pa == 0xcf200000ULL);
 
-    uint8_t iov[13] = {{ 1u }}; uint32_t iov_w[3] = {{ 2u, 0xcf201000u, 2u }};
+    uint8_t iov[13] = {{ 1u }}; uint32_t iov_w[3] = {{ 128u, 0xcf201000u, 2u }};
     memcpy(iov + 1, iov_w, 12u); tp = 0;
     svc_tlv_put_u32(tlvs, sizeof(tlvs), &tp, 0x01u, rmt_cid); svc_tlv_put_u8(tlvs, sizeof(tlvs), &tp, 0x02u, 0u);
     svc_tlv_put(tlvs, sizeof(tlvs), &tp, 0x03u, iov, sizeof(iov)); svc_tlv_put_u8(tlvs, sizeof(tlvs), &tp, 0x04u, 0u);
     rn = annibale_qmi_encode_msg(req, sizeof(req), 0x00u, 22u, QMI_RMTFS_RW_IOVEC, tlvs, (uint16_t)tp);
+    uint8_t read_req[sizeof(req)];
+    size_t read_len = rn;
+    memcpy(read_req, req, read_len);
     ufs_rd_calls = 0; svc_rmtfs_rx(NULL, 0u, 0x33u, req, rn);
-    assert(ufs_rd_calls > 0 && mock_rmtfs_shm[0x1000] == (uint8_t)((1024u ^ 0xa5u) & 0xffu));
+    assert(ufs_rd_calls > 0 && mock_rmtfs_shm[0x1000] == 0xa5u);
     assert(mpss_discovery[MPSS_DISCOVERY_RMTFS_UFS] == 2);
     fail_rmtfs_read = true;
     svc_rmtfs_rx(NULL, 0u, 0x33u, req, rn);
@@ -1043,6 +1049,16 @@ static void test_modem_qmi_services(void) {{
     svc_tlv_put_u32(tlvs, sizeof(tlvs), &tp, 0x01u, rmt_cid); svc_tlv_put_u8(tlvs, sizeof(tlvs), &tp, 0x02u, 1u);
     svc_tlv_put(tlvs, sizeof(tlvs), &tp, 0x03u, iov, sizeof(iov)); svc_tlv_put_u8(tlvs, sizeof(tlvs), &tp, 0x04u, 1u);
     rn = annibale_qmi_encode_msg(req, sizeof(req), 0x00u, 23u, QMI_RMTFS_RW_IOVEC, tlvs, (uint16_t)tp);
+    fail_rmtfs_at = 65536u;
+    svc_rmtfs_rx(NULL, 0u, 0x33u, req, rn);
+    assert(svc_qmi_read_result(svc_last_resp + 7, svc_last_resp_len - 7, &rmt_result, &rmt_error));
+    bool failed_write = rmt_result == 1 && rmt_error == 1;
+    fail_rmtfs_at = UINT64_MAX;
+    svc_rmtfs_rx(NULL, 0u, 0x33u, read_req, read_len);
+    assert(mock_rmtfs_shm[0x1000] == 0xa5u && "RMTFS must read original data after a failed preload");
+    assert(failed_write && !rmtfs_parts[0].shadow_loaded);
+    assert(rmtfs_callers[rmt_cid].wr_ops == 0);
+    assert(mpss_discovery[MPSS_DISCOVERY_RMTFS_SHADOW] == 0);
     svc_rmtfs_rx(NULL, 0u, 0x33u, req, rn);
     assert(rmtfs_parts[0].shadow != NULL && rmtfs_parts[0].shadow_loaded);
 
@@ -1057,8 +1073,8 @@ static void test_modem_qmi_services(void) {{
     rn = annibale_qmi_encode_msg(req, sizeof(req), 0x00u, 24u, QMI_RMTFS_RW_IOVEC, tlvs, (uint16_t)tp);
     svc_rmtfs_rx(NULL, 0u, 0x33u, req, rn);
     assert(mock_rmtfs_shm[0x3000] == 0x5c && mock_rmtfs_shm[0x3200] == (uint8_t)((1536u ^ 0xa5u) & 0xffu));
-    assert(mpss_discovery[MPSS_DISCOVERY_RMTFS_PRELOAD] == rmtfs_parts[0].max_bytes / RMTFS_SECTOR_SIZE);
-    assert(mpss_discovery[MPSS_DISCOVERY_RMTFS_PRELOAD_MISSING] == 0);
+    assert(mpss_discovery[MPSS_DISCOVERY_RMTFS_PRELOAD] == (rmtfs_parts[0].max_bytes + 65536u) / RMTFS_SECTOR_SIZE);
+    assert(mpss_discovery[MPSS_DISCOVERY_RMTFS_PRELOAD_MISSING] == (rmtfs_parts[0].max_bytes - 65536u) / RMTFS_SECTOR_SIZE);
     assert(mpss_discovery[MPSS_DISCOVERY_RMTFS_SHADOW] == 2);
 
     /* GET_DEV_ERROR + CLOSE + DMS/UIM/LOC decoder checks + clean free of shadow buffer for ASan/LSan. */

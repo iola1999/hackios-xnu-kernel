@@ -665,11 +665,16 @@ rmtfs_ensure_shadow(struct rmtfs_part_desc *p)
 		uint32_t chunk = (p->max_bytes - off > 65536u) ? 65536u : (p->max_bytes - off);
 		int err = annibale_ufs_part_read(p->ufs_part, off, p->shadow + off, chunk);
 		if (err != 0) {
+			bool absent_or_short = err == EINVAL || err == ENOENT;
 			annibale_mpss_discovery_add(MPSS_DISCOVERY_RMTFS_PRELOAD_MISSING,
 			    (p->max_bytes - off) / RMTFS_SECTOR_SIZE);
-			if (off == 0) {
+			if (off == 0 || !absent_or_short) {
 				printf("annibale-modem: rmtfs shadow preload %s failed (err=%d)\n", p->ufs_part, err);
 			}
+			if (!absent_or_short) {
+				return false;
+			}
+			bzero(p->shadow + off, p->max_bytes - off);
 			break;
 		}
 		annibale_mpss_discovery_add(MPSS_DISCOVERY_RMTFS_PRELOAD, chunk / RMTFS_SECTOR_SIZE);

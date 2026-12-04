@@ -389,9 +389,9 @@ modem_sync_sysctls(void)
 #include "annibale_modem_proxy.inc"
 #include "annibale_modem_boot.inc"
 #include "annibale_modem_discovery.inc"
+static int modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tlv_len);
 #include "annibale_modem_svc.inc"
 static bool modem_nas_trace_enabled(void);
-static int modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tlv_len);
 #include "annibale_modem_voice.inc"
 static int modem_uim_query_status(void);
 #include "annibale_modem_pin.inc"
@@ -977,12 +977,16 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 	}
 	if (slot_idx == SLOT_VOICE || slot_idx == SLOT_WMS) {
 		bool selected = qmi_slots[slot_idx].online && qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port;
+		if (slot_idx == SLOT_WMS && arrived && selected) {
+			lck_mtx_unlock(&modem_lock);
+			return;
+		}
 		if (arrived != selected) {
 			if (slot_idx == SLOT_VOICE) {
 				modem_status.call_state = 0;
 				modem_voice_call_id = -1;
 			} else {
-				modem_wms_forget_sends();
+				modem_wms_forget_endpoint();
 			}
 		}
 	}

@@ -62,7 +62,8 @@ static uint32_t ipa_ip, ipa_mask;
 static void modem_sync_sysctls(void) { assert(modem_lock == 1); sync_count++; }
 static void lck_mtx_lock(unsigned *lock) { assert(*lock == 0); *lock = 1; }
 static void lck_mtx_unlock(unsigned *lock) { assert(*lock == 1); *lock = 0; }
-static void modem_wms_forget_sends(void) { assert(0); }
+static void modem_wms_poll_events(void) { assert(!qmi_slots[SLOT_WMS].online); }
+static void modem_wms_forget_endpoint(void) { assert(0); }
 static uint32_t modem_nas_system_info_arg;
 static struct {
     unsigned role;

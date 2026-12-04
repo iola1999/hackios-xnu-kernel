@@ -26,8 +26,10 @@ device = section("annibale_modem_dev.inc", "static int\nmodem_dev_open(", "stati
 ssr = section("annibale_modem_ssr.inc", "static void\nmodem_ssr_forget_clients(", "static void\nmodem_ssr_handle_crash(")
 wds_refresh_decl = section("annibale_modem_uim.inc", "enum modem_wds_refresh {", "enum modem_uim_rx_result {")
 wds_request = section("annibale_modem_poll.inc", "static int\nmodem_wds_request(", "#endif")
+poll = section("annibale_modem_poll.inc", "static void\nmodem_qmi_poll_services(", "static int\nmodem_wds_request(")
+
 declarations = section("annibale_modem.c", "enum annibale_modem_state_enum {", "/* ---- Sysctls")
-ids = section("annibale_modem.c", "#define QMI_WMS_EVENT_REPORT", "#define QMI_UIM_EVENT_REG")
+ids = section("annibale_modem.c", "#define QMI_DMS_GET_OPERATING_MODE", "/* ---- Public ioctl")
 
 rx = section("annibale_modem.c", "static void\nmodem_qmi_rx_cb(", "static void\nmodem_qmi_server_cb(")
 rx = (rx[:rx.index("\tcase SLOT_UIM:")] + rx[rx.index("\tcase SLOT_VOICE:"):rx.index("\tcase SLOT_LOC:")]
@@ -53,9 +55,9 @@ static int modem_wds_route_start(uint32_t destination) { (void)destination; retu
 #include <sys/types.h>
 
 ''' + ids + declarations + wds_refresh_decl + r'''
-#define QMI_NAS_GET_SERVING_SYSTEM 0x24u
-#define QMI_DMS_GET_OPERATING_MODE 0x2du
-#define QMI_DMS_SET_OPERATING_MODE 0x2eu
+#define QMI_LOC_GET_SUPPORTED_MSGS 0x1eu
+#define QMI_LOC_GET_SUPPORTED_FIELDS 0x1fu
+#define QMI_LOC_INFORM_CLIENT_REV 0x20u
 #define QMI_LOC_START 0x22u
 #define QMI_LOC_STOP 0x23u
 enum { SLOT_VOICE, SLOT_WMS, SLOT_UIM, SLOT_NAS, SLOT_WDS, SLOT_LOC, SLOT_DMS, SLOT_COUNT, QRTR_NODE_MPSS = 0 };
@@ -64,8 +66,16 @@ static struct qmi_svc_slot qmi_slots[SLOT_COUNT];
 static struct annibale_modem_status modem_status;
 struct proc;
 static bool modem_lock;
+#define NSEC_PER_SEC 1000000000u
+static uint64_t now;
+static uint64_t mach_absolute_time(void) { return now; }
+static void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline)
+{
+    *deadline = now + (uint64_t)interval * scale;
+}
 static uint16_t modem_uim_status_txn, wds_pending_txn, nas_serving_txn;
 static uint32_t wds_pkt_handle, dms_retry_at_tick, modem_wds_manual_arg, modem_no_wds_arg, modem_bb_arg;
+static uint32_t modem_tick, loc_stop_tick;
 static uint16_t dms_pending_txn, dms_pending_message;
 static bool uim_requeried_online;
 static uint8_t dms_retry_count, rmtfs_callers[1];
@@ -110,11 +120,13 @@ static int modem_pin_verify(const struct annibale_modem_verify_pin *req)
 static void modem_nas_trace_ssr(void) { assert(0); }
 static void modem_observation_read(struct annibale_modem_observation *out) { (void)out; assert(0); }
 static unsigned polls;
-static void modem_qmi_poll_services(void)
+static void modem_wds_poll(void)
 {
     assert(modem_lock);
     polls++;
 }
+static int modem_uim_query_status(void) { assert(0); return EINVAL; }
+static int modem_qmi_send(unsigned, uint16_t, const void *, uint16_t);
 static unsigned effective_uid;
 static unsigned kauth_cred_get(void) { return effective_uid; }
 static int suser(unsigned uid, unsigned short *acflag)
@@ -169,6 +181,10 @@ static int qrtr_send(void *ctx, uint32_t node, uint32_t port, const void *data, 
     if (ctx == &qmi_slots[SLOT_WMS]) {
         assert(port == qmi_slots[SLOT_WMS].port && wire[0] == 0);
         sent_wms_txn = wire[1] | ((uint16_t)wire[2] << 8);
+        if (wire[3] == QMI_WMS_EVENT_REPORT) {
+            assert(size == 11 && wire[4] == 0 && wire[5] == 4 && wire[6] == 0);
+            assert(memcmp(wire + 7, (uint8_t[]){0x10, 1, 0, 1}, 4) == 0);
+        }
         if (wire[3] == QMI_WMS_RAW_SEND) {
             assert(size >= 7 + sizeof(sent_wms));
             sent_wms_size = size - 7;
@@ -178,7 +194,14 @@ static int qrtr_send(void *ctx, uint32_t node, uint32_t port, const void *data, 
     return send_status;
 }
 static const struct { int (*send)(void *, uint32_t, uint32_t, const void *, size_t); } annibale_qrtr = { qrtr_send };
-''' + codecs + encoder + result + handlers + send + actions + rx + server + ssr + wds_request + device + r'''
+''' + codecs + encoder + result + handlers + send + actions + rx + server + ssr + poll + wds_request + device + r'''
+static void poll_wms(void)
+{
+    lck_mtx_lock(&modem_lock);
+    modem_qmi_poll_services();
+    lck_mtx_unlock(&modem_lock);
+}
+
 static void voice_wms_rx(unsigned slot, unsigned port, uint8_t flags, uint16_t msg,
                          const uint8_t *tlv, uint16_t len) {
     uint8_t frame[32];
@@ -430,6 +453,7 @@ static void test_raw_send_transactions(void)
 
 static void test_control_permissions(void)
 {
+    polls = 0;
     const unsigned before = submissions;
     const u_long controls[] = {ANNIBALE_MODEM_IOC_POLL, ANNIBALE_MODEM_IOC_DATA_CALL,
         ANNIBALE_MODEM_IOC_VOICE_CMD, ANNIBALE_MODEM_IOC_SMS_SEND, ANNIBALE_MODEM_IOC_ROUTE_TEST_START};
@@ -471,6 +495,148 @@ static void test_control_permissions(void)
     assert(polls == 3 && wds_data_wanted);
 }
 
+
+
+static void wms_event_response(uint32_t port, uint16_t txn, const uint8_t *tlvs, uint16_t len)
+{
+    uint8_t frame[32];
+    size_t n = annibale_qmi_encode_msg(frame, sizeof(frame), 2, txn, QMI_WMS_EVENT_REPORT, tlvs, len);
+    assert(n != 0);
+    modem_qmi_rx_cb((void *)(uintptr_t)SLOT_WMS, 0, port, frame, n);
+}
+
+static void announce_wms(bool arrived, uint32_t port)
+{
+    modem_qmi_server_cb((void *)(uintptr_t)SLOT_WMS, arrived, 5, 1, 0, 0, port);
+}
+
+static void test_wms_registration(void)
+{
+    static const uint8_t success[] = {2, 4, 0, 0, 0, 0, 0};
+    static const uint8_t not_ready[] = {2, 4, 0, 1, 0, 52, 0};
+    static const uint8_t invalid_argument[] = {2, 4, 0, 1, 0, 48, 0};
+    static const uint8_t contradictory[] = {2, 4, 0, 0, 0, 52, 0};
+    static const uint8_t duplicate_result[] = {2, 4, 0, 0, 0, 0, 0, 2, 4, 0, 0, 0, 0, 0};
+    static const uint8_t bad_tail[] = {2, 4, 0, 0, 0, 0, 0, 0x10, 2, 0, 0};
+    const uint32_t baseline_rx = modem_status.sms_received, baseline_tx = modem_status.sms_sent;
+    struct qmi_svc_slot *wms = &qmi_slots[SLOT_WMS];
+    wms->qrtr_port = wms;
+    announce_wms(true, 62);
+    unsigned before = submissions;
+    modem_bb_arg = 1;
+    poll_wms();
+    assert(submissions == before && !wms->queried);
+    modem_bb_arg = 0;
+    poll_wms();
+    uint16_t first = sent_wms_txn;
+    assert(submissions == before + 1 && first != 0 && !wms->queried);
+    assert(modem_wms_next_txn((uint16_t)(first - 1u)) != first);
+    announce_wms(true, 62);
+    poll_wms();
+    assert(submissions == before + 1);
+    wms_event_response(62, first, contradictory, sizeof(contradictory));
+    wms_event_response(62, first, duplicate_result, sizeof(duplicate_result));
+    wms_event_response(62, first, bad_tail, sizeof(bad_tail));
+    wms_event_response(62, first, success, sizeof(success) - 1);
+    wms_event_response(63, first, success, sizeof(success));
+    wms_event_response(62, (uint16_t)(first + 1), success, sizeof(success));
+    assert(wms_event_txn == first && !wms->queried);
+
+    wms_event_response(62, first, not_ready, sizeof(not_ready));
+    assert(wms_event_txn == 0 && !wms->queried);
+    wms_event_response(62, first, success, sizeof(success));
+    poll_wms();
+    assert(submissions == before + 1 && !wms->queried);
+    now = wms_event_deadline;
+    poll_wms();
+    uint16_t second = sent_wms_txn;
+    assert(submissions == before + 2 && second != first);
+    wms_event_response(62, first, success, sizeof(success));
+    assert(wms_event_txn == second && !wms->queried);
+    wms_event_response(62, second, success, sizeof(success));
+    announce_wms(true, 62);
+    poll_wms();
+    assert(wms->queried && submissions == before + 2);
+
+    announce_wms(true, 63);
+    poll_wms();
+    uint16_t replacement = sent_wms_txn;
+    assert(replacement != second && !wms->queried);
+    wms_event_response(62, replacement, success, sizeof(success));
+    assert(!wms->queried);
+    announce_wms(false, 63);
+    announce_wms(true, 63);
+    poll_wms();
+    wms_event_response(63, replacement, success, sizeof(success));
+    assert(!wms->queried && sent_wms_txn != replacement);
+    wms_event_response(63, sent_wms_txn, invalid_argument, sizeof(invalid_argument));
+    announce_wms(true, 63);
+    before = submissions;
+    now += UINT64_C(100) * NSEC_PER_SEC;
+    poll_wms();
+    assert(submissions == before && !wms->queried);
+
+    announce_wms(true, 64);
+    send_status = EAGAIN;
+    poll_wms();
+    assert(submissions == before + 1 && wms_event_txn == 0);
+    poll_wms();
+    assert(submissions == before + 1);
+    send_status = 0;
+    now = wms_event_deadline;
+    poll_wms();
+    uint16_t expired = sent_wms_txn;
+    assert(submissions == before + 2 && wms_event_txn == expired);
+    now = wms_event_deadline;
+    wms_event_response(64, expired, success, sizeof(success));
+    assert(!wms->queried);
+    poll_wms();
+    assert(submissions == before + 3 && wms_event_txn != expired);
+    now = wms_event_deadline;
+    poll_wms();
+    poll_wms();
+    assert(submissions == before + 3 && wms_event_txn == 0 && !wms->queried);
+    assert(modem_status.sms_received == baseline_rx && modem_status.sms_sent == baseline_tx);
+
+    modem_ssr_forget_clients();
+    poll_wms();
+    assert(submissions == before + 4 && !wms->queried);
+    wms_event_response(64, sent_wms_txn, success, sizeof(success));
+    assert(wms->queried);
+    fprintf(stderr, "WMS registration lifecycle passed\n");
+}
+
+static void test_wms_registration_with_raw_send(void)
+{
+    struct qmi_svc_slot *wms = &qmi_slots[SLOT_WMS];
+    const uint32_t before = modem_status.sms_sent;
+    announce_wms(true, 65);
+    effective_uid = 0;
+
+    wms->next_txn = UINT16_MAX;
+    const uint16_t raw_first = send_sms(0);
+    assert(raw_first == 1);
+    wms->next_txn = UINT16_MAX;
+    poll_wms();
+    const uint16_t registration = sent_wms_txn;
+    assert(registration == 2 && wms_event_txn == registration && !wms->queried);
+    wms->next_txn = UINT16_MAX;
+    const uint16_t raw_second = send_sms(0);
+    assert(raw_second == 3);
+
+    wms_reply(65, registration, QMI_WMS_RAW_SEND, 2, 0);
+    wms_reply(65, raw_first, QMI_WMS_EVENT_REPORT, 2, 0);
+    assert(modem_status.sms_sent == before && !wms->queried && wms_event_txn == registration);
+    wms_reply(65, raw_second, QMI_WMS_RAW_SEND, 2, 0);
+    wms_reply(65, registration, QMI_WMS_EVENT_REPORT, 2, 0);
+    assert(wms->queried && modem_status.sms_sent == before + 1 &&
+        modem_wms_has_pending_send(raw_first) && !modem_wms_has_pending_send(raw_second));
+    wms_reply(65, raw_first, QMI_WMS_RAW_SEND, 2, 14);
+    wms_reply(65, raw_first, QMI_WMS_RAW_SEND, 2, 0);
+    assert(modem_status.sms_sent == before + 1 && !modem_wms_has_pending_send(raw_first));
+    fprintf(stderr, "WMS registration and concurrent Raw Send across transaction wrap passed\n");
+}
+
 int main(void)
 {
     const uint8_t success[] = { 2, 4, 0, 0, 0, 0, 0 };
@@ -510,6 +676,8 @@ int main(void)
     test_voice_text_targets();
     test_voice_wms_lifecycle();
     test_raw_send_transactions();
+    test_wms_registration();
+    test_wms_registration_with_raw_send();
     test_control_permissions();
     return 0;
 }
