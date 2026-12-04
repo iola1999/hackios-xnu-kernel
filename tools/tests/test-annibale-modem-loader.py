@@ -9,7 +9,8 @@ ROOT = Path(__file__).resolve().parents[2]
 loader_fixture = Path(__file__).with_name("annibale-modem-loader.fixture.c").read_text()
 ANNIBALE = ROOT / "xnu/files/bsd/dev/annibale"
 
-ipa_src = (ANNIBALE / "annibale_ipa.c").read_text()
+ipa_src = (ANNIBALE / "annibale_ipa.c").read_text().replace(
+    '#include "annibale_ipa_mdt.inc"\n', (ANNIBALE / "annibale_ipa_mdt.inc").read_text())
 adsp_fw_src = (ANNIBALE / "annibale_adsp_fw.inc").read_text()
 boot_inc = (ANNIBALE / "annibale_modem_boot.inc").read_text()
 svc_inc = (ANNIBALE / "annibale_modem_svc.inc").read_text()

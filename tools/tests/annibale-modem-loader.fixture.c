@@ -193,11 +193,11 @@ int main(void) {
     assert(annibale_load_mdt_image("modem", 4, 0, 0x9b080000ULL, 0x10000ULL, &used_pas));
     assert(used_pas == 4);
     assert(mem_setup_before_map == 1 && map_calls >= 1 && map_calls == unmap_calls);
-    assert(last_setup_size == 0x10000ULL);
+    assert(last_setup_size == 0x5000ULL);
     assert(cacheclean_calls >= 64); /* 64B dc civac across whole page */
     assert(smc_count == 2);
     assert(strcmp(smc_seq[0], "INIT:4:0x82") == 0);
-    assert(strcmp(smc_seq[1], "SETUP:4:0x10000") == 0);
+    assert(strcmp(smc_seq[1], "SETUP:4:0x5000") == 0);
     assert(memcmp(mock_carveout + 0, b02, sizeof(b02)) == 0);
     for (size_t z = sizeof(b02); z < 0x1000; z++) assert(mock_carveout[z] == 0);
     assert(memcmp(mock_carveout + 0x2000, b03, sizeof(b03)) == 0);

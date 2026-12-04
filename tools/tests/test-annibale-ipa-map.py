@@ -4,6 +4,7 @@
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -42,7 +43,7 @@ helpers_src = "\n\n".join([
     extract_c_function(ipa_src, "ipa_carveout_zero("),
     extract_c_function(ipa_src, "ipa_carveout_read32("),
     extract_c_function(ipa_src, "annibale_read_fw_file("),
-    extract_c_function(ipa_src, "annibale_load_mdt_image("),
+    extract_c_function(IPA_C.with_name("annibale_ipa_mdt.inc").read_text(), "annibale_load_mdt_image("),
 ])
 
 harness = f'''
@@ -76,7 +77,7 @@ struct ipa_elf32_phdr {{
 #define MOCK_REGION_REPORTED 0x0f600000ULL
 
 static uint64_t mock_base = MPSS_TEST_BASE;
-static struct {{ uint64_t pas, phys, size; unsigned calls; }} mock_setup;
+static struct {{ uint64_t pas, phys, size; unsigned calls; bool reject; }} mock_setup;
 
 static uint8_t *mock_carveout;
 static uint8_t mock_hdr[IPA_TZ_HDR_SLOTS][IPA_TZ_HDR_SLOT_SZ];
@@ -123,7 +124,7 @@ static int64_t annibale_tz_smc(uint64_t fn, uint64_t ai, uint64_t a0, uint64_t a
     mock_setup.size = a2;
     mock_setup.calls++;
     *res1_out = 0;
-    return 0;
+    return mock_setup.reject ? -2 : 0;
 }}
 
 static vm_offset_t ml_io_map_unmappable(vm_offset_t pa, vm_size_t sz, unsigned int fl) {{
@@ -222,6 +223,7 @@ static void reset_env(void) {{
     memset(mock_carveout, 0x5a, MOCK_CAP);
     mock_file_count = 0;
     mock_setup.calls = 0;
+    mock_setup.reject = false;
     pas_init_calls = 0;
     map_open = false;
     map_calls = 0;
@@ -292,7 +294,83 @@ static void test_k90_gsi_image(void) {{
     for (size_t i = 0x9000; i < 0xc000; i++) assert(gsi[i] == 0x5a);
 }}
 
-int main(void) {{
+static void test_relocation_setup(const char *prefix, uint32_t pas, uint64_t phys, uint64_t region,
+    const uint8_t *mdt, uint32_t size, uint64_t expected)
+{{
+    uint32_t used_pas = 0;
+
+    reset_env();
+    snprintf(mock_files[0].name, sizeof(mock_files[0].name), "%s.mdt", prefix);
+    mock_files[0].data = mdt;
+    mock_files[0].size = size;
+    mock_files[0].is_override = false;
+    mock_file_count = 1;
+    assert(!annibale_load_mdt_image(prefix, pas, 0, phys, expected - 1, &used_pas));
+    assert(pas_init_calls == 0 && mock_setup.calls == 0 && map_calls == 0);
+    assert(used_pas == 0);
+
+    /* Capture the actual MEM_SETUP arguments before any segment mapping. */
+    mock_setup.reject = true;
+    assert(!annibale_load_mdt_image(prefix, pas, 0, phys, region, &used_pas));
+    assert(pas_init_calls == 1 && mock_setup.calls == 1 && map_calls == 0);
+    assert(used_pas == pas && mock_setup.pas == pas && mock_setup.phys == phys);
+    assert(mock_setup.size == expected);
+}}
+
+static void test_unaligned_relocation_padding(void) {{
+    const uint32_t setup_size = 0xeddu;
+    const uint8_t segment[32] = {{ 0x12, 0x34, 0x56, 0x78 }};
+    struct ipa_elf32_phdr phs[2] = {{
+        {{ .type = 1, .paddr = 0x123u, .filesz = sizeof(segment), .memsz = 0x100u, .flags = 1u << 27 }},
+        {{ .type = 1, .memsz = 0x8000u, .flags = 2u << 24 }},
+    }};
+    uint8_t mdt[52 + sizeof(phs)];
+    uint32_t used_pas = 0;
+
+    mock_base = 0x8ba00000u;
+    reset_env();
+    build_elf(mdt, 52, phs, 2);
+    mock_files[0] = (struct mock_file){{ "modem.mdt", mdt, sizeof(mdt), false }};
+    mock_files[1] = (struct mock_file){{ "modem.b00", segment, sizeof(segment), false }};
+    mock_file_count = 2;
+
+    assert(annibale_load_mdt_image("modem", 4, 0, mock_base, 0x4000u, &used_pas));
+    assert(pas_init_calls == 1 && mock_setup.calls == 1 && used_pas == 4);
+    assert(mock_setup.phys == mock_base && mock_setup.size == setup_size);
+    assert(map_calls != 0 && map_calls == unmap_calls && !map_open);
+    assert(memcmp(mock_carveout, segment, sizeof(segment)) == 0);
+    for (uint32_t offset = sizeof(segment); offset < setup_size; offset++) {{
+        assert(mock_carveout[offset] == 0);
+    }}
+    for (uint32_t offset = setup_size; offset < 0x4000u; offset++) {{
+        assert(mock_carveout[offset] == 0x5a);
+    }}
+    phs[0].paddr = 0xfffu;
+    phs[0].filesz = phs[0].memsz = 1;
+    build_elf(mdt, 52, phs, 2);
+    reset_env();
+    mock_files[0] = (struct mock_file){{ "modem.mdt", mdt, sizeof(mdt), false }};
+    mock_files[1] = (struct mock_file){{ "modem.b00", segment, 1, false }};
+    mock_file_count = 2;
+    assert(annibale_load_mdt_image("modem", 4, 0, mock_base, 0x4000u, &used_pas));
+    assert(mock_setup.size == 1 && map_calls == 1 && unmap_calls == 1);
+    assert(mock_carveout[0] == segment[0] && mock_carveout[1] == 0x5a);
+    puts("PASS: unaligned relocated MDT copy, padding, and diagnostic reads stay within the PAS window");
+}}
+
+static void test_k90_modem_mdt(const char *path, const char *prefix, uint32_t pas,
+    uint64_t phys, uint64_t region, uint32_t size, uint64_t expected)
+{{
+    FILE *file = fopen(path, "rb");
+    uint8_t *mdt = malloc(size);
+    assert(file != NULL && mdt != NULL);
+    assert(fread(mdt, 1, size, file) == size && fgetc(file) == EOF && !ferror(file));
+    assert(fclose(file) == 0);
+    test_relocation_setup(prefix, pas, phys, region, mdt, size, expected);
+    free(mdt);
+}}
+
+int main(int argc, char **argv) {{
     mock_carveout = calloc(1, MOCK_CAP);
     assert(mock_carveout != NULL);
 
@@ -331,6 +409,8 @@ int main(void) {{
     uint32_t used_pas = 99;
     assert(annibale_load_mdt_image("modem", 4, 0, mock_base, MOCK_REGION_REPORTED, &used_pas));
     assert(used_pas == 4);
+    assert(pas_init_calls == 1 && mock_setup.calls == 1 && mock_setup.phys == mock_base);
+    assert(mock_setup.size == MOCK_REGION_REPORTED);
     assert(!map_open && map_calls == unmap_calls && map_calls >= 6);
     assert(max_map_sz <= IPA_CARVEOUT_MAP_CHUNK + PAGE_SIZE);
     assert(memcmp(mock_carveout, b00, phs1[0].filesz) == 0);
@@ -355,6 +435,24 @@ int main(void) {{
     free(b01);
     free(b02);
     test_k90_gsi_image();
+
+    /* Absolute ELF end 0x1123 rounds to 0x2000, then subtract the base 0x123. */
+    struct ipa_elf32_phdr unaligned[2] = {{
+        {{ .type = 1, .paddr = 0x123u, .memsz = 0x1000u, .flags = 1u << 27 }},
+        {{ .type = 1, .memsz = 0x8000u, .flags = 2u << 24 }},
+    }};
+    uint8_t unaligned_mdt[52 + sizeof(unaligned)];
+    build_elf(unaligned_mdt, 52, unaligned, 2);
+    test_relocation_setup("modem", 4, 0x8ba00000u, 0x1eddu, unaligned_mdt, sizeof(unaligned_mdt), 0x1eddu);
+
+    test_unaligned_relocation_padding();
+
+    assert(argc == 1 || argc == 3);
+    if (argc == 3) {{
+        test_k90_modem_mdt(argv[1], "modem", 4, 0x8ba00000u, 0xf600000u, 9016, 0xe400000u);
+        test_k90_modem_mdt(argv[2], "modem_dtb", 38, 0x9b000000u, 0x80000u, 5396, 0x1c000u);
+        puts("PASS: OS3.0.303.0 K90 PAS4 and PAS38 MDT setup arguments");
+    }}
     free(mock_carveout);
     printf("PASS: annibale_ipa chunked page-aligned carveout map tests (ASan+UBSan)\\n");
     return 0;
@@ -370,4 +468,4 @@ with tempfile.TemporaryDirectory() as tmp:
         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
         str(src), "-o", str(exe),
     ], check=True)
-    subprocess.run([str(exe)], check=True)
+    subprocess.run([str(exe), *sys.argv[1:]], check=True)
