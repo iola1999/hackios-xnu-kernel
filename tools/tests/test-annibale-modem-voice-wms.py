@@ -15,7 +15,7 @@ def section(file, start, end):
 
 codecs = section("annibale_qmi.c", "static inline uint16_t get_16(", "static inline uint32_t get_32(") + section(
     "annibale_qmi.c", "const uint8_t *\nannibale_qmi_find_tlv(", "bool\nannibale_qmi_check_result(")
-result = section("annibale_modem_svc.inc", "static bool\nsvc_qmi_read_result(", "static void\nmodem_dms_handle_rx(")
+result = section("annibale_modem_svc.inc", "static bool\nsvc_qmi_read_result(", "static bool\nmodem_dms_handle_rx(")
 handlers = (ANN / "annibale_modem_wms.inc").read_text() + section(
     "annibale_modem_svc.inc", "static void\nmodem_voice_handle_rx(", "static void\nmodem_loc_handle_rx(")
 actions = section("annibale_modem.c", "static int\nmodem_voice_action(", "/* ---- Background bringup")
@@ -51,9 +51,11 @@ static int modem_wds_route_start(uint32_t destination) { (void)destination; retu
 
 ''' + ids + declarations + wds_refresh_decl + r'''
 #define QMI_NAS_GET_SERVING_SYSTEM 0x24u
+#define QMI_DMS_GET_OPERATING_MODE 0x2du
+#define QMI_DMS_SET_OPERATING_MODE 0x2eu
 #define QMI_LOC_START 0x22u
 #define QMI_LOC_STOP 0x23u
-enum { SLOT_VOICE, SLOT_WMS, SLOT_UIM, SLOT_NAS, SLOT_WDS, SLOT_LOC, SLOT_COUNT, QRTR_NODE_MPSS = 0 };
+enum { SLOT_VOICE, SLOT_WMS, SLOT_UIM, SLOT_NAS, SLOT_WDS, SLOT_LOC, SLOT_DMS, SLOT_COUNT, QRTR_NODE_MPSS = 0 };
 struct qmi_svc_slot { uint32_t node, port; bool online, queried; uint16_t next_txn; void *qrtr_port; };
 static struct qmi_svc_slot qmi_slots[SLOT_COUNT];
 static struct annibale_modem_status modem_status;
@@ -61,6 +63,8 @@ struct proc;
 static bool modem_lock;
 static uint16_t modem_uim_status_txn, wds_pending_txn, nas_serving_txn;
 static uint32_t wds_pkt_handle, dms_retry_at_tick, modem_wds_manual_arg, modem_no_wds_arg, modem_bb_arg;
+static uint16_t dms_pending_txn, dms_pending_message;
+static bool uim_requeried_online;
 static uint8_t dms_retry_count, rmtfs_callers[1];
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
 static bool wds_data_wanted;

@@ -945,47 +945,70 @@ svc_qmi_read_result(const uint8_t *tlvs, uint16_t tlv_len, uint16_t *res_out, ui
 	return true;
 }
 
-static void
+static bool
 modem_dms_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len,
     uint8_t *mode_out, bool *want_online_out, bool *requery_out)
 {
-	uint16_t res = 0, err = 0;
-
-	if (qmi_flags != 0x02u) {
-		return;
+	bool get = msg_id == 0x002du; /* QMI_DMS_GET_OPERATING_MODE */
+	if (qmi_flags != 0x02u || (!get && msg_id != 0x002eu /* QMI_DMS_SET_OPERATING_MODE */)) {
+		return false;
 	}
-	if (msg_id == 0x002du /* QMI_DMS_GET_OPERATING_MODE */) {
-		uint16_t l_mode = 0, l_reason = 0, l_hw = 0;
-		const uint8_t *v_mode = annibale_qmi_find_tlv(tlvs, tlv_len, 0x01u, &l_mode);
-		const uint8_t *v_reason = annibale_qmi_find_tlv(tlvs, tlv_len, 0x10u, &l_reason);
-		const uint8_t *v_hw = annibale_qmi_find_tlv(tlvs, tlv_len, 0x11u, &l_hw);
-		uint16_t reason = 0;
-		uint8_t hw = 0;
 
-		if (v_mode == NULL || l_mode < 1u) {
-			if (svc_qmi_read_result(tlvs, tlv_len, &res, &err)) {
-				printf("annibale-modem: QMI DMS GET_OPERATING_MODE failed res=%u err=%u\n", res, err);
+	const uint8_t *result = NULL, *mode = NULL;
+	const uint8_t *p = tlvs;
+	uint16_t remaining = tlv_len;
+	while (remaining >= 3u) {
+		uint16_t size = p[1] | ((uint16_t)p[2] << 8);
+		if (size > remaining - 3u) {
+			return false;
+		}
+		if (p[0] == 2u) {
+			if (result != NULL || size != 4u) {
+				return false;
 			}
-			return;
+			result = p + 3;
+		} else if (get && p[0] == 1u) {
+			if (mode != NULL || size != 1u) {
+				return false;
+			}
+			mode = p + 3;
 		}
-		if (v_reason != NULL && l_reason >= 2u) {
-			reason = (uint16_t)(v_reason[0] | ((uint16_t)v_reason[1] << 8));
-		}
-		if (v_hw != NULL && l_hw >= 1u) {
-			hw = v_hw[0];
-		}
-		printf("annibale-modem: QMI DMS operating_mode=%u offline_reason=%#x hw_restr=%u (device_serial=***)\n",
-		    v_mode[0], reason, hw);
-		modem_loc_diag.dms_mode = v_mode[0];
-		*mode_out = v_mode[0];
-		*want_online_out = (v_mode[0] != 0u);
-	} else if (msg_id == 0x002eu /* QMI_DMS_SET_OPERATING_MODE */) {
-		if (svc_qmi_read_result(tlvs, tlv_len, &res, &err)) {
-			modem_loc_diag.dms_err = err;
-			printf("annibale-modem: QMI DMS SET_OPERATING_MODE result=%u err=%u\n", res, err);
-			*requery_out = true;
-		}
+		remaining -= 3u + size;
+		p += 3u + size;
 	}
+	if (remaining != 0 || result == NULL) {
+		return false;
+	}
+	uint16_t res = result[0] | ((uint16_t)result[1] << 8);
+	uint16_t err = result[2] | ((uint16_t)result[3] << 8);
+	if (res > 1u || (res == 0 && err != 0)) {
+		return false;
+	}
+	if (!get) {
+		modem_loc_diag.dms_err = err;
+		printf("annibale-modem: QMI DMS SET_OPERATING_MODE result=%u err=%u\n", res, err);
+		*requery_out = true;
+		return true;
+	}
+	if (res != 0) {
+		printf("annibale-modem: QMI DMS GET_OPERATING_MODE failed res=%u err=%u\n", res, err);
+		return true;
+	}
+	if (mode == NULL) {
+		return false;
+	}
+
+	uint16_t l_reason = 0, l_hw = 0;
+	const uint8_t *v_reason = annibale_qmi_find_tlv(tlvs, tlv_len, 0x10u, &l_reason);
+	const uint8_t *v_hw = annibale_qmi_find_tlv(tlvs, tlv_len, 0x11u, &l_hw);
+	uint16_t reason = l_reason >= 2u ? v_reason[0] | ((uint16_t)v_reason[1] << 8) : 0;
+	uint8_t hw = l_hw >= 1u ? v_hw[0] : 0;
+	printf("annibale-modem: QMI DMS operating_mode=%u offline_reason=%#x hw_restr=%u (device_serial=***)\n",
+	    mode[0], reason, hw);
+	modem_loc_diag.dms_mode = mode[0];
+	*mode_out = mode[0];
+	*want_online_out = mode[0] != 0;
+	return true;
 }
 
 #include "annibale_modem_uim.inc"

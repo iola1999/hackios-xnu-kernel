@@ -333,6 +333,8 @@ static bool wds_data_wanted = true;
 static uint32_t modem_wds_manual_arg;
 static uint8_t dms_retry_count;
 static uint32_t modem_tick, dms_retry_at_tick, loc_stop_tick;
+static uint16_t dms_pending_txn, dms_pending_message;
+static bool uim_requeried_online;
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
 static const uint8_t loc_start_tlvs[] = { 0x01, 0x01, 0x00, 0x01, 0x10, 0x04, 0x00, 0x01, 0, 0, 0,
     0x12, 0x04, 0x00, 0x01, 0, 0, 0, 0x13, 0x04, 0x00, 0xe8, 0x03, 0, 0 };
@@ -781,11 +783,18 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		break;
 	}
 	case SLOT_DMS: {
-		static bool uim_requeried_online;
-		uint8_t mode = 0;
+		const struct qmi_svc_slot *dms = &qmi_slots[SLOT_DMS];
+		if (!dms->online || from_node != dms->node || from_port != dms->port || (size_t)7 + tlv_len != size ||
+		    txn_id == 0 || txn_id != dms_pending_txn || msg_id != dms_pending_message) {
+			break;
+		}
+		uint8_t mode = 0xffu;
 		bool want_online = false, requery = false;
-		modem_dms_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &mode, &want_online, &requery);
-		if (msg_id == QMI_DMS_GET_OPERATING_MODE && !want_online && mode == 0 &&
+		if (!modem_dms_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &mode, &want_online, &requery)) {
+			break;
+		}
+		dms_pending_txn = 0;
+		if (mode == 0 && from_node == QRTR_NODE_MPSS && modem_bb_arg == 0 &&
 		    !uim_requeried_online && qmi_slots[SLOT_UIM].online) {
 			uim_requeried_online = true;
 			qmi_slots[SLOT_UIM].queried = false;
@@ -910,6 +919,16 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 			modem_nas_forget_endpoint();
 		}
 	}
+	if (slot_idx == SLOT_DMS) {
+		bool selected = qmi_slots[SLOT_DMS].online && qmi_slots[SLOT_DMS].node == node &&
+		    qmi_slots[SLOT_DMS].port == port;
+		if (arrived != selected) {
+			dms_pending_txn = 0;
+			dms_retry_count = 0;
+			dms_retry_at_tick = 0;
+			uim_requeried_online = false;
+		}
+	}
 	if (slot_idx == SLOT_UIM) {
 		bool selected = qmi_slots[slot_idx].online && qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port;
 		if (arrived || qmi_slots[slot_idx].port == port) {
@@ -917,6 +936,7 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 		}
 		if ((arrived && !selected) || (!arrived && selected)) {
 			modem_uim_config_txn = 0;
+			uim_requeried_online = false;
 			modem_pin_invalidate(true);
 			modem_uim_change_endpoint(qmi_slots[slot_idx].online);
 		}

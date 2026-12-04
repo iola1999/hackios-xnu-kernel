@@ -989,6 +989,7 @@ static void test_modem_qmi_services(void) {{
         uint8_t mode = 0xffu;
         bool want_online = false, requery = false;
         tp = 0;
+        svc_tlv_put_result(tlvs, sizeof(tlvs), &tp, 0, 0);
         svc_tlv_put_u8(tlvs, sizeof(tlvs), &tp, 0x01u, 3u);
         svc_tlv_put_u16(tlvs, sizeof(tlvs), &tp, 0x10u, 0x0042u);
         svc_tlv_put_u8(tlvs, sizeof(tlvs), &tp, 0x11u, 1u);

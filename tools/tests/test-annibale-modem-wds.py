@@ -19,7 +19,7 @@ wds_case = modem[wds_start:modem.index("\tcase SLOT_VOICE:", wds_start)]
 server_cb = modem[modem.index("static void\nmodem_qmi_server_cb("):modem.index("static void\nmodem_open_qmi_clients(")]
 find_tlv = QMI[QMI.index("const uint8_t *\nannibale_qmi_find_tlv("):QMI.index("bool\nannibale_qmi_check_result(")]
 SVC = (ANN / "annibale_modem_svc.inc").read_text()
-result_check = SVC[SVC.index("static bool\nsvc_qmi_read_result("):SVC.index("static void\nmodem_dms_handle_rx(")]
+result_check = SVC[SVC.index("static bool\nsvc_qmi_read_result("):SVC.index("static bool\nmodem_dms_handle_rx(")]
 
 HARNESS = r'''
 #include <assert.h>
@@ -35,7 +35,7 @@ HARNESS = r'''
 enum { SLOT_UIM, SLOT_DMS, SLOT_NAS, SLOT_WDS, SLOT_VOICE, SLOT_WMS, SLOT_LOC, SLOT_COUNT };
 enum {
     QMI_UIM_EVENT_REG = 1, QMI_UIM_GET_SLOTS_STATUS, QMI_UIM_GET_CARD_STATUS,
-    QMI_DMS_GET_OPERATING_MODE, QMI_NAS_GET_SERVING_SYSTEM, QMI_NAS_GET_SIG_INFO,
+    QMI_DMS_GET_OPERATING_MODE, QMI_DMS_SET_OPERATING_MODE, QMI_NAS_GET_SERVING_SYSTEM, QMI_NAS_GET_SIG_INFO,
     QMI_WMS_EVENT_REPORT, QMI_LOC_GET_SUPPORTED_MSGS, QMI_LOC_GET_SUPPORTED_FIELDS,
     QMI_LOC_INFORM_CLIENT_REV, QMI_LOC_START, QMI_NAS_SIG_INFO_IND, QMI_NAS_GET_SIGNAL_STRENGTH, QMI_NAS_GET_SYSTEM_INFO
 };
@@ -47,6 +47,9 @@ static struct {
     char operator_name[32], rat[16];
 }
     modem_status = { .reg_state = 1, .state = MODEM_STATE_REGISTERED };
+static uint16_t dms_pending_txn;
+static uint8_t dms_retry_count;
+static bool uim_requeried_online;
 static unsigned sync_count, ipa_count, modem_lock;
 static uint32_t ipa_ip, ipa_mask;
 static void modem_sync_sysctls(void) { assert(modem_lock == 1); sync_count++; }

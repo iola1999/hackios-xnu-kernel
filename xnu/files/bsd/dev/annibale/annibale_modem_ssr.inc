@@ -57,6 +57,8 @@ modem_ssr_forget_clients(void)
 	loc_rev_done = loc_reg_sent = loc_reg_ok = loc_min_retried = loc_probe_started = loc_probe_stopped = false;
 	dms_retry_count = 0;
 	dms_retry_at_tick = 0;
+	dms_pending_txn = 0;
+	uim_requeried_online = false;
 	modem_wds_route_clear();
 	wds_pkt_handle = 0;
 	wds_pending_txn = 0;

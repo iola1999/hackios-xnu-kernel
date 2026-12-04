@@ -150,6 +150,8 @@ static void modem_log_crash_reason(void) {{ crash_reason_logs++; }}
 
 static struct {{ bool queried; }} qmi_slots[SLOT_COUNT];
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
+static uint16_t dms_pending_txn;
+static bool uim_requeried_online;
 static uint8_t dms_retry_count;
 static uint32_t dms_retry_at_tick, wds_pkt_handle, modem_wds_manual_arg, modem_no_wds_arg, modem_bb_arg;
 static bool wds_data_wanted;

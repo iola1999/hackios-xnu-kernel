@@ -30,6 +30,10 @@ modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tl
 	if (error == 0) {
 		if (slot_idx == SLOT_NAS && msg_id == QMI_NAS_GET_SERVING_SYSTEM) {
 			nas_serving_txn = txn;
+		} else if (slot_idx == SLOT_DMS &&
+		    (msg_id == QMI_DMS_GET_OPERATING_MODE || msg_id == QMI_DMS_SET_OPERATING_MODE)) {
+			dms_pending_txn = txn;
+			dms_pending_message = msg_id;
 		} else if (slot_idx == SLOT_WMS && msg_id == QMI_WMS_RAW_SEND) {
 			modem_wms_track_send(txn);
 		}
