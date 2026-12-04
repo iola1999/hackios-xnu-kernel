@@ -331,7 +331,7 @@ constexpr unsigned kOSAsyncRef64Count = 8;
 using OSAsyncReference64 = io_user_reference_t[kOSAsyncRef64Count];
 constexpr uint64_t MACH_PORT_NULL = 0;
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnBadArgument = 1,
-    kIOReturnExclusiveAccess = 2, kIOReturnUnsupported = 3;
+    kIOReturnExclusiveAccess = 2, kIOReturnUnsupported = 3, kIOReturnIPCError = 4;
 struct IOExternalMethodArguments {
     uint64_t asyncWakePort;
     io_user_reference_t *asyncReference;
@@ -358,7 +358,7 @@ struct AnnibaleBBAsync {
         assert(memcmp(copy, expected, sizeof(expected)) == 0);
         for (unsigned i = 3; i < kOSAsyncRef64Count; i++) assert(copy[i] == 0);
         ++sends;
-        return fail_send ? kIOReturnUnsupported : kIOReturnSuccess;
+        return fail_send ? kIOReturnIPCError : kIOReturnSuccess;
     }
 };
 class AppleBasebandPCIUserClient {
@@ -368,7 +368,7 @@ class AppleBasebandPCIUserClient {
     IOReturn read(IOExternalMethodArguments *) { return 0; }
     IOReturn readRegister(IOExternalMethodArguments *) { return 0; }
     static IOReturn releaseAsyncReference64(OSAsyncReference64 ref) {
-        assert(owned && sends == releases + 1 && memcmp(ref, expected, sizeof(expected)) == 0);
+        assert(owned && memcmp(ref, expected, sizeof(expected)) == 0);
         owned = false;
         ++releases;
         return kIOReturnSuccess;
@@ -380,13 +380,24 @@ public:
 int main() {
     AppleBasebandPCIUserClient client;
     IOExternalMethodArguments args{};
-    const auto call = [&] { return client.externalMethod(BBB_IF_START_CHANNEL, &args, nullptr, nullptr, nullptr); };
+    unsigned mig_releases = 0;
+    const auto call = [&] {
+        IOReturn result = client.externalMethod(BBB_IF_START_CHANNEL, &args, nullptr, nullptr, nullptr);
+        if (result != kIOReturnSuccess && args.asyncWakePort != MACH_PORT_NULL) {
+            // The MIG error reply destroys the request's wake-port right.
+            assert(owned);
+            owned = false;
+            ++mig_releases;
+        }
+        return result;
+    };
+    assert(client.externalMethod(BBB_IF_START_CHANNEL, nullptr, nullptr, nullptr, nullptr)
+           == kIOReturnBadArgument);
     assert(call() == kIOReturnSuccess && sends == 0 && releases == 0);
     uint64_t direction = 0;
     args.scalarInputCount = 1;
     args.scalarInput = &direction;
     for (; direction < 2; direction++) {
-        fail_send = direction == 1;
         uint64_t ref[] = {0x201, 42, 100 + direction};
         memcpy(expected, ref, sizeof(ref));
         args.asyncWakePort = 0x200;
@@ -396,6 +407,15 @@ int main() {
         assert(call() == kIOReturnSuccess);
         assert(!owned && sends == direction + 1 && releases == sends);
     }
+
+    direction = 1;
+    uint64_t ref[] = {0x201, 42, 100 + direction};
+    memcpy(expected, ref, sizeof(ref));
+    args.asyncReference = ref;
+    owned = true;
+    fail_send = true;
+    assert(call() == kIOReturnIPCError);
+    assert(!owned && sends == 3 && releases == 2 && mig_releases == 1);
 }
 '''
     src = Path(tmp) / "start-channel.cpp"

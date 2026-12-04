@@ -467,14 +467,14 @@ bb_is_async(const IOExternalMethodArguments *args)
 	return args->asyncWakePort != MACH_PORT_NULL && args->asyncReference != NULL;
 }
 
-static void
+static IOReturn
 bb_reply(const IOExternalMethodArguments *args, IOReturn result, uint32_t count, uint64_t a = 0, uint64_t b = 0)
 {
 	io_user_reference_t values[2] = { a, b };
 	OSAsyncReference64 reference;
 
 	bb_copy_reference(reference, args);
-	AnnibaleBBAsync::send(reference, result, values, count);
+	return AnnibaleBBAsync::send(reference, result, values, count);
 }
 
 static void
