@@ -255,13 +255,15 @@ static void test_uim_lifecycle(void) {
     modem_uim_status_txn = 12;
     uim_server(true, 43);
     assert(!published_sim && !modem_status.sim_state && !modem_uim_status_txn);
-    assert(qmi_slots[SLOT_UIM].online && qmi_slots[SLOT_UIM].port == 43);
+    assert(qmi_slots[SLOT_UIM].online && qmi_slots[SLOT_UIM].port == 43 &&
+        !qmi_slots[SLOT_UIM].queried);
     modem_status.sim_state = 1;
     modem_uim_status_txn = 13;
     qmi_slots[SLOT_UIM].queried = true;
+    unsigned published_before_duplicate = published_sim;
     uim_server(true, 43);
-    assert(published_sim == 1 && modem_status.sim_state == 1);
-    assert(!modem_uim_status_txn && !qmi_slots[SLOT_UIM].queried);
+    assert(published_sim == published_before_duplicate && modem_status.sim_state == 1);
+    assert(modem_uim_status_txn == 13 && qmi_slots[SLOT_UIM].queried);
 }
 
 static void test_nas(void) {
@@ -1090,6 +1092,46 @@ static void test_radio_interface(void)
     memset(&modem_status, 0, sizeof(modem_status));
 }
 
+static void test_uim_duplicate_announcement_reply(void)
+{
+    modem_nas_trace_arg = 1;
+    modem_pin_verify_arg = 0;
+    modem_no_wds_arg = modem_bb_arg = modem_uim_extended_arg = 0;
+    modem_wds_manual_arg = 1;
+    uim_server(false, 43);
+    uim_server(true, 43);
+    qmi_slots[SLOT_UIM].qrtr_port = &uim_sends;
+    report_physical();
+    wds_refresh = WDS_REFRESH_UIM;
+    lck_mtx_lock(&modem_lock);
+    assert(modem_uim_query_status() == 0);
+    lck_mtx_unlock(&modem_lock);
+    qmi_slots[SLOT_UIM].queried = true;
+    uint16_t status_txn = modem_uim_status_txn;
+    assert(status_txn && nas_trace.card_txn == status_txn);
+    unsigned expected_uim_sends = uim_sends;
+    uim_server(true, 43);
+    poll_services();
+    assert(uim_sends == expected_uim_sends && modem_uim_status_txn == status_txn &&
+        nas_trace.card_txn == status_txn && "duplicate announcement let the worker supersede a pending UIM read");
+    uim_rx(0, 43, 2, status_txn, 0x2f, card, sizeof(card), false);
+    assert(!modem_uim_status_txn && nas_trace.ready);
+    assert(wds_refresh == WDS_REFRESH_NAS);
+
+    modem_ssr_forget_clients();
+    assert(!modem_uim_status_txn && !nas_trace.card_txn && !qmi_slots[SLOT_UIM].queried);
+    uim_server(true, 43);
+    poll_services();
+    uint16_t recovery_txn = modem_uim_status_txn;
+    assert(recovery_txn != 0 && recovery_txn != status_txn && nas_trace.card_txn == recovery_txn);
+    uim_rx(0, 43, 2, status_txn, 0x2f, card, sizeof(card), false);
+    assert(modem_uim_status_txn == recovery_txn && !nas_trace.ready && wds_refresh == WDS_REFRESH_UIM);
+    uim_rx(0, 43, 2, nas_trace.slots_txn, 0x47, physical, sizeof(physical), false);
+    uim_rx(0, 43, 2, recovery_txn, 0x2f, card, sizeof(card), false);
+    assert(!modem_uim_status_txn && nas_trace.ready && wds_refresh == WDS_REFRESH_NAS);
+    puts("PASS: repeated UIM announcement preserves the pending read and SSR still rearms polling");
+}
+
 int main(void) {
     test_radio_interface();
     test_dms_online();
@@ -1100,6 +1142,7 @@ int main(void) {
     test_pin();
     test_config();
     test_system_info();
+    test_uim_duplicate_announcement_reply();
 }
 '''
 

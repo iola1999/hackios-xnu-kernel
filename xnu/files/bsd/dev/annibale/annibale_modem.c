@@ -937,10 +937,12 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 	}
 	if (slot_idx == SLOT_UIM) {
 		bool selected = qmi_slots[slot_idx].online && qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port;
-		if (arrived || qmi_slots[slot_idx].port == port) {
-			modem_uim_status_txn = 0;
+		if (arrived && selected) {
+			lck_mtx_unlock(&modem_lock);
+			return;
 		}
-		if ((arrived && !selected) || (!arrived && selected)) {
+		if (arrived != selected) {
+			modem_uim_status_txn = 0;
 			modem_uim_config_txn = 0;
 			uim_requeried_online = false;
 			modem_pin_invalidate(true);
