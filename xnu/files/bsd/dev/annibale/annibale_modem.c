@@ -392,6 +392,7 @@ modem_sync_sysctls(void)
 #include "annibale_modem_svc.inc"
 static bool modem_nas_trace_enabled(void);
 static int modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tlv_len);
+#include "annibale_modem_voice.inc"
 static int modem_uim_query_status(void);
 #include "annibale_modem_pin.inc"
 #include "annibale_modem_trace.inc"
@@ -979,6 +980,7 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 		if (arrived != selected) {
 			if (slot_idx == SLOT_VOICE) {
 				modem_status.call_state = 0;
+				modem_voice_call_id = -1;
 			} else {
 				modem_wms_forget_sends();
 			}
@@ -1017,33 +1019,7 @@ modem_open_qmi_clients(void)
 	}
 }
 
-/* ---- Voice & SMS action helpers -------------------------------------------------------------------- */
-
-static int
-modem_voice_action(const struct annibale_modem_voice_cmd *cmd)
-{
-	if (cmd == NULL) {
-		return EINVAL;
-	}
-	if (cmd->action == 1) {
-		uint8_t tlv[36];
-		size_t nlen = strnlen(cmd->number, sizeof(cmd->number) - 1);
-		if (nlen == 0) {
-			return EINVAL;
-		}
-		tlv[0] = 0x01;
-		tlv[1] = (uint8_t)nlen;
-		tlv[2] = 0x00;
-		memcpy(tlv + 3, cmd->number, nlen);
-		printf("annibale-modem: initiating voice dial (number=***)\n");
-		return modem_qmi_send(SLOT_VOICE, QMI_VOICE_DIAL_CALL, tlv, (uint16_t)(3 + nlen));
-	} else if (cmd->action == 2 || cmd->action == 3) {
-		uint8_t tlv[4] = { 0x01, 0x01, 0x00, cmd->call_id ? cmd->call_id : 1 };
-		return modem_qmi_send(SLOT_VOICE, cmd->action == 2 ? QMI_VOICE_ANSWER_CALL : QMI_VOICE_END_CALL,
-		    tlv, sizeof(tlv));
-	}
-	return EINVAL;
-}
+/* ---- SMS action helper -------------------------------------------------------------------- */
 
 static int
 modem_sms_send(const struct annibale_modem_sms_cmd *sms)

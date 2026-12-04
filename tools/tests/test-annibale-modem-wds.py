@@ -21,8 +21,10 @@ wds_case = modem[wds_start:modem.index("\tcase SLOT_VOICE:", wds_start)]
 server_cb = modem[modem.index("static void\nmodem_qmi_server_cb("):modem.index("static void\nmodem_open_qmi_clients(")]
 find_tlv = QMI[QMI.index("const uint8_t *\nannibale_qmi_find_tlv("):QMI.index("bool\nannibale_qmi_check_result(")]
 SVC = (ANN / "annibale_modem_svc.inc").read_text()
+VOICE = (ANN / "annibale_modem_voice.inc").read_text()
 result_check = SVC[SVC.index("static bool\nsvc_qmi_read_result("):SVC.index("static bool\nmodem_dms_handle_rx(")]
 dms_decoder = SVC[SVC.index("static bool\nmodem_dms_handle_rx("):SVC.index('#include "annibale_modem_uim.inc"')]
+voice_call_decl = VOICE[VOICE.index("static int modem_voice_call_id"):VOICE.index("static void\nmodem_voice_handle_rx(")]
 
 HARNESS = r'''
 #include <assert.h>
@@ -33,7 +35,7 @@ HARNESS = r'''
 #include <stdio.h>
 #include <string.h>
 
-''' + state_enum + wds_constants + r'''
+''' + state_enum + wds_constants + "\n" + voice_call_decl + r'''
 
 enum { SLOT_UIM, SLOT_DMS, SLOT_NAS, SLOT_WDS, SLOT_VOICE, SLOT_WMS, SLOT_LOC, SLOT_COUNT };
 enum {

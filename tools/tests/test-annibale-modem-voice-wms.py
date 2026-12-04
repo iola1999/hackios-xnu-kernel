@@ -16,9 +16,11 @@ def section(file, start, end):
 codecs = section("annibale_qmi.c", "static inline uint16_t get_16(", "static inline uint32_t get_32(") + section(
     "annibale_qmi.c", "const uint8_t *\nannibale_qmi_find_tlv(", "bool\nannibale_qmi_check_result(")
 result = section("annibale_modem_svc.inc", "static bool\nsvc_qmi_read_result(", "static bool\nmodem_dms_handle_rx(")
-handlers = (ANN / "annibale_modem_wms.inc").read_text() + section(
-    "annibale_modem_svc.inc", "static void\nmodem_voice_handle_rx(", "static void\nmodem_loc_handle_rx(")
-actions = section("annibale_modem.c", "static int\nmodem_voice_action(", "/* ---- Background bringup")
+voice = (ANN / "annibale_modem_voice.inc").read_text()
+voice_actions = voice.index("static int\nmodem_voice_send_call_id(")
+handlers = (ANN / "annibale_modem_wms.inc").read_text() + voice[:voice_actions]
+actions = (voice[voice_actions:]
+           + section("annibale_modem.c", "static int\nmodem_sms_send(", "/* ---- Background bringup"))
 send = (ANN / "annibale_modem_send.inc").read_text()
 device = section("annibale_modem_dev.inc", "static int\nmodem_dev_open(", "static const struct cdevsw modem_cdevsw")
 ssr = section("annibale_modem_ssr.inc", "static void\nmodem_ssr_forget_clients(", "static void\nmodem_ssr_handle_crash(")
@@ -148,6 +150,8 @@ static void annibale_ipa_configure_v4(uint32_t ip, uint32_t gw, uint32_t mask,
 }
 static int send_status;
 static unsigned submissions;
+static uint8_t sent_voice_id;
+static uint16_t sent_voice_message;
 static uint16_t sent_wms_txn;
 static uint16_t sent_wms_size;
 static uint8_t sent_wms[8];
@@ -156,6 +160,12 @@ static int qrtr_send(void *ctx, uint32_t node, uint32_t port, const void *data, 
     assert(modem_lock && node == 0 && size >= 7);
     submissions++;
     const uint8_t *wire = data;
+    if (ctx == &qmi_slots[SLOT_VOICE] && wire[3] != QMI_VOICE_DIAL_CALL) {
+        assert(port == qmi_slots[SLOT_VOICE].port && wire[0] == 0 && size == 11);
+        assert(!memcmp(wire + 7, (uint8_t[]){1, 1, 0}, 3));
+        sent_voice_message = wire[3] | ((uint16_t)wire[4] << 8);
+        sent_voice_id = wire[10];
+    }
     if (ctx == &qmi_slots[SLOT_WMS]) {
         assert(port == qmi_slots[SLOT_WMS].port && wire[0] == 0);
         sent_wms_txn = wire[1] | ((uint16_t)wire[2] << 8);
@@ -175,6 +185,107 @@ static void voice_wms_rx(unsigned slot, unsigned port, uint8_t flags, uint16_t m
     size_t n = annibale_qmi_encode_msg(frame, sizeof(frame), flags, 1, msg, tlv, len);
     assert(n);
     modem_qmi_rx_cb((void *)(uintptr_t)slot, 0, port, frame, n);
+}
+
+static void voice_text(const char *command, int error, uint16_t message, uint8_t call_id)
+{
+    const unsigned before = submissions;
+    const user_ssize_t count = strlen(command);
+    struct uio write = { .input = command, .remaining = count };
+    int write_error = modem_dev_write(0, &write, 0);
+    if (write_error == EWOULDBLOCK && uio_resid(&write) != count) {
+        write_error = 0;
+    }
+    assert(write_error == error);
+    if (message != 0) {
+        assert(submissions == before + 1 && sent_voice_message == message && sent_voice_id == call_id);
+    } else {
+        assert(submissions == before);
+    }
+}
+
+static void test_voice_text_targets(void)
+{
+    static const uint8_t incoming[] = {1, 8, 0, 1, 37, 2, 0, 2, 4, 0, 0};
+    static const uint8_t active[] = {1, 8, 0, 1, 37, 3, 0, 2, 4, 0, 0};
+    static const uint8_t waiting[] = {1, 8, 0, 1, 37, 7, 0, 2, 4, 0, 0};
+    static const uint8_t setup[] = {1, 8, 0, 1, 37, 10, 0, 2, 4, 0, 0};
+    static const uint8_t disconnecting[] = {1, 8, 0, 1, 37, 8, 0, 2, 4, 0, 0};
+    static const uint8_t ended[] = {1, 8, 0, 1, 37, 9, 0, 2, 4, 0, 0};
+    static const uint8_t absent_call_info[] = {0x10, 1, 0, 0};
+    static const uint8_t malformed_call_info[] = {1, 1, 0, 1};
+    static const uint8_t ambiguous[] = {1, 15, 0, 2, 37, 3, 0, 2, 4, 0, 0, 13, 2, 0, 2, 4, 0, 0};
+    static const uint8_t next_call[] = {1, 8, 0, 1, 0, 2, 0, 2, 4, 0, 0};
+    void *voice = (void *)(uintptr_t)SLOT_VOICE;
+
+    modem_qmi_server_cb(voice, true, 9, 1, 0, 0, 50);
+    voice_text("", 0, 0, 0);
+    voice_text("unknown", 0, 0, 0);
+    voice_text("answer", ENOENT, 0, 0);
+    voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, incoming, sizeof(incoming));
+    voice_text("answer\n", 0, QMI_VOICE_ANSWER_CALL, 37);
+    send_status = EAGAIN;
+    voice_text("answer", EBUSY, QMI_VOICE_ANSWER_CALL, 37);
+    voice_text("hangup", EBUSY, QMI_VOICE_END_CALL, 37);
+    struct annibale_modem_voice_cmd explicit_answer = { .action = 2, .call_id = 37 };
+    assert(modem_dev_ioctl(0, ANNIBALE_MODEM_IOC_VOICE_CMD, (caddr_t)&explicit_answer, 0, NULL) == EAGAIN);
+    assert(sent_voice_message == QMI_VOICE_ANSWER_CALL && sent_voice_id == 37);
+    send_status = 0;
+    voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, absent_call_info, sizeof(absent_call_info));
+    voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, malformed_call_info, sizeof(malformed_call_info));
+    voice_text("answer", 0, QMI_VOICE_ANSWER_CALL, 37);
+    voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, waiting, sizeof(waiting));
+    assert(modem_status.call_state == 7);
+    voice_text("answer", 0, QMI_VOICE_ANSWER_CALL, 37);
+    voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, setup, sizeof(setup));
+    assert(modem_status.call_state == 10);
+    voice_text("answer", ENOENT, 0, 0);
+    voice_text("hangup", 0, QMI_VOICE_END_CALL, 37);
+    voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, disconnecting, sizeof(disconnecting));
+    assert(modem_status.call_state == 8);
+    voice_text("answer", ENOENT, 0, 0);
+    voice_text("hangup", 0, QMI_VOICE_END_CALL, 37);
+    voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, active, sizeof(active));
+    voice_text("answer", ENOENT, 0, 0);
+    voice_text("hangup", 0, QMI_VOICE_END_CALL, 37);
+    send_status = EIO;
+    voice_text("hangup", EIO, QMI_VOICE_END_CALL, 37);
+    send_status = 0;
+    voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, ended, sizeof(ended));
+    voice_text("hangup", ENOENT, 0, 0);
+
+    voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, ambiguous, sizeof(ambiguous));
+    voice_text("answer", ENOENT, 0, 0);
+    voice_text("hangup", ENOENT, 0, 0);
+    struct annibale_modem_voice_cmd explicit_end = { .action = 3, .call_id = 37 };
+    assert(modem_dev_ioctl(0, ANNIBALE_MODEM_IOC_VOICE_CMD, (caddr_t)&explicit_end, 0, NULL) == 0);
+    assert(sent_voice_message == QMI_VOICE_END_CALL && sent_voice_id == 37);
+    explicit_end.call_id = 0;
+    assert(modem_dev_ioctl(0, ANNIBALE_MODEM_IOC_VOICE_CMD, (caddr_t)&explicit_end, 0, NULL) == 0);
+    assert(sent_voice_message == QMI_VOICE_END_CALL && sent_voice_id == 1);
+    const unsigned before_invalid = submissions;
+    assert(modem_voice_action(NULL) == EINVAL);
+    explicit_end.action = 1;
+    assert(modem_dev_ioctl(0, ANNIBALE_MODEM_IOC_VOICE_CMD, (caddr_t)&explicit_end, 0, NULL) == EINVAL);
+    explicit_end.action = 99;
+    assert(modem_dev_ioctl(0, ANNIBALE_MODEM_IOC_VOICE_CMD, (caddr_t)&explicit_end, 0, NULL) == EINVAL);
+    assert(submissions == before_invalid);
+
+    voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, incoming, sizeof(incoming));
+    modem_qmi_server_cb(voice, true, 9, 1, 0, 0, 50);
+    voice_text("answer", 0, QMI_VOICE_ANSWER_CALL, 37);
+    modem_qmi_server_cb(voice, true, 9, 1, 0, 0, 51);
+    voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, incoming, sizeof(incoming));
+    voice_text("answer", ENOENT, 0, 0);
+    voice_wms_rx(SLOT_VOICE, 51, 4, QMI_VOICE_ALL_CALL_STATUS_IND, next_call, sizeof(next_call));
+    voice_text("answer", 0, QMI_VOICE_ANSWER_CALL, 0);
+    modem_qmi_server_cb(voice, false, 9, 1, 0, 0, 51);
+    voice_text("hangup", ENOTCONN, 0, 0);
+    modem_qmi_server_cb(voice, true, 9, 1, 0, 0, 51);
+    voice_text("answer", ENOENT, 0, 0);
+    voice_wms_rx(SLOT_VOICE, 51, 4, QMI_VOICE_ALL_CALL_STATUS_IND, active, sizeof(active));
+    modem_ssr_forget_clients();
+    voice_text("hangup", ENOENT, 0, 0);
 }
 
 static void test_voice_wms_lifecycle(void) {
@@ -396,6 +507,7 @@ int main(void)
     modem_voice_handle_rx(4, QMI_VOICE_ALL_CALL_STATUS_IND, empty, sizeof(empty), &modem_status.call_state);
     assert(modem_status.call_state == 0);
 
+    test_voice_text_targets();
     test_voice_wms_lifecycle();
     test_raw_send_transactions();
     test_control_permissions();

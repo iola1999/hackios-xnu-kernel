@@ -8,6 +8,7 @@ ann = Path(__file__).resolve().parents[2] / "xnu/files/bsd/dev/annibale"
 modem = (ann / "annibale_modem.c").read_text()
 codec = (ann / "annibale_qmi.c").read_text()
 svc = (ann / "annibale_modem_svc.inc").read_text()
+voice = (ann / "annibale_modem_voice.inc").read_text()
 dev = (ann / "annibale_modem_dev.inc").read_text()
 poll = (ann / "annibale_modem_poll.inc").read_text()
 ssr = (ann / "annibale_modem_ssr.inc").read_text()
@@ -27,6 +28,7 @@ production = (
     + section(codec, "size_t\nannibale_qmi_encode_msg(", "\nbool\n")
     + section(codec, "bool\nannibale_qmi_nas_parse_serving(", "/* WDS")
     + section(svc, "static bool\nsvc_qmi_read_result(", '#include "annibale_modem_uim.inc"')
+    + section(voice, "static int modem_voice_call_id", "static void\nmodem_voice_handle_rx(")
     + '#include "annibale_modem_uim.inc"\n'
     + """static bool modem_nas_trace_enabled(void);
 static int modem_qmi_send(unsigned, uint16_t, const void *, uint16_t);

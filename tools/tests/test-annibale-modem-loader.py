@@ -14,6 +14,7 @@ ipa_src = (ANNIBALE / "annibale_ipa.c").read_text().replace(
 adsp_fw_src = (ANNIBALE / "annibale_adsp_fw.inc").read_text()
 boot_inc = (ANNIBALE / "annibale_modem_boot.inc").read_text()
 svc_inc = (ANNIBALE / "annibale_modem_svc.inc").read_text()
+voice_inc = (ANNIBALE / "annibale_modem_voice.inc").read_text()
 discovery_inc = (ANNIBALE / "annibale_modem_discovery.inc").read_text()
 modem_src = (ANNIBALE / "annibale_modem.c").read_text()
 qmi_src = (ANNIBALE / "annibale_qmi.c").read_text()
@@ -159,6 +160,7 @@ qmi_codec_src = qmi_src[qmi_codec_start:qmi_codec_end]
 svc_host_src = re.sub(r'__asm__ volatile\("dc civac, %0"[^;]*\);', 'host_cacheclean(line);', svc_inc)
 svc_host_src = svc_host_src.replace('__asm__ volatile("dmb ishld" ::: "memory");', '')
 svc_host_src = svc_host_src.replace('__builtin_arm_dsb(0xf);', 'host_dsb_count++;')
+voice_rx = voice_inc[:voice_inc.index("static int\nmodem_voice_send_call_id(")]
 
 harness = modem_src[modem_src.index("#define QMI_WMS_EVENT_REPORT"):modem_src.index("#define QMI_UIM_EVENT_REG")] + rf'''
 #include <assert.h>
@@ -916,6 +918,7 @@ static int annibale_ufs_part_read(const char *part_name, uint64_t off, void *buf
 }}
 
 {svc_host_src}
+{voice_rx}
 {init_fn}
 
 static void test_modem_qmi_services(void) {{

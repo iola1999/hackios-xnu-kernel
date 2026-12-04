@@ -11,6 +11,7 @@ ANNIBALE = ROOT / "xnu/files/bsd/dev/annibale"
 modem_src = (ANNIBALE / "annibale_modem.c").read_text()
 boot_inc = (ANNIBALE / "annibale_modem_boot.inc").read_text()
 uim_inc = (ANNIBALE / "annibale_modem_uim.inc").read_text()
+voice_inc = (ANNIBALE / "annibale_modem_voice.inc").read_text()
 ssr_inc = (ANNIBALE / "annibale_modem_ssr.inc").read_text()
 proxy_inc = (ANNIBALE / "annibale_modem_proxy.inc").read_text()
 
@@ -45,6 +46,7 @@ flags_decl = between(boot_inc, "static volatile bool mpss_pas_dtb_authed", "stat
 read_slave = between(boot_inc, "static bool\nsmp2p_mpss_read_slave(", "static void\nmodem_sanitize_crash_str(")
 glink_tick = between(boot_inc, "static void\nmodem_worker_glink_tick(", "static bool\nmodem_pas_shutdown_active(")
 wds_refresh_decl = between(uim_inc, "enum modem_wds_refresh {", "enum modem_uim_rx_result {")
+voice_call_decl = between(voice_inc, "static int modem_voice_call_id", "static void\nmodem_voice_handle_rx(")
 
 harness = rf'''
 #include <assert.h>
@@ -234,6 +236,7 @@ static void modem_bringup_sequence(void) {{
 {glink_tick}
 static uint16_t modem_uim_config_txn;
 static void modem_pin_invalidate(bool session) {{ assert(session); }}
+{voice_call_decl}
 {ssr_inc}
 
 static void set_theirs(uint32_t features, uint32_t flags, uint32_t val) {{

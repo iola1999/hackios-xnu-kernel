@@ -65,11 +65,9 @@ modem_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	} else if (strncmp(cmd, "data_down", 9) == 0) {
 		err = modem_wds_request(false);
 	} else if (strncmp(cmd, "hangup", 6) == 0) {
-		struct annibale_modem_voice_cmd vc = { .action = 3, .call_id = 1 };
-		modem_voice_action(&vc);
+		err = modem_voice_text_action(QMI_VOICE_END_CALL);
 	} else if (strncmp(cmd, "answer", 6) == 0) {
-		struct annibale_modem_voice_cmd vc = { .action = 2, .call_id = 1 };
-		modem_voice_action(&vc);
+		err = modem_voice_text_action(QMI_VOICE_ANSWER_CALL);
 	} else if (strncmp(cmd, "gps_start", 9) == 0) {
 		modem_qmi_send(SLOT_LOC, QMI_LOC_START, loc_start_tlvs, sizeof(loc_start_tlvs));
 	} else if (strncmp(cmd, "gps_stop", 8) == 0) {
