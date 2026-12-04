@@ -30,10 +30,15 @@
 #define ANNIBALE_RPMPD_LEVEL_TURBO      384u
 
 uint32_t annibale_cmd_db_lookup(const char *name, const uint8_t **data_out, uint32_t *len_out);
-/* Hold across a direct DRV2 transaction from slot selection through IRQ restore. */
 void annibale_rpmh_tcs_lock(void);
 void annibale_rpmh_tcs_unlock(void);
+/* Caller holds the DRV2 lock. A diagnostic owns the reservation until it verifies cleanup. */
+bool annibale_rpmh_tcs_reserve_diagnostic_locked(unsigned slot, const uint32_t addresses[2]);
+void annibale_rpmh_tcs_finish_diagnostic_locked(unsigned slot, uint32_t retained_address);
+void annibale_rpmh_arc_record_diagnostic_floors(const uint32_t addresses[2], const uint32_t levels[2]);
 bool annibale_rpmh_tcs_send(const uint32_t *addrs, const uint32_t *vals, unsigned count);
+bool annibale_rpmh_tcs_send_fixed(unsigned slot, const uint32_t *addrs, const uint32_t *vals, unsigned count,
+    bool wait_idle);
 bool annibale_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mode);
 bool annibale_rpmh_arc_vote(const char *name, uint32_t min_level);
 bool annibale_rpmh_bcm_vote(const char *name, uint64_t bw_bytes_per_sec, uint32_t raw_vote);

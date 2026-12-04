@@ -86,18 +86,8 @@ static unsigned rsc_version;
 #define TCS(reg)                (rsc + 0xd00 + (reg))           /* command slot set 0, an "active" one */
 #define TCS_IRQ_ENABLE          0x00
 #define TCS_IRQ_STATUS          0x04
-#define TCS_IRQ_CLEAR           0x08
-#define TCS_WAIT_FOR_COMPLETION (rsc_version >= 3 ? 0x20 : 0x10)
 #define TCS_CONTROL             (rsc_version >= 3 ? 0x24 : 0x14)
-#define TCS_CONTROL_ENABLE      (1u << 16)
-#define TCS_CONTROL_TRIGGER     (1u << 24)
 #define TCS_STATUS              (rsc_version >= 3 ? 0x28 : 0x18) /* 0 while busy */
-#define TCS_CMD_ENABLE          (rsc_version >= 3 ? 0x2c : 0x1c)
-#define TCS_CMD_MSGID(n)         (rsc_version >= 3 ? 0x34 + 24 * (n) : 0x30 + 20 * (n))
-#define TCS_CMD_ADDR(n)          (TCS_CMD_MSGID(n) + 4)
-#define TCS_CMD_DATA(n)          (TCS_CMD_MSGID(n) + 8)
-#define MSGID_WRITE_4_BYTES     0x10008
-#define MSGID_RESPONSE          0x100
 
 #define VRM_VOLTAGE             0               /* a regulator's registers, from its address: millivolts */
 #define VRM_ENABLE              4
@@ -150,62 +140,6 @@ rpmh_address(const char *name)
 	return 0;
 }
 
-static bool
-rpmh_wait(uint32_t reg, uint32_t mask, uint32_t value, const char *what)
-{
-	for (int i = 0; i < 2000; i++) {
-		if ((rd(TCS(reg)) & mask) == value) {
-			return true;
-		}
-		sleep_us(100);
-	}
-	printf("goodix: RPMh: timeout waiting for %s (register %#x = %#x)\n", what, reg, rd(TCS(reg)));
-	return false;
-}
-
-/* Send up to three register writes to RPMh and wait until they are done. */
-static bool
-rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
-{
-	uint32_t irq_enable;
-	bool done;
-
-	annibale_rpmh_tcs_lock();
-	irq_enable = rd(TCS(TCS_IRQ_ENABLE));
-	/* the slot set must be idle, and switched off the way the hardware wants it: trigger, then enable */
-	for (int i = 0; rd(TCS(TCS_STATUS)) == 0; i++) {
-		if (i > 2000) {
-			printf("goodix: RPMh: the command slots stay busy\n");
-			annibale_rpmh_tcs_unlock();
-			return false;
-		}
-		sleep_us(100);
-	}
-	wr(TCS(TCS_CONTROL), rd(TCS(TCS_CONTROL)) & ~TCS_CONTROL_TRIGGER);
-	wr(TCS(TCS_CONTROL), rd(TCS(TCS_CONTROL)) & ~TCS_CONTROL_ENABLE);
-	wr(TCS(TCS_IRQ_CLEAR), 1);
-	for (unsigned i = 0; i < count; i++) {
-		wr(TCS(TCS_CMD_MSGID(i)), MSGID_WRITE_4_BYTES | MSGID_RESPONSE);
-		wr(TCS(TCS_CMD_ADDR(i)), address[i]);
-		wr(TCS(TCS_CMD_DATA(i)), data[i]);
-	}
-	wr(TCS(TCS_WAIT_FOR_COMPLETION), (1u << count) - 1);
-	wr(TCS(TCS_CMD_ENABLE), (1u << count) - 1);
-	wr(TCS(TCS_IRQ_ENABLE), irq_enable | 1);        /* the status bit follows the enable; the interrupt itself stays masked */
-	wr(TCS(TCS_CONTROL), TCS_CONTROL_ENABLE);
-	wr(TCS(TCS_CONTROL), TCS_CONTROL_ENABLE | TCS_CONTROL_TRIGGER);
-
-	done = rpmh_wait(TCS_IRQ_STATUS, 1, 1, "the request");
-	wr(TCS(TCS_CONTROL), rd(TCS(TCS_CONTROL)) & ~TCS_CONTROL_TRIGGER);
-	wr(TCS(TCS_CONTROL), rd(TCS(TCS_CONTROL)) & ~TCS_CONTROL_ENABLE);
-	wr(TCS(TCS_CMD_ENABLE), 0);
-	wr(TCS(TCS_WAIT_FOR_COMPLETION), 0);
-	wr(TCS(TCS_IRQ_CLEAR), 1);
-	wr(TCS(TCS_IRQ_ENABLE), irq_enable);
-	annibale_rpmh_tcs_unlock();
-	return done;
-}
-
 /* The chip's I/O supply, by its name in this phone's command database: L12B of its PMIC ("ldob12", the goodix vdd-supply). */
 static const char *supply_name = "ldob12";
 
@@ -227,7 +161,7 @@ io_supply_on(void)
 	}
 	printf("goodix: RPMh: %s is at %#x; slot status %#x, control %#x, irq enable %#x status %#x\n", supply_name, base,
 	    rd(TCS(TCS_STATUS)), rd(TCS(TCS_CONTROL)), rd(TCS(TCS_IRQ_ENABLE)), rd(TCS(TCS_IRQ_STATUS)));
-	if (!rpmh_write(address, data, 3)) {
+	if (!annibale_rpmh_tcs_send_fixed(0u, address, data, 3u, true)) {
 		return false;
 	}
 	printf("goodix: I/O supply on (1.8 V)\n");

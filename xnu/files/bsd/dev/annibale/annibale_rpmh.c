@@ -4,6 +4,7 @@
 
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <sys/annibale_rpmh.h>
@@ -23,6 +24,8 @@ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 #define RSC_TCS(n)          (RSC_TCS_BASE + 0x2a0u * (n))
 #define TCS_ACTIVE_MODE     (1u << 16)
 #define TCS_TRIGGER         (1u << 24)
+#define RSC_ACTIVE_SLOTS    3u
+#define RSC_MAX_COMMANDS    8u
 #define MSGID_WRITE_WAITED  (8u | (1u << 8) | (1u << 16))
 
 struct cmd_db_slave {
@@ -51,6 +54,7 @@ static vm_offset_t rsc_va;
 
 enum rpmh_tcs_result {
 	RPMH_TCS_NOT_SUBMITTED,
+	RPMH_TCS_DIAGNOSTIC_BUSY,
 	RPMH_TCS_COMPLETED,
 	RPMH_TCS_UNCONFIRMED,
 };
@@ -132,6 +136,67 @@ annibale_cmd_db_lookup(const char *name, const uint8_t **data_out, uint32_t *len
 	return 0;
 }
 
+bool
+annibale_rpmh_tcs_send(const uint32_t *addrs, const uint32_t *vals, unsigned count)
+{
+	return rpmh_tcs_send(addrs, vals, count) == RPMH_TCS_COMPLETED;
+}
+
+static struct rpmh_inflight {
+	uint32_t addresses[RSC_MAX_COMMANDS];
+	unsigned count;
+	bool irq_was_enabled;
+	enum { RPMH_DIAGNOSTIC_NONE, RPMH_DIAGNOSTIC_RUNNING, RPMH_DIAGNOSTIC_RETAINED } diagnostic;
+} rpmh_inflight[RSC_ACTIVE_SLOTS];
+static bool rpmh_tcs0_started;
+
+struct rpmh_tcs_layout {
+	uint32_t wait, control, status, enable, command, stride;
+};
+
+static bool
+rpmh_tcs_reclaim(unsigned slot, const struct rpmh_tcs_layout *layout)
+{
+	struct rpmh_inflight *request = &rpmh_inflight[slot];
+	uint32_t bit = 1u << slot, base = RSC_TCS(slot);
+	uint32_t irq = rpmh_rd(rsc_va + RSC_IRQ_STATUS);
+
+	if (irq == UINT32_MAX || (irq & bit) == 0 || rpmh_rd(rsc_va + base + layout->status) != 1) {
+		return false;
+	}
+
+	uint32_t control = rpmh_rd(rsc_va + base + layout->control);
+	uint32_t irq_enabled = rpmh_rd(rsc_va + RSC_IRQ_ENABLE);
+	if (control == UINT32_MAX || irq_enabled == UINT32_MAX) {
+		return false;
+	}
+	rpmh_wr(rsc_va + base + layout->control, control & ~TCS_TRIGGER);
+	rpmh_wr(rsc_va + base + layout->control, control & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
+	rpmh_wr(rsc_va + base + layout->enable, 0);
+	rpmh_wr(rsc_va + base + layout->wait, 0);
+	rpmh_wr(rsc_va + RSC_IRQ_CLEAR, bit);
+	rpmh_wr(rsc_va + RSC_IRQ_ENABLE, request->irq_was_enabled ? irq_enabled | bit : irq_enabled & ~bit);
+	request->count = 0;
+	return true;
+}
+
+/* The vendor excludes both identical resource addresses and the registers of one VRM. */
+static bool
+rpmh_tcs_conflicts(const struct rpmh_inflight *request, const uint32_t *addresses, unsigned count)
+{
+	for (unsigned i = 0; i < request->count; i++) {
+		uint32_t previous = request->addresses[i];
+		for (unsigned j = 0; j < count; j++) {
+			uint32_t address = addresses[j];
+			if (previous == address ||
+			    (((address >> 16) & 7u) == 4u && (previous & ~0xfu) == (address & ~0xfu))) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 void
 annibale_rpmh_tcs_lock(void)
 {
@@ -145,94 +210,220 @@ annibale_rpmh_tcs_unlock(void)
 }
 
 bool
-annibale_rpmh_tcs_send(const uint32_t *addrs, const uint32_t *vals, unsigned count)
+annibale_rpmh_tcs_reserve_diagnostic_locked(unsigned slot, const uint32_t addresses[2])
 {
-	return rpmh_tcs_send(addrs, vals, count) == RPMH_TCS_COMPLETED;
+	if (slot >= RSC_ACTIVE_SLOTS || addresses[0] == 0 || addresses[1] == 0 ||
+	    addresses[0] == addresses[1] || rpmh_inflight[slot].count != 0) {
+		return false;
+	}
+	for (unsigned i = 0; i < RSC_ACTIVE_SLOTS; i++) {
+		if (rpmh_tcs_conflicts(&rpmh_inflight[i], addresses, 2u)) {
+			return false;
+		}
+	}
+	rpmh_inflight[slot] = (struct rpmh_inflight){
+		.addresses = { addresses[0], addresses[1] },
+		.count = 2u,
+		.diagnostic = RPMH_DIAGNOSTIC_RUNNING,
+	};
+	return true;
+}
+
+void
+annibale_rpmh_tcs_finish_diagnostic_locked(unsigned slot, uint32_t retained_address)
+{
+	if (retained_address != 0) {
+		rpmh_inflight[slot].addresses[0] = retained_address;
+		rpmh_inflight[slot].count = 1u;
+		rpmh_inflight[slot].diagnostic = RPMH_DIAGNOSTIC_RETAINED;
+	} else {
+		rpmh_inflight[slot] = (struct rpmh_inflight){ 0 };
+	}
+	thread_wakeup((event_t)rpmh_inflight);
+}
+
+/* Match the idle UEFI DDR vote layout observed at K90 handoff. */
+static bool
+rpmh_tcs0_inherited_idle(uint32_t identity, const struct rpmh_tcs_layout *layout, uint32_t control,
+    uint32_t status, uint32_t enabled)
+{
+	static const uint32_t ddr_addresses[] = {
+		0x50000, 0x50008, 0x50004, 0x50018, 0x50010, 0x50030, 0x50068,
+	};
+	uint32_t base = RSC_TCS(0);
+
+	if (rpmh_tcs0_started || ((identity >> 8) & 0xffffu) != 0x308u ||
+	    status != 1 || control != (TCS_TRIGGER | TCS_ACTIVE_MODE) ||
+	    enabled != (1u << (sizeof(ddr_addresses) / sizeof(*ddr_addresses))) - 1u ||
+	    rpmh_rd(rsc_va + base + layout->wait) != 0 ||
+	    (rpmh_rd(rsc_va + RSC_IRQ_STATUS) & 1u) != 0) {
+		return false;
+	}
+	for (unsigned i = 0; i < sizeof(ddr_addresses) / sizeof(*ddr_addresses); i++) {
+		if (rpmh_rd(rsc_va + base + layout->command + i * layout->stride + 4u) != ddr_addresses[i]) {
+			return false;
+		}
+	}
+	return true;
 }
 
 static enum rpmh_tcs_result
-rpmh_tcs_send(const uint32_t *addrs, const uint32_t *vals, unsigned count)
+rpmh_tcs_send_slots(const uint32_t *addrs, const uint32_t *vals, unsigned count, uint32_t slots,
+    unsigned idle_polls, unsigned idle_interval_us, unsigned interval_us)
 {
-	uint32_t major, off_wait, off_ctrl, off_stat, off_en, off_cmd, stride;
-	uint32_t irq_before, mask, ctrl, done = 0;
-	unsigned tcs = 0;
-	bool idle = false;
-
-	if (addrs == NULL || vals == NULL || count == 0 || count > 8u) {
+	if (addrs == NULL || vals == NULL || count == 0 || count > RSC_MAX_COMMANDS) {
 		return RPMH_TCS_NOT_SUBMITTED;
 	}
 	lck_mtx_lock(&annibale_rpmh_lock);
 	if (rsc_va == 0) {
 		rsc_va = ml_io_map(RSC_PHYS, RSC_SIZE);
-		if (rsc_va == 0) {
-			lck_mtx_unlock(&annibale_rpmh_lock);
-			return RPMH_TCS_NOT_SUBMITTED;
-		}
 	}
-	major = (rpmh_rd(rsc_va) >> 16) & 0xffu;
-	off_wait = major >= 3u ? 0x20u : 0x10u;
-	off_ctrl = major >= 3u ? 0x24u : 0x14u;
-	off_stat = major >= 3u ? 0x28u : 0x18u;
-	off_en = major >= 3u ? 0x2cu : 0x1cu;
-	off_cmd = major >= 3u ? 0x34u : 0x30u;
-	stride = major >= 3u ? 24u : 20u;
-
-	for (unsigned attempt = 0; attempt < 200u && !idle; attempt++) {
-		for (unsigned n = 0; n < 3u; n++) {
-			if (rpmh_rd(rsc_va + RSC_TCS(n) + off_stat) != 0) {
-				tcs = n;
-				idle = true;
-				break;
-			}
-		}
-		if (!idle) {
-			delay_for_interval(50, NSEC_PER_USEC);
-		}
-	}
-	if (!idle) {
+	if (rsc_va == 0) {
 		lck_mtx_unlock(&annibale_rpmh_lock);
 		return RPMH_TCS_NOT_SUBMITTED;
 	}
 
-	mask = (1u << count) - 1u;
-	irq_before = rpmh_rd(rsc_va + RSC_IRQ_ENABLE);
-	ctrl = rpmh_rd(rsc_va + RSC_TCS(tcs) + off_ctrl);
-	rpmh_wr(rsc_va + RSC_TCS(tcs) + off_ctrl, ctrl & ~TCS_TRIGGER);
-	rpmh_wr(rsc_va + RSC_TCS(tcs) + off_ctrl, ctrl & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
-	rpmh_wr(rsc_va + RSC_IRQ_CLEAR, 1u << tcs);
-	rpmh_wr(rsc_va + RSC_IRQ_ENABLE, irq_before | (1u << tcs));
-
-	for (unsigned i = 0; i < count; i++) {
-		uint32_t cbase = RSC_TCS(tcs) + off_cmd + i * stride;
-		rpmh_wr(rsc_va + cbase + 0u, MSGID_WRITE_WAITED);
-		rpmh_wr(rsc_va + cbase + 4u, addrs[i]);
-		rpmh_wr(rsc_va + cbase + 8u, vals[i]);
+	uint32_t identity = rpmh_rd(rsc_va);
+	if (identity == UINT32_MAX) {
+		lck_mtx_unlock(&annibale_rpmh_lock);
+		return RPMH_TCS_NOT_SUBMITTED;
 	}
-	rpmh_wr(rsc_va + RSC_TCS(tcs) + off_wait, mask);
-	rpmh_wr(rsc_va + RSC_TCS(tcs) + off_en, mask);
-	ctrl = rpmh_rd(rsc_va + RSC_TCS(tcs) + off_ctrl) & ~(TCS_TRIGGER | TCS_ACTIVE_MODE);
-	rpmh_wr(rsc_va + RSC_TCS(tcs) + off_ctrl, ctrl | TCS_ACTIVE_MODE);
-	rpmh_wr(rsc_va + RSC_TCS(tcs) + off_ctrl, ctrl | TCS_ACTIVE_MODE | TCS_TRIGGER);
+	uint32_t major = (identity >> 16) & 0xffu;
+	const struct rpmh_tcs_layout layout = major >= 3u ?
+	    (struct rpmh_tcs_layout){ 0x20u, 0x24u, 0x28u, 0x2cu, 0x34u, 24u } :
+	    (struct rpmh_tcs_layout){ 0x10u, 0x14u, 0x18u, 0x1cu, 0x30u, 20u };
 
-	for (unsigned poll = 0; poll < 2000u; poll++) {
-		done = rpmh_rd(rsc_va + RSC_IRQ_STATUS) & (1u << tcs);
-		if (done != 0 && rpmh_rd(rsc_va + RSC_TCS(tcs) + off_stat) != 0) {
+	unsigned slot = RSC_ACTIVE_SLOTS;
+	for (unsigned attempt = 0; attempt < idle_polls; attempt++) {
+		bool conflict = false;
+		for (unsigned i = 0; i < RSC_ACTIVE_SLOTS; i++) {
+			struct rpmh_inflight *request = &rpmh_inflight[i];
+			if (request->count != 0 && !request->diagnostic) {
+				(void)rpmh_tcs_reclaim(i, &layout);
+			}
+			if (rpmh_tcs_conflicts(request, addrs, count)) {
+				if (request->diagnostic != RPMH_DIAGNOSTIC_NONE) {
+					enum rpmh_tcs_result result = request->diagnostic == RPMH_DIAGNOSTIC_RUNNING ?
+					    RPMH_TCS_DIAGNOSTIC_BUSY : RPMH_TCS_NOT_SUBMITTED;
+					lck_mtx_unlock(&annibale_rpmh_lock);
+					return result;
+				}
+				conflict = true;
+			}
+			if (request->count == 0) {
+				uint32_t base = RSC_TCS(i);
+				uint32_t control = rpmh_rd(rsc_va + base + layout.control);
+				uint32_t enabled = rpmh_rd(rsc_va + base + layout.enable);
+				uint32_t status = rpmh_rd(rsc_va + base + layout.status);
+				bool foreign = (control & TCS_TRIGGER) != 0 || enabled != 0;
+				if (i == 0 && foreign && rpmh_tcs0_inherited_idle(identity, &layout, control, status, enabled)) {
+					foreign = false;
+				}
+				conflict |= foreign;
+				if (!foreign && (slots & (1u << i)) != 0 && slot == RSC_ACTIVE_SLOTS && status == 1) {
+					slot = i;
+				}
+			}
+		}
+		if (slot != RSC_ACTIVE_SLOTS && !conflict) {
 			break;
 		}
-		done = 0;
-		delay_for_interval(25, NSEC_PER_USEC);
+		slot = RSC_ACTIVE_SLOTS;
+		if (attempt + 1u < idle_polls) {
+			delay_for_interval(idle_interval_us, NSEC_PER_USEC);
+		}
+	}
+	if (slot == RSC_ACTIVE_SLOTS) {
+		lck_mtx_unlock(&annibale_rpmh_lock);
+		return RPMH_TCS_NOT_SUBMITTED;
 	}
 
-	/* Restore TCS control, enable, wait, and IRQ mask so TCS0..2 stay clean for all callers. */
-	ctrl = rpmh_rd(rsc_va + RSC_TCS(tcs) + off_ctrl);
-	rpmh_wr(rsc_va + RSC_TCS(tcs) + off_ctrl, ctrl & ~TCS_TRIGGER);
-	rpmh_wr(rsc_va + RSC_TCS(tcs) + off_ctrl, ctrl & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
-	rpmh_wr(rsc_va + RSC_TCS(tcs) + off_en, 0);
-	rpmh_wr(rsc_va + RSC_TCS(tcs) + off_wait, 0);
-	rpmh_wr(rsc_va + RSC_IRQ_CLEAR, 1u << tcs);
-	rpmh_wr(rsc_va + RSC_IRQ_ENABLE, irq_before);
+	uint32_t base = RSC_TCS(slot), bit = 1u << slot;
+	uint32_t mask = (1u << count) - 1u;
+	uint32_t irq_before = rpmh_rd(rsc_va + RSC_IRQ_ENABLE);
+	uint32_t control = rpmh_rd(rsc_va + base + layout.control);
+	uint32_t irq = rpmh_rd(rsc_va + RSC_IRQ_STATUS);
+	if (irq_before == UINT32_MAX || irq == UINT32_MAX) {
+		lck_mtx_unlock(&annibale_rpmh_lock);
+		return RPMH_TCS_NOT_SUBMITTED;
+	}
+	rpmh_wr(rsc_va + RSC_IRQ_CLEAR, bit);
+	irq = rpmh_rd(rsc_va + RSC_IRQ_STATUS);
+	if (irq == UINT32_MAX || (irq & bit) != 0) {
+		lck_mtx_unlock(&annibale_rpmh_lock);
+		return RPMH_TCS_NOT_SUBMITTED;
+	}
+	if ((control & TCS_TRIGGER) != 0) {
+		rpmh_wr(rsc_va + base + layout.control, control & ~TCS_TRIGGER);
+	}
+	control &= ~(TCS_TRIGGER | TCS_ACTIVE_MODE);
+	rpmh_wr(rsc_va + base + layout.control, control);
+	for (unsigned i = 0; i < count; i++) {
+		uint32_t command = base + layout.command + i * layout.stride;
+		rpmh_wr(rsc_va + command, MSGID_WRITE_WAITED);
+		rpmh_wr(rsc_va + command + 4u, addrs[i]);
+		rpmh_wr(rsc_va + command + 8u, vals[i]);
+	}
+	rpmh_wr(rsc_va + base + layout.wait, mask);
+	rpmh_wr(rsc_va + base + layout.enable, mask);
+	rpmh_wr(rsc_va + RSC_IRQ_ENABLE, irq_before | bit);
+
+	struct rpmh_inflight *request = &rpmh_inflight[slot];
+	memcpy(request->addresses, addrs, count * sizeof(addrs[0]));
+	request->count = count;
+	request->irq_was_enabled = (irq_before & bit) != 0;
+	if (slot == 0) {
+		rpmh_tcs0_started = true;
+	}
+	rpmh_wr(rsc_va + base + layout.control, control | TCS_ACTIVE_MODE);
+	rpmh_wr(rsc_va + base + layout.control, control | TCS_ACTIVE_MODE | TCS_TRIGGER);
+
+	for (unsigned poll = 0; poll < 2000u; poll++) {
+		if (rpmh_tcs_reclaim(slot, &layout)) {
+			lck_mtx_unlock(&annibale_rpmh_lock);
+			return RPMH_TCS_COMPLETED;
+		}
+		delay_for_interval(interval_us, NSEC_PER_USEC);
+	}
+	/* The next caller reclaims the slot only after the matching completion. */
 	lck_mtx_unlock(&annibale_rpmh_lock);
-	return done != 0 ? RPMH_TCS_COMPLETED : RPMH_TCS_UNCONFIRMED;
+	return RPMH_TCS_UNCONFIRMED;
+}
+
+static enum rpmh_tcs_result
+rpmh_tcs_send(const uint32_t *addrs, const uint32_t *vals, unsigned count)
+{
+	return rpmh_tcs_send_slots(addrs, vals, count, (1u << RSC_ACTIVE_SLOTS) - 1u, 200u, 50u, 25u);
+}
+
+bool
+annibale_rpmh_tcs_send_fixed(unsigned slot, const uint32_t *addrs, const uint32_t *vals, unsigned count,
+    bool wait_idle)
+{
+	return slot < RSC_ACTIVE_SLOTS &&
+	       rpmh_tcs_send_slots(addrs, vals, count, 1u << slot, wait_idle ? 2001u : 1u, 100u, 100u) ==
+	       RPMH_TCS_COMPLETED;
+}
+
+/* The diagnostic publishes its ARC floor under the request lock before releasing its reservation. */
+static bool
+rpmh_arc_wait_for_diagnostic(uint32_t addr)
+{
+	uint64_t deadline;
+	clock_interval_to_deadline(200u, NSEC_PER_MSEC, &deadline);
+	lck_mtx_lock(&annibale_rpmh_lock);
+	for (unsigned i = 0; i < RSC_ACTIVE_SLOTS; i++) {
+		struct rpmh_inflight *request = &rpmh_inflight[i];
+		while (request->diagnostic == RPMH_DIAGNOSTIC_RUNNING && rpmh_tcs_conflicts(request, &addr, 1u)) {
+			if (lck_mtx_sleep_deadline(&annibale_rpmh_lock, LCK_SLEEP_DEFAULT,
+			    (event_t)rpmh_inflight, THREAD_UNINT, deadline) != THREAD_AWAKENED) {
+				lck_mtx_unlock(&annibale_rpmh_lock);
+				return false;
+			}
+		}
+	}
+	lck_mtx_unlock(&annibale_rpmh_lock);
+	return true;
 }
 
 bool
@@ -294,28 +485,47 @@ rpmh_request_of(uint32_t addr)
 	return spare;
 }
 
-bool
-annibale_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level)
-{
-	const uint8_t *data = NULL;
-	uint32_t len = 0, addr, level = 0, selector = 0;
-	struct rpmh_request *r;
-	bool matched = false, ok = false;
+/* The explicit Adreno clock preparation confirms at most these two ARC floors. */
+static struct {
+	uint32_t address, level;
+} rpmh_diagnostic_arc_floors[2];
 
-	if (client >= ANNIBALE_RPMH_CLIENTS) {
-		return false;
+void
+annibale_rpmh_arc_record_diagnostic_floors(const uint32_t addresses[2], const uint32_t levels[2])
+{
+	lck_mtx_lock(&annibale_rpmh_request_lock);
+	for (unsigned i = 0; i < 2u; i++) {
+		if (levels[i] != 0) {
+			rpmh_diagnostic_arc_floors[i].address = addresses[i];
+			rpmh_diagnostic_arc_floors[i].level = levels[i];
+		}
 	}
-	addr = annibale_cmd_db_lookup(name, &data, &len);
-	if (addr == 0 || data == NULL || len < 2u) {
-		return false;
-	}
+	lck_mtx_unlock(&annibale_rpmh_request_lock);
+}
+
+static enum rpmh_tcs_result
+rpmh_arc_submit(uint32_t client, uint32_t addr, const uint8_t *data, uint32_t len, uint32_t min_level)
+{
+	uint32_t level = 0, selector = 0;
+	struct rpmh_request *r;
+	bool matched = false;
+	enum rpmh_tcs_result result = RPMH_TCS_NOT_SUBMITTED;
+
 	lck_mtx_lock(&annibale_rpmh_request_lock);
 	r = rpmh_request_of(addr);
 	if (r != NULL) {
-		r->addr = addr;
-		r->level[client] = min_level;
+		struct rpmh_request request = *r;
+
+		request.addr = addr;
+		request.level[client] = min_level;
+		for (unsigned i = 0; i < 2u; i++) {
+			if (rpmh_diagnostic_arc_floors[i].address == addr) {
+				level = rpmh_diagnostic_arc_floors[i].level;
+				break;
+			}
+		}
 		for (unsigned c = 0; c < ANNIBALE_RPMH_CLIENTS; c++) {
-			level = r->level[c] > level ? r->level[c] : level;
+			level = request.level[c] > level ? request.level[c] : level;
 		}
 		if (level == 0) {
 			matched = true;
@@ -328,10 +538,35 @@ annibale_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level)
 				break;
 			}
 		}
-		ok = matched && annibale_rpmh_tcs_send(&addr, &selector, 1u);
+		if (matched) {
+			result = rpmh_tcs_send(&addr, &selector, 1u);
+			if (result == RPMH_TCS_COMPLETED || result == RPMH_TCS_UNCONFIRMED) {
+				*r = request;
+			}
+		}
 	}
 	lck_mtx_unlock(&annibale_rpmh_request_lock);
-	return ok;
+	return result;
+}
+
+bool
+annibale_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level)
+{
+	const uint8_t *data = NULL;
+	uint32_t len = 0;
+
+	if (client >= ANNIBALE_RPMH_CLIENTS) {
+		return false;
+	}
+	uint32_t addr = annibale_cmd_db_lookup(name, &data, &len);
+	if (addr == 0 || data == NULL || len < 2u) {
+		return false;
+	}
+	enum rpmh_tcs_result result = rpmh_arc_submit(client, addr, data, len, min_level);
+	if (result == RPMH_TCS_DIAGNOSTIC_BUSY && rpmh_arc_wait_for_diagnostic(addr)) {
+		result = rpmh_arc_submit(client, addr, data, len, min_level);
+	}
+	return result == RPMH_TCS_COMPLETED;
 }
 
 bool
@@ -370,7 +605,7 @@ annibale_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, ui
 		enum rpmh_tcs_result result = rpmh_tcs_send(&addr, &cmd, 1u);
 
 		/* Keep the submitted request when a completion timeout leaves its effect unknown. */
-		if (result != RPMH_TCS_NOT_SUBMITTED) {
+		if (result == RPMH_TCS_COMPLETED || result == RPMH_TCS_UNCONFIRMED) {
 			*r = request;
 		}
 		ok = result == RPMH_TCS_COMPLETED;

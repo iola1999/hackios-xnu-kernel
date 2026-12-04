@@ -78,27 +78,6 @@ poll(vm_offset_t reg, uint32_t mask, uint32_t value, uint32_t step_us, uint32_t 
 #define CMD_DB_PHYS             0x81c60000UL        /* aop_cmd_db_region, as annibale_goodix.c's board_setup() */
 #define CMD_DB_SIZE             0x20000UL
 
-/*
- * DRV2's qcom,tcs-config lists three ACTIVE sets first, so slot sets 0-2 are active ones; the
- * touch driver uses set 0 and adreno8_rpmh.c set 1, this file set 2. Layout of RSC v3 (rpmh-rsc.c):
- * the interrupt registers at 0xd00 hold one bit per set; each set is 0x2a0 long from 0xd00.
- */
-#define DRV_IRQ_ENABLE          0xd00
-#define DRV_IRQ_STATUS          0xd04
-#define DRV_IRQ_CLEAR           0xd08
-#define TCS_BIT                 (1u << 2)
-#define TCS_BASE                (0xd00 + 2 * 0x2a0)
-#define TCS_WAIT                (TCS_BASE + 0x20)
-#define TCS_CONTROL             (TCS_BASE + 0x24)
-#define TCS_STATUS              (TCS_BASE + 0x28)    /* not 0 when idle (rpmh-rsc.c tcs_is_free) */
-#define TCS_CMD_ENABLE          (TCS_BASE + 0x2c)
-#define TCS_MSGID(n)            (TCS_BASE + 0x34 + 24 * (n))
-#define TCS_ADDR(n)             (TCS_MSGID(n) + 4)
-#define TCS_DATA(n)             (TCS_MSGID(n) + 8)
-#define TCS_CONTROL_ENABLE      (1u << 16)
-#define TCS_CONTROL_TRIGGER     (1u << 24)
-#define MSGID_WRITE_RESPONSE    0x10108             /* write, 4 bytes, response requested */
-
 #define VRM_VOLTAGE             0                   /* millivolts */
 #define VRM_ENABLE              4
 #define VRM_MODE                8
@@ -146,43 +125,6 @@ rpmh_address(const char *name)
 		}
 	}
 	return 0;
-}
-
-/* Up to three writes in one transaction on slot set 2, waited for. The shared interrupt registers are
- * changed only in this set's bit. */
-static bool
-rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
-{
-	uint32_t mask = (1u << count) - 1;
-	bool done;
-
-	annibale_rpmh_tcs_lock();
-	if (rd(rsc + TCS_STATUS) == 0 || (rd(rsc + TCS_CONTROL) & TCS_CONTROL_TRIGGER) != 0) {
-		printf("pcie: power: RPMh slot set 2 is busy (status %#x, control %#x)\n", rd(rsc + TCS_STATUS),
-		    rd(rsc + TCS_CONTROL));
-		annibale_rpmh_tcs_unlock();
-		return false;
-	}
-	wr(rsc + TCS_CONTROL, 0);
-	wr(rsc + DRV_IRQ_CLEAR, TCS_BIT);
-	for (unsigned i = 0; i < count; i++) {
-		wr(rsc + TCS_MSGID(i), MSGID_WRITE_RESPONSE);
-		wr(rsc + TCS_ADDR(i), address[i]);
-		wr(rsc + TCS_DATA(i), data[i]);
-	}
-	wr(rsc + TCS_WAIT, mask);
-	wr(rsc + TCS_CMD_ENABLE, mask);
-	wr(rsc + DRV_IRQ_ENABLE, rd(rsc + DRV_IRQ_ENABLE) | TCS_BIT);
-	wr(rsc + TCS_CONTROL, TCS_CONTROL_ENABLE);
-	wr(rsc + TCS_CONTROL, TCS_CONTROL_ENABLE | TCS_CONTROL_TRIGGER);
-	done = poll(rsc + DRV_IRQ_STATUS, TCS_BIT, TCS_BIT, 100, 200000, "the RPMh request's completion");
-	wr(rsc + TCS_CONTROL, 0);
-	wr(rsc + TCS_CMD_ENABLE, 0);
-	wr(rsc + TCS_WAIT, 0);
-	wr(rsc + DRV_IRQ_CLEAR, TCS_BIT);
-	wr(rsc + DRV_IRQ_ENABLE, rd(rsc + DRV_IRQ_ENABLE) & ~TCS_BIT);
-	annibale_rpmh_tcs_unlock();
-	return done;
 }
 
 /*
@@ -252,7 +194,7 @@ supplies_on(const uint32_t *found, uint32_t xo)
 			printf("pcie: power: %u mV for %s is outside %u-%u uV; refused\n", s->mv, s->name, s->min_uv, s->max_uv);
 			return false;
 		}
-		if (!rpmh_write(address, data, s->ldo || smps_hpm ? 3 : 2)) {
+		if (!annibale_rpmh_tcs_send_fixed(2u, address, data, s->ldo || smps_hpm ? 3 : 2, false)) {
 			printf("pcie: power: the vote for %s was not confirmed\n", s->name);
 			return false;
 		}
@@ -261,7 +203,7 @@ supplies_on(const uint32_t *found, uint32_t xo)
 	{
 		uint32_t address = xo + VRM_CLOCK_ENABLE, data = 1;
 
-		if (!rpmh_write(&address, &data, 1)) {
+		if (!annibale_rpmh_tcs_send_fixed(2u, &address, &data, 1, false)) {
 			printf("pcie: power: the vote for %s was not confirmed\n", XO_NAME);
 			return false;
 		}

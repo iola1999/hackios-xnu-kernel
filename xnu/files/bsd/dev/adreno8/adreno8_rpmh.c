@@ -8,6 +8,7 @@
  * RSC v3.8 uses an eight-byte message; the four-byte change applies from v4.5.
  */
 #include "adreno8_rpmh_private.h"
+#include <sys/annibale_rpmh.h>
 
 #define printf adreno8_say
 #define ARC_IRQ_ENABLE 0xd00u
@@ -22,7 +23,8 @@
 #define ARC_DATA 0xfdcu
 #define ARC_COMMAND_STATUS 0xfe0u
 #define ARC_RESPONSE 0xfe4u
-#define ARC_TCS_BIT (1u << 1)
+#define ARC_TCS_SLOT 1u
+#define ARC_TCS_BIT (1u << ARC_TCS_SLOT)
 #define ARC_AMC_ENABLE (1u << 16)
 #define ARC_AMC_TRIGGER (1u << 24)
 #define ARC_COMMAND_DONE ((1u << 8) | (1u << 16))
@@ -70,7 +72,7 @@ arc_identity(void)
 }
 
 static bool
-arc_transfer(struct arc_vote *vote, bool write)
+arc_transfer_locked(struct arc_vote *vote, bool write, bool *touched)
 {
 	uint32_t address = vote->address, control, irq_before, irq, command = 0, response;
 	if (!arc_identity() || (write && vote->selector >= vote->count)) return false;
@@ -87,6 +89,7 @@ arc_transfer(struct arc_vote *vote, bool write)
 
 	/* A failed write or an unanswered request has no verified cancellation path.
 	 * The reset requirement precedes the first write and remains set after success. */
+	*touched = true;
 	adreno8_reset_required = true;
 	if (!arc_write("TCS1 clear trigger", ARC_CONTROL, control & ~ARC_AMC_TRIGGER) ||
 	    !arc_write("TCS1 clear enable", ARC_CONTROL, 0) ||
@@ -107,16 +110,18 @@ arc_transfer(struct arc_vote *vote, bool write)
 	adreno8_settle();
 
 	/* Match the upstream ten-second completion bound without per-poll log output. */
+	annibale_rpmh_tcs_unlock();
 	for (unsigned poll = 0; poll < 100000; poll++) {
 		irq = adreno8_rd(arc_rsc.base + ARC_IRQ_STATUS);
 		adreno8_settle();
-		if (irq == 0xffffffffu) {
-			printf("adreno8: ARC poll returned an unreadable IRQ status; retain TCS1 until reset\n");
-			return false;
-		}
-		if (irq & ARC_TCS_BIT)
+		if (irq == 0xffffffffu || (irq & ARC_TCS_BIT) != 0)
 			break;
 		adreno8_sleep_us(100);
+	}
+	annibale_rpmh_tcs_lock();
+	if (irq == 0xffffffffu) {
+		printf("adreno8: ARC poll returned an unreadable IRQ status; retain TCS1 until reset\n");
+		return false;
 	}
 	irq = arc_read("irq status after request", ARC_IRQ_STATUS);
 	if (irq != 0xffffffffu && (irq & ARC_TCS_BIT))
@@ -152,13 +157,58 @@ arc_transfer(struct arc_vote *vote, bool write)
 		return false;
 	irq = arc_read("irq enable before restore", ARC_IRQ_ENABLE);
 	if (irq == 0xffffffffu ||
-	    !arc_write("irq restore TCS1 bit", ARC_IRQ_ENABLE, irq & ~(ARC_TCS_BIT & ~irq_before)))
+	    !arc_write("irq restore TCS1 bit", ARC_IRQ_ENABLE, (irq & ~ARC_TCS_BIT) | (irq_before & ARC_TCS_BIT)))
 		return false;
 	return true;
 }
 
+struct arc_sequence {
+	uint32_t addresses[2];
+	uint32_t levels[2];
+	uint32_t retained_address;
+};
+
+static const char *const arc_resources[] = { "cx.lvl", "mx.lvl" };
+
 static bool
-arc_resource_read(const char *resource, struct arc_vote *vote)
+arc_sequence_begin(struct arc_sequence *sequence)
+{
+	for (unsigned i = 0; i < 2u; i++) {
+		sequence->addresses[i] = annibale_cmd_db_lookup(arc_resources[i], NULL, NULL);
+	}
+	annibale_rpmh_tcs_lock();
+	bool ok = annibale_rpmh_tcs_reserve_diagnostic_locked(ARC_TCS_SLOT, sequence->addresses);
+	annibale_rpmh_tcs_unlock();
+	return ok;
+}
+
+static void
+arc_sequence_end(const struct arc_sequence *sequence)
+{
+	/* The request lock precedes the TCS lock in ordinary senders. */
+	annibale_rpmh_arc_record_diagnostic_floors(sequence->addresses, sequence->levels);
+	annibale_rpmh_tcs_lock();
+	annibale_rpmh_tcs_finish_diagnostic_locked(ARC_TCS_SLOT, sequence->retained_address);
+	annibale_rpmh_tcs_unlock();
+}
+
+static bool
+arc_transfer(struct arc_sequence *sequence, struct arc_vote *vote, bool write)
+{
+	if (vote->address != sequence->addresses[0] && vote->address != sequence->addresses[1])
+		return false;
+
+	bool touched = false;
+	annibale_rpmh_tcs_lock();
+	bool ok = arc_transfer_locked(vote, write, &touched);
+	if (!ok && touched)
+		sequence->retained_address = vote->address;
+	annibale_rpmh_tcs_unlock();
+	return ok;
+}
+
+static bool
+arc_resource_read(struct arc_sequence *sequence, const char *resource, struct arc_vote *vote)
 {
 	vote->count = 0;
 	vote->address = adreno8_rpmh_lookup(resource, vote->levels, &vote->count, NULL, NULL);
@@ -167,7 +217,7 @@ arc_resource_read(const char *resource, struct arc_vote *vote)
 		printf("adreno8: ARC read has no valid %s address and level table\n", resource);
 		return false;
 	}
-	if (!arc_transfer(vote, false)) return false;
+	if (!arc_transfer(sequence, vote, false)) return false;
 	printf("adreno8: ARC %s response selector %u, level %u; read completed, host cold reset required\n",
 	    resource, vote->selector, vote->levels[vote->selector]);
 	return true;
@@ -191,33 +241,23 @@ adreno8_rpmh_arc_read(void)
 		printf("adreno8: ARC read requires explicit touchscreen=0 to exclude the other DRV2 writer\n");
 		return false;
 	}
-	/* Reuse TCS1 only after the preceding read has completed and restored it. */
-	if (!arc_resource_read("cx.lvl", &vote) || !arc_resource_read("mx.lvl", &vote))
+	struct arc_sequence sequence = { .addresses = { 0 } };
+	if (!arc_sequence_begin(&sequence))
+		return false;
+	bool ok = arc_resource_read(&sequence, arc_resources[0], &vote) &&
+	    arc_resource_read(&sequence, arc_resources[1], &vote);
+	arc_sequence_end(&sequence);
+	if (!ok)
 		return false;
 	arc_state = ARC_READ_COMPLETE;
 	return true;
 }
 
-bool
-adreno8_rpmh_clock_prepare(void)
+static bool
+arc_clock_prepare(struct arc_sequence *sequence, bool highest)
 {
 	struct arc_vote votes[2];
-	uint32_t zero = 1, required[2];
-	const char *names[] = {"cx.lvl", "mx.lvl"};
-	const char *arguments[] = {"touchscreen", "wfi", "wfe_mode"};
-
-	if (adreno8_gmu_from_pll == 0) return true;
-	if (adreno8_gmu_from_pll > 2 || arc_state == ARC_CLOSED) return false;
-	bool highest = adreno8_gmu_from_pll == 2, read_used = arc_state != ARC_COLD;
-	arc_state = ARC_CLOSED;
-	if (highest && (adreno8_step != 5 ||
-	    (adreno8_newest_step != 5 && adreno8_newest_step < 17) || read_used)) return false;
-	for (unsigned i = 0; i < 3; i++) {
-		if (!PE_parse_boot_argn(arguments[i], &zero, sizeof(zero)) || zero != 0) {
-			printf("adreno8: ARC clock votes require explicit %s=0\n", arguments[i]);
-			return false;
-		}
-	}
+	uint32_t required[2];
 	if (!arc_identity()) return false;
 	/* The diagnostic has no sleep/wake cache or CPU_PM transition. Keep the
 	 * observed sleep/wake/fast TCSes empty; only active AMC requests are issued. */
@@ -238,11 +278,11 @@ adreno8_rpmh_clock_prepare(void)
 		for (unsigned i = 0; i < 2; i++) {
 			const uint8_t *data = NULL;
 			unsigned length = 0, count = i == 0 ? 11 : 10;
-			votes[i].address = adreno8_rpmh_lookup(names[i], votes[i].levels, &votes[i].count, &data, &length);
+			votes[i].address = adreno8_rpmh_lookup(arc_resources[i], votes[i].levels, &votes[i].count, &data, &length);
 			if (votes[i].address != 0x30000u + i * 0x10u || votes[i].count != count ||
 			    !data || length < 2 * count || length > 32 || (length & 1) ||
 			    memcmp(votes[i].levels, expected, count * sizeof(expected[0])) != 0) {
-				printf("adreno8: ARC highest-corner diagnostic has an unknown %s CMD DB map\n", names[i]);
+				printf("adreno8: ARC highest-corner diagnostic has an unknown %s CMD DB map\n", arc_resources[i]);
 				return false;
 			}
 			for (unsigned j = 0; j < length / 2; j++) {
@@ -252,16 +292,17 @@ adreno8_rpmh_clock_prepare(void)
 			votes[i].selector = count - 1;
 		}
 		for (unsigned i = 0; i < 2; i++) {
-			if (!arc_transfer(&votes[i], true)) return false;
+			if (!arc_transfer(sequence, &votes[i], true)) return false;
+			sequence->levels[i] = votes[i].levels[votes[i].selector];
 			printf("adreno8: ARC %s highest legal selector %u level %u WRITE completed; retained until cold reset\n",
-			    names[i], votes[i].selector, votes[i].levels[votes[i].selector]);
+			    arc_resources[i], votes[i].selector, votes[i].levels[votes[i].selector]);
 		}
 		return true;
 	}
 	/* gpucc-sun.c uses VDD_LOW (level 128) on both rails for GMU 650 MHz.
 	 * Keep any higher inherited DRV2 vote, including after the switch to 500 MHz. */
 	for (unsigned i = 0; i < 2; i++) {
-		if (!arc_resource_read(names[i], &votes[i]) || votes[i].levels[0] != 0)
+		if (!arc_resource_read(sequence, arc_resources[i], &votes[i]) || votes[i].levels[0] != 0)
 			return false;
 		required[i] = votes[i].count;
 		for (unsigned j = 1; j < votes[i].count; j++) {
@@ -275,11 +316,42 @@ adreno8_rpmh_clock_prepare(void)
 	for (unsigned i = 0; i < 2; i++) {
 		if (votes[i].selector != required[i]) {
 			votes[i].selector = required[i];
-			if (!arc_transfer(&votes[i], true) || !arc_transfer(&votes[i], false) ||
-			    votes[i].selector != required[i]) return false;
+			if (!arc_transfer(sequence, &votes[i], true))
+				return false;
+			if (!arc_transfer(sequence, &votes[i], false) || votes[i].selector != required[i]) {
+				sequence->retained_address = votes[i].address;
+				return false;
+			}
 		}
+		sequence->levels[i] = votes[i].levels[votes[i].selector];
 		printf("adreno8: ARC %s ACTIVE selector %u level %u held until cold reset\n",
-		    names[i], votes[i].selector, votes[i].levels[votes[i].selector]);
+		    arc_resources[i], votes[i].selector, votes[i].levels[votes[i].selector]);
 	}
 	return true;
+}
+
+bool
+adreno8_rpmh_clock_prepare(void)
+{
+	uint32_t zero = 1;
+	const char *arguments[] = {"touchscreen", "wfi", "wfe_mode"};
+
+	if (adreno8_gmu_from_pll == 0) return true;
+	if (adreno8_gmu_from_pll > 2 || arc_state == ARC_CLOSED) return false;
+	bool highest = adreno8_gmu_from_pll == 2, read_used = arc_state != ARC_COLD;
+	arc_state = ARC_CLOSED;
+	if (highest && (adreno8_step != 5 ||
+	    (adreno8_newest_step != 5 && adreno8_newest_step < 17) || read_used)) return false;
+	for (unsigned i = 0; i < 3; i++) {
+		if (!PE_parse_boot_argn(arguments[i], &zero, sizeof(zero)) || zero != 0) {
+			printf("adreno8: ARC clock votes require explicit %s=0\n", arguments[i]);
+			return false;
+		}
+	}
+	struct arc_sequence sequence = { .addresses = { 0 } };
+	if (!arc_sequence_begin(&sequence))
+		return false;
+	bool ok = arc_clock_prepare(&sequence, highest);
+	arc_sequence_end(&sequence);
+	return ok;
 }

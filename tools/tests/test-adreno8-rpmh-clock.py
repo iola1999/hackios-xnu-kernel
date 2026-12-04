@@ -168,6 +168,7 @@ int main(int argc,char **argv) {
     if(result && scenario!=1) {
         unsigned target=scenario==34?4:3;
         for(unsigned i=0;i<2;i++) assert(votes[i]==(inherited[i]>target?inherited[i]:target));
+        if (scenario == 0) assert(diagnostic_levels[0] == 128u && diagnostic_levels[1] == 128u);
         unsigned expected_writes=(inherited[0]<target)+(inherited[1]<target);
         assert(voltage_writes==expected_writes && adreno8_reset_required);
         assert(regs[ARC_CONTROL/4]==initial_control && !regs[ARC_ENABLE/4] && !regs[ARC_WAIT/4]);
@@ -344,6 +345,7 @@ int main(int argc,char **argv) {
     if(result) {
         assert(lookups==2 && triggers==2 && voltage_writes==2 && writes==34);
         assert(votes[0]==10 && votes[1]==9 && adreno8_reset_required);
+        assert(diagnostic_levels[0] == 480u && diagnostic_levels[1] == 448u);
         assert(regs[ARC_CONTROL/4]==ARC_AMC_ENABLE && !regs[ARC_ENABLE/4] && !regs[ARC_WAIT/4]);
         assert(regs[ARC_IRQ_STATUS/4]==4 && regs[ARC_IRQ_ENABLE/4]==((scenario==2?3u:1u)|(scenario==61?1u<<5:0)));
     }
@@ -374,7 +376,7 @@ def run(source, target, cases, reject=False, model=MODEL):
     (target / "check.cpp").write_text(model)
     binary = target / "check"
     subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
-                    "-Wno-missing-field-initializers", "-fsanitize=address,undefined",
+                    "-Wno-missing-field-initializers", "-DKERNEL", "-I", str(ROOT / "xnu/files/bsd"), "-fsanitize=address,undefined",
                     str(target / "check.cpp"), "-o", str(binary)], check=True)
     for args in cases:
         result = subprocess.run([str(binary), *map(str, args)], capture_output=True, text=True)
@@ -390,16 +392,17 @@ def main():
     cases += [(0, n) for n in range(1, 91) if n not in (8, 12, 22, 26, 38, 43, 53, 57, 69, 74, 84, 88)]
     mutations = [
         ("wrong_slot_offset", "#define ARC_MSGID 0xfd4u", "#define ARC_MSGID 0x1274u", (0,)),
-        ("wrong_slot_irq", "#define ARC_TCS_BIT (1u << 1)", "#define ARC_TCS_BIT (1u << 2)", (0,)),
+        ("wrong_slot_irq", "#define ARC_TCS_BIT (1u << ARC_TCS_SLOT)", "#define ARC_TCS_BIT (1u << 2)", (0,)),
         ("drop_inherited", "if (required[i] < votes[i].selector) required[i] = votes[i].selector;", "", (31,)),
         ("wrong_selector_units", "votes[i].selector = required[i];", "votes[i].selector = 128;", (0,)),
-        ("skip_write_ack", "if (!arc_transfer(&votes[i], true) ||", "if (false ||", (0,)),
-        ("skip_verify", "votes[i].selector != required[i]) return false;", "false) return false;", (47,)),
+        ("skip_write_ack", "if (!arc_transfer(sequence, &votes[i], true))\n", "if (false)\n", (0,)),
+        ("skip_verify", "if (!arc_transfer(sequence, &votes[i], false) || votes[i].selector != required[i]) {",
+         "if (!arc_transfer(sequence, &votes[i], false)) {", (47,)),
         ("allow_solver", "(solver & (1u << 24)) == 0", "true", (11,)),
         ("skip_sleep_guard", 'i = 3; i < 8', 'i = 8; i < 8', (13,)),
         ("ignore_touch", 'zero != 0', 'false', (4,)),
         ("repeat", "adreno8_gmu_from_pll > 2 || arc_state == ARC_CLOSED", "adreno8_gmu_from_pll > 2", (0,)),
-        ("irq_peer_loss", "irq & ~(ARC_TCS_BIT & ~irq_before)", "irq_before", (49,)),
+        ("irq_peer_loss", "(irq & ~ARC_TCS_BIT) | (irq_before & ARC_TCS_BIT)", "irq_before", (49,)),
         ("write_read_message", "write ? 0x10108u : 0x108u", "0x108u", (0,)),
         ("timeout_cleanup", 'printf("adreno8: ARC transaction completion unconfirmed;',
          'arc_write("premature cleanup", ARC_ENABLE, 0); printf("adreno8: ARC transaction completion unconfirmed;', (42,)),
@@ -427,8 +430,8 @@ def main():
             ("highest_padding", "level != (j < count ? expected[j] : 0)", "false && level != (j < count ? expected[j] : 0)", (27,)),
             ("highest_length", "length > 32 ||", "", (29,)),
             ("highest_selector", "votes[i].selector = count - 1;", "votes[i].selector = 3;", (0,)),
-            ("highest_missing_ack", "if (!arc_transfer(&votes[i], true)) return false;", "if (false) return false;", (0,)),
-            ("highest_arc_read", "if (!arc_transfer(&votes[i], true)) return false;", "if (!arc_transfer(&votes[i], false)) return false;", (0,)),
+            ("highest_missing_ack", "if (!arc_transfer(sequence, &votes[i], true)) return false;", "if (false) return false;", (0,)),
+            ("highest_arc_read", "if (!arc_transfer(sequence, &votes[i], true)) return false;", "if (!arc_transfer(sequence, &votes[i], false)) return false;", (0,)),
         ]
         for name, old, new, case in highest_mutations:
             assert production.count(old) == 1, name

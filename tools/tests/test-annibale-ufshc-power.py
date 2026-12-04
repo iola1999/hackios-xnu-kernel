@@ -89,8 +89,10 @@ static enum rpmh_tcs_result rpmh_tcs_send(const uint32_t *a, const uint32_t *v, 
     }}
     return RPMH_TCS_COMPLETED;
 }}
-static bool annibale_rpmh_tcs_send(const uint32_t *a, const uint32_t *v, unsigned n) {{
-    return rpmh_tcs_send(a, v, n) == RPMH_TCS_COMPLETED;
+static bool rpmh_arc_wait_for_diagnostic(uint32_t addr) {{
+    (void)addr;
+    assert(!"non-diagnostic fixture reached the diagnostic wait");
+    return false;
 }}
 #define CX  0
 #define MX  1

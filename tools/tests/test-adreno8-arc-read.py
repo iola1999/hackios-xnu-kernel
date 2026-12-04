@@ -31,6 +31,34 @@ static void adreno8_settle(void);
 static void adreno8_sleep_us(uint32_t);
 static uint32_t adreno8_rpmh_lookup(const char *, uint16_t *, unsigned *, const uint8_t **, unsigned *);
 static int adreno8_say(const char *format, ...) { (void)format; return 0; }
+static bool drv2_locked, diagnostic_reserved;
+static uint32_t diagnostic_mx = 0x30010u, diagnostic_levels[2];
+uint32_t annibale_cmd_db_lookup(const char *name, const uint8_t **aux, uint32_t *length)
+{
+    assert(!aux && !length && !drv2_locked);
+    return strcmp(name, "cx.lvl") == 0 ? 0x30000u : diagnostic_mx;
+}
+void annibale_rpmh_tcs_lock(void) { assert(!drv2_locked); drv2_locked = true; }
+void annibale_rpmh_tcs_unlock(void) { assert(drv2_locked); drv2_locked = false; }
+bool annibale_rpmh_tcs_reserve_diagnostic_locked(unsigned slot, const uint32_t addresses[2])
+{
+    assert(drv2_locked && slot == 1 && addresses[0] == 0x30000u && addresses[1] == diagnostic_mx);
+    if (diagnostic_reserved) return false;
+    diagnostic_reserved = true;
+    return true;
+}
+void annibale_rpmh_tcs_finish_diagnostic_locked(unsigned slot, uint32_t retained_address)
+{
+    assert(drv2_locked && slot == 1 && diagnostic_reserved);
+    assert(retained_address == 0 || retained_address == 0x30000u || retained_address == diagnostic_mx);
+    diagnostic_reserved = retained_address != 0;
+}
+void annibale_rpmh_arc_record_diagnostic_floors(const uint32_t addresses[2], const uint32_t levels[2])
+{
+    assert(!drv2_locked && diagnostic_reserved && addresses[0] == 0x30000u && addresses[1] == diagnostic_mx);
+    memcpy(diagnostic_levels, levels, sizeof(diagnostic_levels));
+}
+
 #endif
 '''
 HARNESS = r'''
@@ -53,7 +81,12 @@ static bool PE_parse_boot_argn(const char *name, void *out, unsigned size) {
     return touch_present;
 }
 static void adreno8_settle(void) {}
-static void adreno8_sleep_us(uint32_t us) { assert(us == 100); sleeps++; }
+static void adreno8_sleep_us(uint32_t us)
+{
+    assert(us == 100 && !drv2_locked && diagnostic_reserved);
+    if (scenario == 28) regs[ARC_IRQ_ENABLE / 4] |= 1u << 5;
+    sleeps++;
+}
 static uint32_t adreno8_rpmh_lookup(const char *name, uint16_t *levels, unsigned *count,
                                   const uint8_t **data, unsigned *length) {
     assert(!data && !length && lookups < 2);
@@ -82,7 +115,7 @@ static uint32_t adreno8_get(struct adreno8_block *b, const char *name, uint32_t 
     if ((scenario == 27 || (scenario == 47 && lookups == 2)) &&
         !strcmp(name, "irq enable before request"))
         regs[ARC_IRQ_ENABLE / 4] |= 1u << 5;
-    if ((scenario == 28 || (scenario == 54 && lookups == 2)) &&
+    if ((scenario == 54 && lookups == 2) &&
         !strcmp(name, "irq enable before restore"))
         regs[ARC_IRQ_ENABLE / 4] |= 1u << 5;
     if ((scenario == 30 || (scenario == 49 && lookups == 2)) &&
@@ -93,7 +126,7 @@ static uint32_t adreno8_get(struct adreno8_block *b, const char *name, uint32_t 
 }
 static void adreno8_put(struct adreno8_block *b, const char *name, uint32_t off, uint32_t value) {
     (void)name;
-    assert(!poisoned_poll && adreno8_reset_required && b->phys == 0x16520000);
+    assert(drv2_locked && diagnostic_reserved && !poisoned_poll && adreno8_reset_required && b->phys == 0x16520000);
     assert(off == ARC_CONTROL || off == ARC_ENABLE || off == ARC_MSGID ||
            off == ARC_ADDRESS || off == ARC_IRQ_ENABLE || off == ARC_IRQ_CLEAR);
     writes++;
@@ -183,6 +216,7 @@ static void prepare(void) {
 int main(int argc, char **argv) {
     assert(argc >= 2); scenario = strtoul(argv[1], NULL, 0);
     if (argc == 3) fail_at = strtoul(argv[2], NULL, 0);
+    diagnostic_mx = 0x30004u;
     prepare();
     bool result = adreno8_rpmh_arc_read();
     bool success = scenario == 20 || scenario == 21 || scenario == 22 || scenario == 28 ||
@@ -216,6 +250,8 @@ int main(int argc, char **argv) {
         if (scenario == 59) assert(polls == 1 && !sleeps && !done);
         if (scenario >= 20 && scenario <= 30 && !success) assert(lookups == 1);
     }
+    assert(!drv2_locked && diagnostic_levels[0] == 0 && diagnostic_levels[1] == 0);
+    assert(diagnostic_reserved == (fail_at || (!success && writes != 0 && !(writes == 14 && triggers == 1))));
     assert(regs[ARC_DATA / 4] == 0xdeadbeef);
     assert(regs[0xd2c / 4] == before[0xd2c / 4] && regs[0xfd0 / 4] == before[0xfd0 / 4]);
     unsigned saved_writes = writes, saved_reads = reads;
@@ -232,7 +268,7 @@ def run(source, directory, scenarios, reject=False):
     (directory / "adreno8_rpmh.c").write_text(source)
     path, binary = directory / "check.c", directory / "check"
     path.write_text(HARNESS)
-    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers",
+    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers", "-DKERNEL", "-I", str(ROOT / "xnu/files/bsd"),
                     "-fsanitize=address,undefined", str(path), "-o", str(binary)], check=True)
     for args in scenarios:
         result = subprocess.run([str(binary), *map(str, args)], capture_output=True)
@@ -264,12 +300,12 @@ def main():
                  'arc_read("TCS1 ARC response", 0xfdc)', (20,)),
                 ("timeout_cleanup", 'printf("adreno8: ARC transaction completion unconfirmed;',
                  'arc_write("premature clear", ARC_ENABLE, 0); printf("adreno8: ARC transaction completion unconfirmed;', (23,)),
-                ("irq_snapshot_restore", "irq & ~(ARC_TCS_BIT & ~irq_before)", "irq_before", (28,)),
+                ("irq_snapshot_restore", "(irq & ~ARC_TCS_BIT) | (irq_before & ARC_TCS_BIT)", "irq_before", (28,)),
                 ("clear_peer_irq", "ARC_IRQ_CLEAR, ARC_TCS_BIT", "ARC_IRQ_CLEAR, 0xffffffffu", (20,)),
                 ("incomplete_command", '(command & ARC_COMMAND_DONE) != ARC_COMMAND_DONE',
                  "false", (24,)),
                 ("wrong_slot_offset", "#define ARC_MSGID 0xfd4u", "#define ARC_MSGID 0x1274u", (20,)),
-                ("wrong_slot_irq", "#define ARC_TCS_BIT (1u << 1)", "#define ARC_TCS_BIT (1u << 2)", (20,)),
+                ("wrong_slot_irq", "#define ARC_TCS_BIT (1u << ARC_TCS_SLOT)", "#define ARC_TCS_BIT (1u << 2)", (20,)),
                 ("tcs1_busy", 'arc_read("TCS1 status", 0xfc8) != 1', "false", (10,)),
                 ("tcs2_busy", 'arc_read("TCS2 status", 0x1268) != 1', "false", (36,)),
                 ("other_tcs_busy", 'arc_read("TCS0 status", 0xd28) != 1', "false", (35,)),
@@ -279,9 +315,9 @@ def main():
                 ("restore_trigger", '"TCS1 restore initial control", ARC_CONTROL, control)',
                  '"TCS1 restore initial control", ARC_CONTROL, control | ARC_AMC_TRIGGER)', (20,)),
                 ("stale_irq", '(arc_read("irq status", ARC_IRQ_STATUS) & ARC_TCS_BIT) != 0', "false", (13,)),
-                ("read_mx_after_cx_failure", '!arc_resource_read("cx.lvl", &vote) || !arc_resource_read("mx.lvl", &vote)',
-                 '(unsigned)!arc_resource_read("cx.lvl", &vote) | (unsigned)!arc_resource_read("mx.lvl", &vote)', (23,)),
-                ("skip_mx", '|| !arc_resource_read("mx.lvl", &vote)', '|| false', (20,)),
+                ("read_mx_after_cx_failure", 'arc_resource_read(&sequence, arc_resources[0], &vote) &&',
+                  '(unsigned)arc_resource_read(&sequence, arc_resources[0], &vote) &', (23,)),
+                ("skip_mx", 'arc_resource_read(&sequence, arc_resources[1], &vote);', 'true;', (20,)),
             ]
             for name, old, new, scenario in mutations:
                 assert PRODUCTION.count(old) == 1, name
