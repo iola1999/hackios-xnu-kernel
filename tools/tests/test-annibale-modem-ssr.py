@@ -46,6 +46,7 @@ smp2p_types = between(boot_inc, "struct modem_smp2p_item {", "static void\nsmem_
 flags_decl = between(boot_inc, "static volatile bool mpss_pas_dtb_authed", "static uint32_t\nsmem_find_mpss_item(")
 read_slave = between(boot_inc, "static bool\nsmp2p_mpss_read_slave(", "static void\nmodem_sanitize_crash_str(")
 glink_tick = between(boot_inc, "static void\nmodem_worker_glink_tick(", "static bool\nmodem_pas_shutdown_active(")
+pas_stop = between(boot_inc, "static bool\nmodem_pas_shutdown_active(", "#endif /* _ANNIBALE_MODEM_BOOT_INC_ */")
 wds_refresh_decl = between(uim_inc, "enum modem_wds_refresh {", "enum modem_uim_rx_result {")
 voice_call_decl = between(voice_inc, "static int modem_voice_call_id", "static void\nmodem_voice_handle_rx(")
 
@@ -62,6 +63,7 @@ harness = rf'''
 
 #define os_atomic_load(p, order) __atomic_load_n(p, __ATOMIC_SEQ_CST)
 #define os_atomic_store(p, value, order) __atomic_store_n(p, value, __ATOMIC_SEQ_CST)
+#define os_atomic_xchg(p, value, order) __atomic_exchange_n(p, value, __ATOMIC_SEQ_CST)
 #define os_atomic_cmpxchg(p, old, new, order) ({{ __typeof__(*(p)) expected = (old); \
     __atomic_compare_exchange_n(p, &expected, (new), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }})
 
@@ -251,13 +253,13 @@ static void annibale_qrtr_attach_node(uint32_t node, int (*send)(const void *, u
     ev("attach %u %s", node, send == NULL ? "none" : "send");
 }}
 static unsigned pas_fail_left;
-static bool pas_pending;
+static bool pas_pending, dtb_shutdown_failed;
 static int64_t annibale_tz_pas_shutdown(uint32_t pas, uint64_t *res1, bool *terminal) {{
     ev("PAS_SHUTDOWN %u", pas);
     *terminal = !pas_pending;
     if (pas_pending) {{ *res1 = 0; return 2; }}
-    if (pas == MPSS_FW_PAS_ID && pas_fail_left != 0) {{ pas_fail_left--; *res1 = 0; return -22; }}
-    *res1 = 0;
+    if (pas == MPSS_FW_PAS_ID && pas_fail_left != 0) {{ pas_fail_left--; *res1 = 0; return -4; }}
+    *res1 = pas == MPSS_DTB_PAS_ID && dtb_shutdown_failed ? 1u : 0u;
     return 0;
 }}
 static bool annibale_aoss_send_msg(const char *m) {{ ev("aoss %s", strstr(m, "val: off") ? "off" : "on"); return true; }}
@@ -272,6 +274,9 @@ static void modem_bringup_sequence(void) {{
 {smp2p_types}
 {read_slave}
 {glink_tick}
+static uint32_t modem_boot_arg = 3;
+static void smp2p_mpss_set_stop(void) {{ ev("smp2p stop"); }}
+{pas_stop}
 static uint16_t modem_uim_config_txn;
 static void modem_pin_invalidate(bool session) {{ assert(session); }}
 {voice_call_decl}
@@ -451,14 +456,30 @@ int main(void) {{
     assert(find_ev("bringup") < 0 && mpss_offline && strstr(last_log, "left off: it had not reached READY"));
     running_state();
     pas_fail_left = 1000;
+    mock_tcsr_lock = MPSS_SMEM_HWLOCK_OWNER;
     mpss_crashed = true;
     modem_ssr_tick(&sv);
-    assert(find_ev("bringup") < 0 && mpss_offline && mpss_pas_fw_authed && !mpss_pas_dtb_authed);
+    assert(find_ev("PAS_SHUTDOWN 38") < 0 && "PAS 38 stays owned until PAS 4 has stopped");
+    assert(find_ev("bringup") < 0 && mpss_offline && mpss_pas_fw_authed && mpss_pas_dtb_authed);
+    assert(find_ev("aoss off") < 0 && mpss_proxy_held == ALL_PROXIES &&
+        find_ev("lock<-0") < 0 && mock_tcsr_lock == MPSS_SMEM_HWLOCK_OWNER);
+    assert(modem_pas_metadata == MODEM_PAS_IDLE);
     assert(strstr(last_log, "tries=50") && strstr(last_log, "left off: PAS_SHUTDOWN failed"));
     unsigned sleeps = 0;
     for (unsigned i = 0; i < n_events; i++) sleeps += strcmp(events[i], "sleep 100") == 0;
     assert(sleeps == 49);
     pas_fail_left = 0;
+
+    running_state();
+    dtb_shutdown_failed = true;
+    mpss_crashed = true;
+    modem_ssr_tick(&sv);
+    assert(find_ev("PAS_SHUTDOWN 38") > find_ev("PAS_SHUTDOWN 4") && find_ev("PAS_SHUTDOWN 4") >= 0);
+    assert(find_ev("bringup") < 0 && mpss_offline && !mpss_pas_fw_authed && mpss_pas_dtb_authed);
+    assert(find_ev("aoss off") < 0 && mpss_proxy_held == ALL_PROXIES &&
+        find_ev("lock<-0") < 0 && mock_tcsr_lock == MPSS_SMEM_HWLOCK_OWNER);
+    assert(modem_pas_metadata == MODEM_PAS_IDLE && strstr(last_log, "left off: PAS_SHUTDOWN failed"));
+    dtb_shutdown_failed = false;
 
     running_state();
     pas_pending = true;
@@ -469,6 +490,8 @@ int main(void) {{
     assert(shutdown_calls == 1 && find_ev("PAS_SHUTDOWN 38") < 0 && find_ev("bringup") < 0);
     assert(find_ev("aoss off") < 0 && mpss_pas_fw_authed && mpss_pas_dtb_authed);
     assert(mpss_offline && modem_pas_metadata == MODEM_PAS_HELD);
+    assert(mpss_proxy_held == ALL_PROXIES && mock_tcsr_lock == MPSS_SMEM_HWLOCK_OWNER);
+    assert(strstr(last_log, "left off: PAS transaction not settled"));
     pas_pending = false;
 
     running_state();
@@ -504,7 +527,38 @@ int main(void) {{
         strcmp(events[1], "attach 0 none") == 0 && strcmp(events[2], "bb reset") == 0);
     assert(get_nas_client().slot < 0);
 
-    printf("ok  test-annibale-modem-ssr (SMP2P SSR ack, err-fatal edge, handover, MPSS withdrawal before QMUX Sync, bounded restart and worker exit)\n");
+    running_state();
+    pas_fail_left = 1;
+    annibale_modem_stop();
+    assert(find_ev("PAS_SHUTDOWN 38") < 0 && "normal stop released DTB while PAS 4 remained owned");
+    assert(find_ev("aoss off") < 0 && mpss_pas_fw_authed && mpss_pas_dtb_authed);
+    assert(modem_pas_metadata == MODEM_PAS_IDLE);
+    n_events = 0;
+    assert(annibale_modem_return_quiesce());
+    assert(find_ev("PAS_SHUTDOWN 4") >= 0 && find_ev("PAS_SHUTDOWN 38") > find_ev("PAS_SHUTDOWN 4"));
+    assert(!mpss_pas_fw_authed && !mpss_pas_dtb_authed);
+
+    running_state();
+    dtb_shutdown_failed = true;
+    annibale_modem_stop();
+    assert(find_ev("PAS_SHUTDOWN 38") > find_ev("PAS_SHUTDOWN 4"));
+    assert(find_ev("aoss off") < 0 && !mpss_pas_fw_authed && mpss_pas_dtb_authed);
+    assert(modem_pas_metadata == MODEM_PAS_IDLE);
+    dtb_shutdown_failed = false;
+    n_events = 0;
+    assert(annibale_modem_return_quiesce());
+    assert(find_ev("PAS_SHUTDOWN 4") < 0 && find_ev("PAS_SHUTDOWN 38") >= 0);
+    assert(!mpss_pas_fw_authed && !mpss_pas_dtb_authed);
+
+    running_state();
+    pas_pending = true;
+    annibale_modem_stop();
+    assert(find_ev("PAS_SHUTDOWN 4") >= 0 && find_ev("PAS_SHUTDOWN 38") < 0 && find_ev("aoss off") < 0);
+    assert(modem_pas_metadata == MODEM_PAS_HELD && mpss_pas_fw_authed && mpss_pas_dtb_authed);
+    n_events = 0;
+    assert(!annibale_modem_return_quiesce() && n_events == 0);
+
+    printf("ok  test-annibale-modem-ssr (MPSS withdrawal, PAS ownership, bounded restart and normal stop)\n");
     return 0;
 }}
 '''

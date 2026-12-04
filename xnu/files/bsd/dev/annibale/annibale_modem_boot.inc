@@ -1060,7 +1060,7 @@ modem_pas_shutdown_active(bool send_aoss_off)
 			ok = false;
 		}
 	}
-	if (terminal && mpss_pas_dtb_authed) {
+	if (ok && mpss_pas_dtb_authed) {
 		uint64_t res1 = 0;
 		int64_t rc = annibale_tz_pas_shutdown(MPSS_DTB_PAS_ID, &res1, &terminal);
 		printf("annibale-modem: PAS_SHUTDOWN(modem_dtb, pas=%u) -> rc=%lld res1=%#llx\n",
@@ -1071,7 +1071,7 @@ modem_pas_shutdown_active(bool send_aoss_off)
 			ok = false;
 		}
 	}
-	if (terminal && send_aoss_off) {
+	if (ok && send_aoss_off) {
 		(void)annibale_aoss_send_msg("{class: image, res: load_state, name: modem, val: off}");
 	}
 	modem_pas_finish(terminal);
