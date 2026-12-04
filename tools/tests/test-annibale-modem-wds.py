@@ -840,6 +840,46 @@ static void check_wds_registration_phases(void)
     puts("PASS: WDS before and after registration with current DMS and no data call");
 }
 
+static void check_short_registration_window(void)
+{
+    const uint8_t registered[] = {2,4,0,0,0,0,0, 1,6,0,1,0,0,0,1,0x0c};
+    const uint8_t searching[] = {1,6,0,2,0,0,0,1,8};
+    const uint8_t subscription[] = {2,4,0,0,0,0,0, 0x10,4,0,0xff,0,0,0};
+    modem_nas_system_info_arg = 0;
+    modem_boot_arg = 3;
+    modem_uim_config_arg = 2;
+    modem_wds_manual_arg = 1;
+    modem_no_wds_arg = 0;
+    nas_trace_enabled = true;
+    wds_data_wanted = false;
+    modem_status.reg_state = 2;
+    qmi_slots[SLOT_NAS] = (struct qmi_svc_slot){.online = true, .port = 85};
+    qmi_slots[SLOT_WDS] = (struct qmi_svc_slot){.online = true, .port = 96};
+    nas_trace.role = 1;
+    nas_trace.ready = 18;
+    nas_trace.serving_ready = 17;
+    nas_serving_txn = 5;
+    modem_nas_receive(0,85,2,5,QMI_NAS_GET_SERVING_SYSTEM,registered,sizeof(registered));
+    assert(sent_count == 0 && modem_wds_diag.registered_ready == 0);
+    modem_nas_receive(0,85,4,0,QMI_NAS_GET_SERVING_SYSTEM,searching,sizeof(searching));
+
+    nas_trace.serving_ready = nas_trace.ready;
+    nas_serving_txn = 6;
+    modem_nas_receive(0,84,2,6,QMI_NAS_GET_SERVING_SYSTEM,registered,sizeof(registered));
+    modem_nas_receive(0,85,2,7,QMI_NAS_GET_SERVING_SYSTEM,registered,sizeof(registered));
+    assert(sent_count == 0 && nas_serving_txn == 6);
+    modem_nas_receive(0,85,2,6,QMI_NAS_GET_SERVING_SYSTEM,registered,sizeof(registered));
+    assert(modem_wds_diag.registered_ready == 18 && modem_status.reg_state == 1);
+    uint16_t subscription_txn = modem_wds_diag.txn[0];
+    modem_nas_receive(0,85,4,0,QMI_NAS_GET_SERVING_SYSTEM,searching,sizeof(searching));
+    modem_wds_diag_poll();
+    assert(sent_count == 2 && sent[0] == 0x00b0u && sent[1] == 0x0049u);
+    assert(modem_wds_diag.phase == WDS_DIAG_IDLE && !modem_wds_diag.txn[0] && !modem_wds_diag.txn[1]);
+    receive_wds(0,96,subscription_txn,0x00b0,subscription,sizeof(subscription));
+    assert(sent_count == 2 && !wds_pending_txn && !wds_pkt_handle);
+    puts("PASS: WDS read submitted in a registration window shorter than the worker period");
+}
+
 static void check_start_reasons(void)
 {
     static const uint8_t only_result[] = {2,4,0,1,0,70,0};
@@ -878,6 +918,10 @@ static void check_start_reasons(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "short-registration") == 0) {
+        check_short_registration_window();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "start-reason") == 0) {
         check_start_reasons();
         return 0;
@@ -1042,3 +1086,4 @@ with tempfile.TemporaryDirectory() as directory:
     actual = [line.split("call_end=", 1)[1] for line in reasons.splitlines() if "WDS Start reason" in line]
     assert actual == expected, actual
     print(reasons, end="")
+    subprocess.run([str(exe), "short-registration"], check=True)

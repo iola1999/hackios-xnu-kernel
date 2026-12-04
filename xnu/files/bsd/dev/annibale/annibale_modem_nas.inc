@@ -174,7 +174,6 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 			/* A valid indication supersedes any query sent before it. */
 			nas_serving_txn = 0;
 			modem_nas_set_registration(reg);
-			modem_wds_diag_nas(node, response, reg);
 			if (wds_refresh == WDS_REFRESH_NAS && response && node == QRTR_NODE_MPSS &&
 			    (modem_wds_manual_arg != 1 || reg == 1)) {
 				wds_refresh = WDS_REFRESH_NONE;
@@ -186,6 +185,7 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 			}
 			strlcpy(modem_status.rat, modem_rat_to_string(rat), sizeof(modem_status.rat));
 			printf("annibale-modem: QMI NAS reg=%u rat=%s\n", reg, modem_status.rat);
+			modem_wds_diag_nas(node, response, reg);
 			if (reg != 2u) {
 				nas_trace.system_info_txn = 0;
 			} else if (response) {

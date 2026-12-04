@@ -60,6 +60,8 @@ modem_wds_diag_sent(unsigned slot, uint16_t message)
 	}
 }
 
+static void modem_wds_diag_poll(void);
+
 static void
 modem_wds_diag_nas(unsigned node, bool response, uint8_t reg)
 {
@@ -77,6 +79,8 @@ modem_wds_diag_nas(unsigned node, bool response, uint8_t reg)
 			modem_wds_diag_cancel("registration-changed");
 			modem_wds_diag.registered_ready = nas_trace.ready;
 			modem_wds_diag.registered_once = true;
+			/* Registration can end before the worker's next service poll. */
+			modem_wds_diag_poll();
 		}
 	}
 }
