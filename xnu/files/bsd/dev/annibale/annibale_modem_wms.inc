@@ -107,29 +107,6 @@ modem_wms_poll_events(void)
 	}
 }
 
-static bool
-modem_wms_read_result(const uint8_t *tlvs, uint16_t len, uint16_t *res, uint16_t *err)
-{
-	bool found = false;
-	while (len >= 3u) {
-		uint16_t size = tlvs[1] | ((uint16_t)tlvs[2] << 8);
-		if (size > len - 3u) {
-			return false;
-		}
-		if (tlvs[0] == 0x02u) {
-			if (found || size != 4u) {
-				return false;
-			}
-			*res = tlvs[3] | ((uint16_t)tlvs[4] << 8);
-			*err = tlvs[5] | ((uint16_t)tlvs[6] << 8);
-			found = true;
-		}
-		len -= 3u + size;
-		tlvs += 3u + size;
-	}
-	return len == 0 && found && ((*res == 0 && *err == 0) || (*res == 1 && *err != 0));
-}
-
 static void
 modem_wms_handle_rx(uint8_t qmi_flags, uint16_t msg_id, uint16_t txn, const uint8_t *tlvs, uint16_t tlv_len,
     uint32_t *sms_rx_out, uint32_t *sms_tx_out)
@@ -143,7 +120,7 @@ modem_wms_handle_rx(uint8_t qmi_flags, uint16_t msg_id, uint16_t txn, const uint
 	} else if (msg_id == QMI_WMS_EVENT_REPORT && qmi_flags == 0x02u) {
 		uint16_t res, err;
 		if (wms_event_txn == 0 || txn != wms_event_txn || mach_absolute_time() >= wms_event_deadline ||
-		    !modem_wms_read_result(tlvs, tlv_len, &res, &err)) {
+		    !svc_qmi_read_exact_result(tlvs, tlv_len, &res, &err)) {
 			return;
 		}
 
@@ -161,7 +138,7 @@ modem_wms_handle_rx(uint8_t qmi_flags, uint16_t msg_id, uint16_t txn, const uint
 	} else if (msg_id == QMI_WMS_RAW_SEND && qmi_flags == 0x02u && modem_wms_has_pending_send(txn)) {
 		uint16_t result, error;
 
-		if (modem_wms_read_result(tlvs, tlv_len, &result, &error)) {
+		if (svc_qmi_read_exact_result(tlvs, tlv_len, &result, &error)) {
 			wms_raw_send_pending[txn / 32u] &= ~(1u << (txn % 32u));
 			if (result == 0) {
 				(*sms_tx_out)++;

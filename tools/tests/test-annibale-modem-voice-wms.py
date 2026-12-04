@@ -126,7 +126,9 @@ static void modem_wds_poll(void)
     assert(modem_lock);
     polls++;
 }
-static int modem_uim_query_status(void) { assert(0); return EINVAL; }
+static void modem_uim_poll_status(void) { assert(!qmi_slots[SLOT_UIM].online); }
+static void modem_uim_events_reset(void) { assert(modem_lock); }
+static void modem_uim_events_poll(void) { assert(!qmi_slots[SLOT_UIM].online); }
 static int modem_qmi_send(unsigned, uint16_t, const void *, uint16_t);
 static unsigned effective_uid;
 static unsigned kauth_cred_get(void) { return effective_uid; }

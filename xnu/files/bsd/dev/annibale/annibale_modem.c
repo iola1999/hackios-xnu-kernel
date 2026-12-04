@@ -407,6 +407,7 @@ static bool modem_wds_route_clear(void);
 static void modem_wds_route_remove(void);
 
 #include "annibale_modem_wds_diag.inc"
+static void modem_uim_events_reset(void);
 #include "annibale_modem_ssr.inc"
 
 /* ---- SMEM GLINK IPCRTR transport with MPSS (partition 0 <-> 1) ------------------------------------- */
@@ -770,6 +771,10 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		    (!current || modem_uim_status_txn == 0 || txn_id != modem_uim_status_txn)) {
 			break;
 		}
+		if (msg_id == QMI_UIM_EVENT_REG) {
+			modem_uim_events_reply(current, qmi_flags, txn_id, tlvs, tlv_len);
+			break;
+		}
 		if (msg_id == QMI_UIM_GET_CONFIGURATION) {
 			modem_uim_config_receive(current, qmi_flags, txn_id, tlvs, tlv_len);
 			break;
@@ -777,6 +782,9 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		if (msg_id == QMI_UIM_VERIFY_PIN) {
 			modem_pin_receive(current, qmi_flags, txn_id, tlvs, tlv_len);
 			break;
+		}
+		if (msg_id == QMI_UIM_GET_CARD_STATUS) {
+			modem_uim_events_card_reply(current, qmi_flags, txn_id);
 		}
 		modem_nas_trace_uim_rx(current, qmi_flags, msg_id, txn_id, tlvs, tlv_len);
 		if (qmi_slots[SLOT_UIM].online && from_node == qmi_slots[SLOT_UIM].node && from_port == qmi_slots[SLOT_UIM].port) {
@@ -951,6 +959,7 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 		if (arrived != selected) {
 			modem_uim_status_txn = 0;
 			modem_uim_config_txn = 0;
+			modem_uim_events_reset();
 			uim_requeried_online = false;
 			modem_pin_invalidate(true);
 			modem_uim_change_endpoint(qmi_slots[slot_idx].online);

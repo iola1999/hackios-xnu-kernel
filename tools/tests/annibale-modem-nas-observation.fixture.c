@@ -142,3 +142,112 @@ static void test_snapshot(void)
     assert(snap.nas_registration == UINT8_MAX && !snap.nas_ticks);
     puts("PASS: root-only cached UIM/NAS observation and READY/SSR generation boundaries");
 }
+
+static void poll_services(void);
+
+static void test_uim_event_registration(void)
+{
+    static const uint8_t not_ready[] = {2,4,0,1,0,52,0};
+    static const uint8_t success[] = {2,4,0,0,0,0,0};
+    static const uint8_t with_mask[] = {2,4,0,0,0,0,0,0x10,4,0,0x11,0,0,0};
+    static const uint8_t invalid_mask[] = {2,4,0,0,0,0,0,0x10,1,0,0x11};
+    static const uint8_t partial_mask[] = {2,4,0,0,0,0,0,0x10,4,0,0x10,0,0,0};
+    static const uint8_t contradictory[] = {2,4,0,0,0,52,0};
+    modem_nas_trace_arg = 1;
+    modem_pin_verify_arg = 0;
+    modem_bb_arg = modem_uim_extended_arg = 0;
+    modem_no_wds_arg = 1;
+    qmi_slots[SLOT_DMS].online = qmi_slots[SLOT_NAS].online = false;
+    uim_server(false, 43);
+    uim_server(true, 43);
+    qmi_slots[SLOT_UIM].qrtr_port = &uim_sends;
+
+    const unsigned before = uim_event_sends;
+    poll_services();
+    assert(uim_event_sends == before + 1 && qmi_slots[SLOT_UIM].queried);
+    uint16_t registration = last_uim_event_txn;
+    const uint16_t card_request = nas_trace.card_txn;
+    uim_server(true, 43);
+    poll_services();
+    assert(uim_event_sends == before + 1 && nas_trace.card_txn == card_request);
+    uim_rx(0, 43, 2, registration, 0x2e, not_ready, sizeof(not_ready), false);
+    assert(nas_trace.card_txn == card_request);
+    ticks += 100;
+    poll_services();
+    assert(uim_event_sends == before + 2 && "transient UIM registration failure must rearm the event request");
+    assert(nas_trace.card_txn == card_request && qmi_slots[SLOT_UIM].queried);
+    uim_rx(0, 43, 2, nas_trace.slots_txn, 0x47, physical, sizeof(physical), false);
+    card[26] = 2;
+    uim_rx(0, 43, 2, card_request, 0x2f, card, sizeof(card), false);
+    assert(snapshot().primary_gw == ANNIBALE_MODEM_GW_ASSIGNED && snapshot().app_state == 2);
+
+    registration = last_uim_event_txn;
+    uim_rx(0, 43, 2, registration, 0x2e, contradictory, sizeof(contradictory), false);
+    uim_rx(0, 43, 2, registration, 0x2e, invalid_mask, sizeof(invalid_mask), false);
+    uim_rx(0, 44, 2, registration, 0x2e, success, sizeof(success), false);
+    assert(uim_events.txn == registration);
+    ticks = uim_events.deadline + 1;
+    uim_rx(0, 43, 2, registration, 0x2e, success, sizeof(success), false);
+    assert(uim_events.txn == registration);
+    poll_services();
+    assert(uim_event_sends == before + 3 && last_uim_event_txn != registration);
+    uim_rx(0, 43, 2, registration, 0x2e, success, sizeof(success), false);
+    assert(uim_events.txn == last_uim_event_txn);
+    qmi_slots[SLOT_UIM].queried = false;
+    poll_services();
+    const uint16_t pending_card = nas_trace.card_txn;
+    const uint16_t pending_slots = nas_trace.slots_txn;
+    const unsigned sends_before_recovery = uim_sends;
+    uim_rx(0, 43, 2, last_uim_event_txn, 0x2e, with_mask, sizeof(with_mask), false);
+    assert(!uim_events.txn && !uim_events.attempts_left && uim_events.refresh_attempts_left);
+    poll_services();
+    assert(uim_sends == sends_before_recovery && nas_trace.card_txn == pending_card);
+    uim_rx(0, 43, 2, pending_slots, 0x47, physical, sizeof(physical), false);
+    uim_rx(0, 43, 2, pending_card, 0x2f, card, sizeof(card), false);
+    assert(snapshot().app_state == 2);
+    uim_card_send_error = EBUSY;
+    poll_services();
+    assert(uim_events.refresh_attempts_left && "failed card send must retain the recovery read");
+    const uint16_t recovery_slots = nas_trace.slots_txn;
+    uim_card_send_error = 0;
+    poll_services();
+    assert(uim_event_sends == before + 3 && uim_sends == sends_before_recovery + 3);
+    assert(nas_trace.slots_txn == recovery_slots);
+    uim_rx(0, 43, 2, recovery_slots, 0x47, physical, sizeof(physical), false);
+    card[26] = 7;
+    uim_rx(0, 43, 2, nas_trace.card_txn, 0x2f, card, sizeof(card), false);
+    assert(snapshot().ready_interval != 0);
+    poll_services();
+    assert(uim_sends == sends_before_recovery + 3);
+
+    uim_server(true, 44);
+    poll_services();
+    assert(uim_event_sends == before + 4);
+    const unsigned initial_sends = uim_sends;
+    uim_rx(0, 44, 2, last_uim_event_txn, 0x2e, success, sizeof(success), false);
+    assert(!uim_events.txn && !uim_events.attempts_left && !uim_events.refresh_attempts_left);
+    poll_services();
+    assert(uim_sends == initial_sends);
+
+    uim_server(true, 45);
+    poll_services();
+    uim_rx(0, 45, 2, last_uim_event_txn, 0x2e, not_ready, sizeof(not_ready), false);
+    ticks += 100;
+    poll_services();
+    assert(uim_event_sends == before + 6);
+    const unsigned partial_sends = uim_sends;
+    uim_rx(0, 45, 2, last_uim_event_txn, 0x2e, partial_mask, sizeof(partial_mask), false);
+    assert(!uim_events.txn && !uim_events.attempts_left && !uim_events.refresh_attempts_left);
+    poll_services();
+    assert(uim_sends == partial_sends);
+
+    modem_ssr_forget_clients();
+    for (unsigned i = 0; i < 3; i++) {
+        poll_services();
+        assert(uim_event_sends == before + 7 + i);
+        ticks = uim_events.deadline + 1;
+    }
+    poll_services();
+    assert(uim_event_sends == before + 9 && !uim_events.txn);
+    puts("PASS: UIM event retry, timeout, endpoint and SSR independently of card status");
+}

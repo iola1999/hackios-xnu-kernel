@@ -10,6 +10,97 @@
  * Included by bsd/dev/annibale/annibale_modem.c, which polls it every 20 ticks under modem_lock.
  */
 
+#define UIM_EVENT_ATTEMPTS 3u
+#define UIM_EVENT_TIMEOUT_SECONDS 5u
+#define UIM_EVENT_RETRY_SECONDS 1u
+#define UIM_EVENT_DEVICE_NOT_READY 52u
+#define UIM_EVENT_MASK 0x11u
+
+static struct {
+	uint64_t deadline;
+	uint16_t txn, card_txn;
+	unsigned attempts_left, refresh_attempts_left;
+	bool refresh_slots_sent;
+} uim_events = { .attempts_left = UIM_EVENT_ATTEMPTS };
+
+static void
+modem_uim_events_reset(void)
+{
+	uim_events.deadline = 0;
+	uim_events.txn = uim_events.card_txn = 0;
+	uim_events.attempts_left = UIM_EVENT_ATTEMPTS;
+	uim_events.refresh_attempts_left = 0;
+	uim_events.refresh_slots_sent = false;
+}
+
+static bool
+modem_uim_send_retryable(int error)
+{
+	return error == EAGAIN || error == EBUSY || error == ENOTCONN || error == ENOMEM || error == EIO;
+}
+
+static void
+modem_uim_events_poll(void)
+{
+	const struct qmi_svc_slot *uim = &qmi_slots[SLOT_UIM];
+
+	if (!uim->online || uim->qrtr_port == NULL ||
+	    (uim_events.attempts_left == 0 && uim_events.txn == 0) ||
+	    mach_absolute_time() < uim_events.deadline) {
+		return;
+	}
+	uim_events.txn = 0;
+	if (uim_events.attempts_left == 0) {
+		return;
+	}
+
+	static const uint8_t mask[] = { 0x01, 0x04, 0x00, UIM_EVENT_MASK, 0x00, 0x00, 0x00 };
+	uim_events.attempts_left--;
+	int error = modem_qmi_send(SLOT_UIM, QMI_UIM_EVENT_REG, mask, sizeof(mask));
+	if (error == 0) {
+		uim_events.txn = uim->next_txn;
+		clock_interval_to_deadline(UIM_EVENT_TIMEOUT_SECONDS, NSEC_PER_SEC, &uim_events.deadline);
+	} else if (modem_uim_send_retryable(error)) {
+		clock_interval_to_deadline(UIM_EVENT_RETRY_SECONDS, NSEC_PER_SEC, &uim_events.deadline);
+	} else {
+		uim_events.attempts_left = 0;
+	}
+}
+
+static void
+modem_uim_events_reply(bool current, uint8_t flags, uint16_t txn, const uint8_t *tlvs, uint16_t len)
+{
+	uint16_t result, error, mask_len;
+
+	if (!current || flags != 0x02u || uim_events.txn == 0 || uim_events.txn != txn ||
+	    mach_absolute_time() >= uim_events.deadline ||
+	    !svc_qmi_read_exact_result(tlvs, len, &result, &error)) {
+		return;
+	}
+	const uint8_t *mask = annibale_qmi_find_tlv(tlvs, len, 0x10u, &mask_len);
+	if (mask != NULL && mask_len != sizeof(uint32_t)) {
+		return;
+	}
+
+	uim_events.txn = 0;
+	uim_events.deadline = 0;
+	if (result != 0 && error == UIM_EVENT_DEVICE_NOT_READY) {
+		clock_interval_to_deadline(UIM_EVENT_RETRY_SECONDS, NSEC_PER_SEC, &uim_events.deadline);
+	} else {
+		const bool recovered = result == 0 && uim_events.attempts_left < UIM_EVENT_ATTEMPTS - 1;
+		uim_events.attempts_left = 0;
+		if (result == 0 && mask != NULL && (mask[0] & UIM_EVENT_MASK) != UIM_EVENT_MASK) {
+			printf("annibale-modem: QMI UIM EVENT_REG notification mask incomplete\n");
+			return;
+		}
+		if (recovered) {
+			uim_events.refresh_attempts_left = UIM_EVENT_ATTEMPTS;
+			clock_interval_to_deadline(UIM_EVENT_TIMEOUT_SECONDS, NSEC_PER_SEC, &uim_events.deadline);
+		}
+	}
+	printf("annibale-modem: QMI UIM EVENT_REG res=%u err=%u\n", result, error);
+}
+
 static int
 modem_uim_query_status(void)
 {
@@ -18,8 +109,56 @@ modem_uim_query_status(void)
 	int error = modem_qmi_send(SLOT_UIM, QMI_UIM_GET_CARD_STATUS, diagnostic ? request : NULL,
 	    diagnostic ? sizeof(request) : 0);
 	bool track_reply = diagnostic || modem_wds_manual_arg == 1 || wds_refresh != WDS_REFRESH_NONE;
+	if (error == 0) {
+		uim_events.card_txn = qmi_slots[SLOT_UIM].next_txn;
+	}
 	modem_uim_status_txn = track_reply && error == 0 ? qmi_slots[SLOT_UIM].next_txn : 0;
 	return error;
+}
+
+static void
+modem_uim_events_card_reply(bool current, uint8_t flags, uint16_t txn)
+{
+	if (current && flags == 0x02u && uim_events.card_txn == txn) {
+		uim_events.card_txn = 0;
+	}
+}
+
+static void
+modem_uim_poll_status(void)
+{
+	struct qmi_svc_slot *uim = &qmi_slots[SLOT_UIM];
+
+	if (!uim->online) {
+		return;
+	}
+	if (uim_events.refresh_attempts_left == 0) {
+		if (!uim->queried) {
+			(void)modem_qmi_send(SLOT_UIM, QMI_UIM_GET_SLOTS_STATUS, NULL, 0);
+			uim->queried = modem_uim_query_status() == 0;
+		}
+		return;
+	}
+	if (!uim_events.refresh_slots_sent && (uim_events.card_txn != 0 || nas_trace.slots_txn != 0) &&
+	    mach_absolute_time() < uim_events.deadline) {
+		return;
+	}
+
+	uim_events.refresh_attempts_left--;
+	int error = 0;
+	if (!uim_events.refresh_slots_sent) {
+		error = modem_qmi_send(SLOT_UIM, QMI_UIM_GET_SLOTS_STATUS, NULL, 0);
+		uim_events.refresh_slots_sent = error == 0;
+	}
+	if (error == 0) {
+		error = modem_uim_query_status();
+	}
+	if (error == 0) {
+		uim->queried = true;
+	}
+	if (!modem_uim_send_retryable(error)) {
+		uim_events.refresh_attempts_left = 0;
+	}
 }
 
 #define WDS_RESPONSE_SECONDS 45u
@@ -259,14 +398,8 @@ modem_qmi_poll_services(void)
 		}
 		goto loc;       /* the bridge's clients own these services */
 	}
-	if (qmi_slots[SLOT_UIM].online && !qmi_slots[SLOT_UIM].queried) {
-		static const uint8_t uim_ev_tlvs[] = { 0x01, 0x04, 0x00, 0x11, 0x00, 0x00, 0x00 };
-		(void)modem_qmi_send(SLOT_UIM, QMI_UIM_EVENT_REG, uim_ev_tlvs, sizeof(uim_ev_tlvs));
-		(void)modem_qmi_send(SLOT_UIM, QMI_UIM_GET_SLOTS_STATUS, NULL, 0);
-		if (modem_uim_query_status() == 0) {
-			qmi_slots[SLOT_UIM].queried = true;
-		}
-	}
+	modem_uim_events_poll();
+	modem_uim_poll_status();
 	if (qmi_slots[SLOT_DMS].online && !qmi_slots[SLOT_DMS].queried &&
 	    modem_tick >= dms_retry_at_tick &&
 	    modem_qmi_send(SLOT_DMS, QMI_DMS_GET_OPERATING_MODE, NULL, 0) == 0) {

@@ -25,6 +25,7 @@ xnu26/build-macos.sh                          # 构建内核
 - 系统盘、Mesa 与打包上机：见顶层 [README](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/README.md)。
 - 独立基带候选已在 K90 验证实体 USIM 的 PIN，并在同一 `READY` 区间确认 5G 注册和 WDS 注册后只读查询。90.01 秒无主动 USB 命令的对照结束后仍为 5G 已注册。默认关闭的 `modem_nas_trace=1` 用于记录 READY 区间和 NAS 事件。WDS Start 与数据收发、更长时间运行、重启后恢复及 Apple 用户态接管仍待验收。[内核宿主检查](docs/checks.md) · [顶层 P13 专题](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/2026-12-01-rca-p13-baseband-sahara-sbl.md)
 - WMS Raw Send 的宿主回归确认只有完整且自洽的匹配 Result 才结束事务。独立 WDS 的宿主回归确认 UIM 端点撤销或收到匹配的无卡应答时撤销旧 IPv4，原 WDS 端点仍可提交 Stop。实际短信交付、真机 WDS 会话和数据收发待验。[VOICE/WMS 回归](tools/tests/test-annibale-modem-voice-wms.py) · [WDS 回归](tools/tests/test-annibale-modem-wds.py)
+- UIM 事件注册与卡状态查询独立。单变量真机冷启动已确认首笔注册应答匹配成功，随后收到卡状态应答和通知。部分掩码、注册重试、恢复后的只读刷新，以及在途查询和发送失败的处理由宿主验证。[UIM 生产路径宿主回归](tools/tests/test-annibale-modem-nas.py)
 - RMTFS 的 RAM 副本预读失败由宿主验证，两轮真机对照均无预读缺失。WMS 事件注册通过宿主回归，单变量真机收到匹配的成功应答。候选和回退基线均因 `Placement` 故障中止，正常留机和实际短信交付仍待验收。[RMTFS 宿主回归](tools/tests/test-annibale-modem-loader.py) · [VOICE/WMS 宿主回归](tools/tests/test-annibale-modem-voice-wms.py)
 
 ## 2. 目录

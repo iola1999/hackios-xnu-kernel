@@ -51,7 +51,7 @@ svc_qmi_read_result(const uint8_t *tlvs, uint16_t tlv_len, uint16_t *res, uint16
 
 __UIM_INC__
 
-enum { SLOT_UIM, SLOT_NAS, SLOT_COUNT, QRTR_NODE_MPSS = 0, QMI_UIM_VERIFY_PIN = 0x0026, QMI_UIM_GET_CONFIGURATION = 0x003a, QMI_UIM_GET_CARD_STATUS = 0x002f };
+enum { SLOT_UIM, SLOT_NAS, SLOT_COUNT, QRTR_NODE_MPSS = 0, QMI_UIM_VERIFY_PIN = 0x0026, QMI_UIM_EVENT_REG = 0x002e, QMI_UIM_GET_CONFIGURATION = 0x003a, QMI_UIM_GET_CARD_STATUS = 0x002f };
 static struct { uint32_t node, port; bool queried, online; uint16_t next_txn; } qmi_slots[SLOT_COUNT] = {
     [SLOT_UIM] = { 0, 10, true, true, 0 },
 };
@@ -73,6 +73,8 @@ static int modem_qmi_send(unsigned slot, uint16_t message, const void *tlvs, uns
     status_queries++;
     return 0;
 }
+static struct { uint16_t card_txn; } uim_events;
+
 __UIM_QUERY__
 static uint16_t nas_serving_txn;
 static void modem_wds_refresh_uim(void) { }
@@ -83,6 +85,17 @@ static void modem_nas_trace_uim_rx(bool current, uint8_t flags, uint16_t msg,
     uint16_t txn, const uint8_t *tlvs, uint16_t len)
 {
     (void)current; (void)flags; (void)msg; (void)txn; (void)tlvs; (void)len;
+}
+
+static void modem_uim_events_card_reply(bool current, uint8_t flags, uint16_t txn)
+{
+    (void)current; (void)flags; (void)txn;
+}
+
+static void modem_uim_events_reply(bool current, uint8_t flags, uint16_t txn, const uint8_t *tlvs, uint16_t length)
+{
+    (void)current; (void)flags; (void)txn; (void)tlvs; (void)length;
+    assert(0);
 }
 
 static void modem_uim_config_receive(bool current, uint8_t flags, uint16_t txn, const uint8_t *tlvs, uint16_t length)
@@ -194,11 +207,7 @@ int main(void) {
     modem_uim_handle_rx(0x04u, 0x0032u, removed_card, sizeof(removed_card), &sim, 0, true);
     assert(sim == 0u);
 
-    /* 4. EVENT_REG (0x002e) response */
-    uint8_t msg4[7] = { 0x02, 4, 0, 0, 0, 0, 0 };
-    modem_uim_handle_rx(0x02u, 0x002eu, msg4, sizeof(msg4), &sim, 0, true);
-
-    /* 5. Truncated / malformed fuzzing under ASan+UBSan */
+    /* Truncated / malformed inputs under ASan+UBSan. */
     for (uint16_t n = 0; n <= sizeof(msg1); n++) {
         modem_uim_handle_rx(0x02u, 0x002fu, msg1, n, &sim, 0, true);
     }
@@ -315,7 +324,7 @@ def main() -> None:
     start = qmi.index("size_t\nannibale_qmi_encode_msg")
     end = qmi.index("const uint8_t *\nannibale_qmi_find_tlv", start)
     poll = UIM_INC.with_name("annibale_modem_poll.inc").read_text()
-    query = poll[poll.index("static int\nmodem_uim_query_status"):poll.index("#define WDS_RESPONSE_SECONDS")]
+    query = poll[poll.index("static int\nmodem_uim_query_status"):poll.index("static void\nmodem_uim_events_card_reply")]
     apply = poll[poll.index("static void\nmodem_uim_apply_status"):poll.index("static void\nmodem_wds_log_start_failure")]
     code = code.replace("__QMI_ENCODER__", put + "\n" + qmi[start:end]).replace("__UIM_QUERY__", query)
     code = code.replace("__UIM_APPLY__", apply)

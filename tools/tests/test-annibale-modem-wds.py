@@ -50,7 +50,7 @@ enum {
 };
 #define QMI_DMS_GET_OPERATING_MODE 0x2du
 #define QMI_DMS_SET_OPERATING_MODE 0x2eu
-static struct qmi_svc_slot { bool online, queried; uint16_t next_txn; uint32_t node, port; } qmi_slots[SLOT_COUNT];
+static struct qmi_svc_slot { bool online, queried; uint16_t next_txn; uint32_t node, port; void *qrtr_port; } qmi_slots[SLOT_COUNT];
 static struct {
     uint32_t reg_state, ipv4_addr, ipv4_gw, ipv4_dns1, ipv4_dns2, mtu, state, sim_state, call_state, signal_bars;
     uint16_t mcc, mnc;
@@ -72,7 +72,7 @@ static uint32_t modem_nas_system_info_arg;
 static struct {
     unsigned role;
     uint64_t ready, serving_ready, system_info_deadline;
-    uint16_t system_info_txn;
+    uint16_t system_info_txn, slots_txn;
     bool system_info_attempted;
 } nas_trace;
 static bool nas_trace_enabled;

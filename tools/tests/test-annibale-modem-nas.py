@@ -41,7 +41,7 @@ static int modem_uim_query_status(void);
     + (ann / "annibale_modem_send.inc").read_text()
     + 'static void modem_wds_diag_nas(unsigned node, bool reply, uint8_t reg) { (void)node; (void)reply; (void)reg; }\n'
     + (ann / "annibale_modem_nas.inc").read_text()
-    + section(poll, "static int\nmodem_uim_query_status(", "#define WDS_RESPONSE_SECONDS")
+    + section(poll, "#define UIM_EVENT_ATTEMPTS", "#define WDS_RESPONSE_SECONDS")
     + section(poll, "#define WDS_RESPONSE_SECONDS", "static void\nmodem_uim_change_endpoint(")
     + section(poll, "static void\nmodem_uim_apply_status(", "static void\nmodem_wds_log_start_failure(")
     + section(poll, "static void\nmodem_wds_poll(", "#endif")
@@ -139,8 +139,11 @@ static void modem_sync_sysctls(void) {
 }
 static unsigned dms_sends, dms_writes;
 static unsigned sends, uim_sends, pin_sends, config_sends, system_sends, wds_sends;
+static unsigned uim_event_sends;
+static uint16_t last_uim_event_txn;
 static int system_send_error;
 static int config_send_error;
+static int uim_card_send_error;
 static int pin_send_error;
 static unsigned effective_uid;
 static unsigned kauth_cred_get(void) { return effective_uid; }
@@ -211,11 +214,13 @@ static int qrtr_send(void *client, uint32_t node, uint32_t port, const void *dat
         const uint8_t events[] = { 1,4,0,0x11,0,0,0 };
         assert(size == 14 && !memcmp(p + 7, events, sizeof(events)));
         ++uim_sends;
+        ++uim_event_sends;
+        last_uim_event_txn = endpoint->next_txn;
         return 0;
     }
     assert(size == 7);
     ++*(unsigned *)client;
-    return client == &sends ? send_error : 0;
+    return client == &sends ? send_error : p[3] == QMI_UIM_GET_CARD_STATUS ? uim_card_send_error : 0;
 }
 static const struct { int (*send)(void *, uint32_t, uint32_t, const void *, size_t); } annibale_qrtr = { qrtr_send };
 '''
@@ -1088,12 +1093,11 @@ static void test_uim_duplicate_announcement_reply(void)
     uim_server(false, 43);
     uim_server(true, 43);
     qmi_slots[SLOT_UIM].qrtr_port = &uim_sends;
-    report_physical();
     wds_refresh = WDS_REFRESH_UIM;
-    lck_mtx_lock(&modem_lock);
-    assert(modem_uim_query_status() == 0);
-    lck_mtx_unlock(&modem_lock);
-    qmi_slots[SLOT_UIM].queried = true;
+    poll_services();
+    static const uint8_t registered[] = {2,4,0,0,0,0,0};
+    uim_rx(0, 43, 2, last_uim_event_txn, 0x2e, registered, sizeof(registered), false);
+    uim_rx(0, 43, 2, nas_trace.slots_txn, 0x47, physical, sizeof(physical), false);
     uint16_t status_txn = modem_uim_status_txn;
     assert(status_txn && nas_trace.card_txn == status_txn);
     unsigned expected_uim_sends = uim_sends;
@@ -1131,6 +1135,7 @@ int main(void) {
     test_system_info();
     test_uim_duplicate_announcement_reply();
     test_snapshot();
+    test_uim_event_registration();
 }
 '''
 

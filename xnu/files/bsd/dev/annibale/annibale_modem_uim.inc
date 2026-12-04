@@ -274,12 +274,6 @@ modem_uim_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uin
 {
 	uint16_t res = 0, err = 0, vlen = 0;
 
-	if (msg_id == 0x002eu /* EVENT_REG */) {
-		if (qmi_flags == 0x02u && svc_qmi_read_result(tlvs, tlv_len, &res, &err)) {
-			printf("annibale-modem: QMI UIM EVENT_REG res=%u err=%u\n", res, err);
-		}
-		return UIM_RX_NONE;
-	}
 	bool physical = msg_id == 0x0047u || msg_id == 0x0048u;
 	bool indication = msg_id == 0x0032u || msg_id == 0x0048u;
 	if (!physical && msg_id != 0x002fu && !indication) {

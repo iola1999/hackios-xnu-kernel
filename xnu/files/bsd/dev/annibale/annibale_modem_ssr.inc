@@ -51,6 +51,7 @@ modem_ssr_forget_clients(void)
 	modem_uim_config_txn = 0;
 	modem_pin_invalidate(true);
 	modem_uim_status_txn = 0;
+	modem_uim_events_reset();
 	nas_serving_txn = 0;
 	modem_voice_call_id = -1;
 	modem_wms_forget_endpoint();

@@ -951,6 +951,29 @@ svc_qmi_read_result(const uint8_t *tlvs, uint16_t tlv_len, uint16_t *res_out, ui
 }
 
 static bool
+svc_qmi_read_exact_result(const uint8_t *tlvs, uint16_t len, uint16_t *res, uint16_t *err)
+{
+	bool found = false;
+	while (len >= 3u) {
+		uint16_t size = tlvs[1] | ((uint16_t)tlvs[2] << 8);
+		if (size > len - 3u) {
+			return false;
+		}
+		if (tlvs[0] == 0x02u) {
+			if (found || size != 4u) {
+				return false;
+			}
+			*res = tlvs[3] | ((uint16_t)tlvs[4] << 8);
+			*err = tlvs[5] | ((uint16_t)tlvs[6] << 8);
+			found = true;
+		}
+		len -= 3u + size;
+		tlvs += 3u + size;
+	}
+	return len == 0 && found && ((*res == 0 && *err == 0) || (*res == 1 && *err != 0));
+}
+
+static bool
 modem_dms_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len,
     uint8_t *mode_out, bool *want_online_out, bool *requery_out)
 {
