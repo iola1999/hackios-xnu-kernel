@@ -158,6 +158,9 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 		}
 		if (!modem_nas_serving_tlvs(tlvs, tlv_len, response)) {
 			if (response) {
+				if (node == QRTR_NODE_MPSS && modem_nas_trace_enabled()) {
+					modem_observation_forget_nas();
+				}
 				modem_nas_trace_rx(node, port, txn, "nas-rejected", 0);
 			}
 			return;
@@ -174,6 +177,7 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 			/* A valid indication supersedes any query sent before it. */
 			nas_serving_txn = 0;
 			modem_nas_set_registration(reg);
+			modem_observation_nas(node, response, reg);
 			if (wds_refresh == WDS_REFRESH_NAS && response && node == QRTR_NODE_MPSS &&
 			    (modem_wds_manual_arg != 1 || reg == 1)) {
 				wds_refresh = WDS_REFRESH_NONE;
@@ -192,6 +196,9 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 				modem_nas_system_info_submit(node, port);
 			}
 		} else if (response) {
+			if (node == QRTR_NODE_MPSS && modem_nas_trace_enabled()) {
+				modem_observation_forget_nas();
+			}
 			modem_nas_trace_rx(node, port, txn, "nas-rejected", 0);
 		}
 	} else if (msg_id == QMI_NAS_GET_SIG_INFO || msg_id == QMI_NAS_SIG_INFO_IND ||

@@ -380,25 +380,7 @@ static void uim_rx(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn, ui
     modem_qmi_rx_cb((void *)(uintptr_t)SLOT_UIM, node, port, frame, size + trailing);
 }
 
-static uint8_t card[] = {
-    2,4,0, 0,0,0,0,                      /* Success. */
-    0x10,29,0, 0,0, 0xff,0xff, 0xff,0xff, 0xff,0xff, 1,  /* Primary GW selects slot 0/app 0. */
-    1,0,0,0,0,1,                        /* One present card, one app. */
-    2,7,0,0,0,0,0,0,0,0,0,0,0,0,        /* USIM READY, zero identifier bytes. */
-    0x12,2,0, 1,1,                     /* One valid card. */
-    0x15,2,0, 1,0,                     /* One idle card. */
-};
-static uint8_t physical[] = {2,4,0,0,0,0,0, 0x10,11,0,1, 2,0,0,0, 1,0,0,0, 1,0};
-
-static void report_card(void)
-{
-    uim_rx(0, 43, 2, send_uim(0x2f), 0x2f, card, sizeof(card), false);
-}
-
-static void report_physical(void)
-{
-    uim_rx(0, 43, 2, send_uim(0x47), 0x47, physical, sizeof(physical), false);
-}
+#include "annibale-modem-nas-observation.fixture.c"
 
 static void test_trace(void)
 {
@@ -1143,6 +1125,7 @@ int main(void) {
     test_config();
     test_system_info();
     test_uim_duplicate_announcement_reply();
+    test_snapshot();
 }
 '''
 
@@ -1151,7 +1134,8 @@ with tempfile.TemporaryDirectory() as directory:
     exe = src.with_suffix("")
     src.write_text(preface + production + cases)
     subprocess.run(["clang", "-std=gnu11", "-D_DARWIN_C_SOURCE", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                    "-I", str(ann), "-I", str(ann.parents[1]), str(src), "-o", str(exe)], check=True)
+                    "-I", str(ann), "-I", str(ann.parents[1]), "-I", str(Path(__file__).parent),
+                    str(src), "-o", str(exe)], check=True)
     result = subprocess.run([str(exe)], capture_output=True, text=True)
     print(result.stdout, end="")
     if result.returncode != 0:
@@ -1188,7 +1172,8 @@ with tempfile.TemporaryDirectory() as directory:
     trace = [dict(field.split("=") for field in line.split()[3:]) for line in original_trace.splitlines()
              if line.startswith("annibale-modem: NAS trace ")]
     assert [int(event["seq"]) for event in trace] == list(range(1, len(trace) + 1))
-    assert [int(event["ticks"]) for event in trace] == list(range(1, len(trace) + 1))
+    ticks = [int(event["ticks"]) for event in trace]
+    assert all(before < after for before, after in zip(ticks, ticks[1:]))
     assert set(trace[0]) == {"seq", "ticks", "event", "ready", "port", "txn", "value"}
     assert trace[0]["event"] == "nas-send" and trace[0]["ready"] == "0"
     assert trace[2]["txn"] == trace[0]["txn"] and trace[2]["ready"] == trace[1]["seq"]

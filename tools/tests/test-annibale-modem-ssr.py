@@ -163,9 +163,7 @@ static void modem_wds_route_remove(void) {{ assert(!modem_lock); }}
 static uint16_t modem_uim_status_txn, nas_serving_txn;
 static void modem_wms_forget_sends(void) {{ assert(modem_lock == 1); }}
 static bool modem_nas_trace_enabled(void) {{ return false; }}
-static void modem_nas_trace_invalidate(const char *event, bool forget_mapping) {{
-    (void)event; (void)forget_mapping; assert(0);
-}}
+static void modem_nas_trace_ssr(void) {{ assert(0); }}
 static uint16_t wds_pending_txn;
 {wds_refresh_decl}
 static struct {{

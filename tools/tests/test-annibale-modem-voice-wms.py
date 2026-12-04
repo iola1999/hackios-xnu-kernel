@@ -47,6 +47,7 @@ static int modem_wds_route_start(uint32_t destination) { (void)destination; retu
 #include <strings.h>
 #include <sys/fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/annibale_modem_observation.h>
 #include <sys/types.h>
 
 ''' + ids + declarations + wds_refresh_decl + r'''
@@ -104,10 +105,8 @@ static int modem_pin_verify(const struct annibale_modem_verify_pin *req)
     (void)req;
     assert(0);
 }
-static void modem_nas_trace_invalidate(const char *event, bool forget_mapping)
-{
-    (void)event; (void)forget_mapping; assert(0);
-}
+static void modem_nas_trace_ssr(void) { assert(0); }
+static void modem_observation_read(struct annibale_modem_observation *out) { (void)out; assert(0); }
 static unsigned polls;
 static void modem_qmi_poll_services(void)
 {

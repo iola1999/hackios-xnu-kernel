@@ -85,6 +85,20 @@ modem_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unuse
 {
 	int err = 0;
 
+	if (cmd == ANNIBALE_MODEM_IOC_OBSERVATION) {
+		err = suser(kauth_cred_get(), NULL);
+		if (err != 0 || !(fflag & FREAD)) {
+			return err != 0 ? err : EBADF;
+		}
+		if (!modem_nas_trace_enabled()) {
+			return ENOTSUP;
+		}
+		lck_mtx_lock(&modem_lock);
+		modem_observation_read((struct annibale_modem_observation *)data);
+		lck_mtx_unlock(&modem_lock);
+		return 0;
+	}
+
 	/* The node also serves status readers. Authorize control using the current thread's credential. */
 	switch (cmd) {
 	case ANNIBALE_MODEM_IOC_GET_STATUS:

@@ -1,3 +1,5 @@
+#include <sys/annibale_modem_observation.h>
+
 /* Standalone MPSS registration observations. All events are ordered by modem_lock. */
 static uint32_t modem_nas_trace_arg, modem_nas_system_info_arg;
 static struct {
@@ -8,7 +10,36 @@ static struct {
 	bool have_mapping;
 	uint8_t present_count;
 	uint8_t physical[UIM_MAX_PHYSICAL_SLOTS]; /* Indexed by logical slot; zero means no confirmed mapping. */
+	uint64_t observation_invalidated_ready;
+	bool observation_card_reply, observation_nas_reply;
 } nas_trace;
+
+static struct annibale_modem_observation modem_observation = {
+	.pin1_retries = ANNIBALE_MODEM_OBSERVATION_UNKNOWN,
+	.nas_registration = ANNIBALE_MODEM_OBSERVATION_UNKNOWN,
+};
+
+static void
+modem_observation_forget_nas(void)
+{
+	modem_observation.nas_ticks = 0;
+	modem_observation.nas_registration = ANNIBALE_MODEM_OBSERVATION_UNKNOWN;
+	modem_observation.nas_source = ANNIBALE_MODEM_NAS_UNKNOWN;
+	nas_trace.observation_nas_reply = false;
+}
+
+static void
+modem_observation_forget_card(void)
+{
+	nas_trace.observation_card_reply = false;
+	modem_observation.ready_interval = 0;
+	modem_observation.target_confirmed = 0;
+	modem_observation.uim_ticks = 0;
+	modem_observation.primary_gw = ANNIBALE_MODEM_GW_UNKNOWN;
+	modem_observation.app_state = 0;
+	modem_observation.pin1_state = 0;
+	modem_observation.pin1_retries = ANNIBALE_MODEM_OBSERVATION_UNKNOWN;
+}
 
 static bool
 modem_nas_trace_enabled(void)
@@ -44,8 +75,17 @@ modem_nas_trace_invalidate(const char *event, bool forget_mapping)
 		nas_trace.present_count = 0;
 		bzero(nas_trace.physical, sizeof(nas_trace.physical));
 	}
+	modem_observation_forget_card();
+	modem_observation_forget_nas();
 	modem_nas_trace_log(event, 0, 0, 0);
 	nas_trace.ready = 0;
+}
+
+static void
+modem_nas_trace_ssr(void)
+{
+	modem_observation.mpss_session++;
+	modem_nas_trace_invalidate("mpss-ssr", true);
 }
 
 static void
@@ -70,10 +110,12 @@ modem_nas_trace_sent(unsigned slot, uint16_t message, uint16_t txn, int error)
 	}
 	if (slot == SLOT_NAS && message == QMI_NAS_GET_SERVING_SYSTEM) {
 		nas_trace.serving_ready = nas_trace.ready;
+		nas_trace.observation_nas_reply = nas_trace.ready == modem_observation.ready_interval;
 		modem_nas_trace_log("nas-send", endpoint->port, txn, 0);
 	} else if (slot == SLOT_UIM && message == QMI_UIM_GET_CARD_STATUS) {
 		modem_pin_invalidate(false);
 		nas_trace.card_txn = txn;
+		nas_trace.observation_card_reply = true;
 	} else if (slot == SLOT_UIM && message == QMI_UIM_GET_SLOTS_STATUS) {
 		modem_pin_invalidate(false);
 		nas_trace.slots_txn = txn;
@@ -97,6 +139,45 @@ modem_nas_trace_app(const struct uim_card_layout *layout, uint16_t app)
 	return NULL;
 }
 
+static void
+modem_observation_card(const struct uim_card_layout *layout, bool extended,
+    const uint8_t *validity, uint16_t validity_len, bool target_confirmed)
+{
+	modem_observation_forget_card();
+	modem_observation.uim_ticks = mach_absolute_time();
+	if (layout->ngw == 0) {
+		return;
+	}
+	uint16_t primary = modem_uim_session_index(layout->gw, layout->ngw, 0, extended);
+	if (primary == 0xffffu) {
+		modem_observation.primary_gw = ANNIBALE_MODEM_GW_UNASSIGNED;
+		return;
+	}
+	const uint8_t *entry = modem_nas_trace_app(layout, primary);
+	unsigned slot = primary >> 8;
+	if (entry == NULL || (validity != NULL && (validity_len != 1u + layout->ncards ||
+	    validity[0] != layout->ncards || validity[slot + 1u] != 1u))) {
+		return;
+	}
+	modem_observation.primary_gw = ANNIBALE_MODEM_GW_ASSIGNED;
+	if (entry[0] != 2u || !target_confirmed) {
+		return;
+	}
+	modem_observation.target_confirmed = 1;
+	if (nas_trace.role == 1u && nas_trace.app == primary && entry[1] == 7u &&
+	    nas_trace.ready != nas_trace.observation_invalidated_ready) {
+		modem_observation.ready_interval = nas_trace.ready;
+	}
+	if (entry[1] <= 7u) {
+		modem_observation.app_state = entry[1];
+	}
+	const uint8_t *pin = entry + 7u + entry[6];
+	if (pin[0] == 0u && pin[1] >= 1u && pin[1] <= 5u) {
+		modem_observation.pin1_state = pin[1];
+		modem_observation.pin1_retries = pin[2];
+	}
+}
+
 static bool
 modem_pin_wds_ready(void)
 {
@@ -110,7 +191,7 @@ modem_pin_wds_ready(void)
 }
 
 static void
-modem_nas_trace_card(const uint8_t *tlvs, uint16_t len, bool indication)
+modem_nas_trace_card(const uint8_t *tlvs, uint16_t len, bool indication, bool observe)
 {
 	uint16_t status_len, ext_len, validity_len;
 	const uint8_t *status = annibale_qmi_find_tlv(tlvs, len, 0x10u, &status_len);
@@ -123,7 +204,8 @@ modem_nas_trace_card(const uint8_t *tlvs, uint16_t len, bool indication)
 	const struct uim_card_layout *layout = ext != NULL ? &extended : &legacy;
 	uint16_t app = 0;
 	unsigned role = 0, assigned = 0;
-	if (ext != NULL ? extended_ok : legacy_ok) {
+	bool layout_ok = ext != NULL ? extended_ok : legacy_ok;
+	if (layout_ok) {
 		for (unsigned r = 0; r < layout->ngw; r++) {
 			uint16_t index = modem_uim_session_index(layout->gw, layout->ngw, r, ext != NULL);
 			if (index != 0xffffu) {
@@ -165,10 +247,15 @@ modem_nas_trace_card(const uint8_t *tlvs, uint16_t len, bool indication)
 		modem_nas_trace_invalidate("uim-card", false);
 	}
 	if (ready && nas_trace.ready == 0) {
+		modem_observation_forget_nas();
 		nas_trace.role = role;
 		nas_trace.app = app;
 		nas_trace.ready = nas_trace.seq + 1;
 		modem_nas_trace_log("ready", qmi_slots[SLOT_UIM].port, 0, role);
+	}
+	if (layout_ok && observe) {
+		modem_observation_card(layout, ext != NULL, validity, validity_len,
+		    role == 1u && idle && nas_trace.have_mapping && nas_trace.present_count == 1u);
 	}
 	if (role == 1u && ready && nas_trace.present_count == 1u) {
 		modem_pin_ready(app, nas_trace.physical[slot]);
@@ -220,11 +307,15 @@ modem_nas_trace_uim_rx(bool current, uint8_t flags, uint16_t message, uint16_t t
 		return;
 	}
 	if (indication && !physical) {
+		/* A notice can replace a card without changing the selected endpoint. */
+		nas_trace.observation_invalidated_ready = nas_trace.ready;
+		modem_observation_forget_card();
+		modem_observation_forget_nas();
 		modem_pin_invalidate(false);
 		if ((modem_pin.refresh_on_notice || modem_pin.refresh_txn != 0 ||
 		    (modem_pin_wds_enabled() && nas_trace.ready != 0)) &&
 		    modem_nas_trace_uim_tlvs(tlvs, len, false)) {
-			modem_nas_trace_card(tlvs, len, true);
+			modem_nas_trace_card(tlvs, len, true, false);
 		} else {
 			modem_nas_trace_invalidate("uim-card", false);
 		}
@@ -263,8 +354,31 @@ modem_nas_trace_uim_rx(bool current, uint8_t flags, uint16_t message, uint16_t t
 		nas_trace.have_mapping = true;
 		nas_trace.present_count = present_count;
 	} else {
-		modem_nas_trace_card(tlvs, len, false);
+		bool observe = nas_trace.observation_card_reply;
+		nas_trace.observation_card_reply = false;
+		modem_nas_trace_card(tlvs, len, false, observe);
 	}
+}
+
+static void
+modem_observation_nas(uint32_t node, bool response, uint8_t reg)
+{
+	if (node != QRTR_NODE_MPSS || !modem_nas_trace_enabled()) {
+		return;
+	}
+	if (nas_trace.ready == modem_observation.ready_interval && (!response || nas_trace.observation_nas_reply)) {
+		modem_observation.nas_ticks = mach_absolute_time();
+		modem_observation.nas_registration = reg;
+		modem_observation.nas_source = response ? ANNIBALE_MODEM_NAS_MATCHED_REPLY : ANNIBALE_MODEM_NAS_INDICATION;
+	}
+	nas_trace.observation_nas_reply = false;
+}
+
+static void
+modem_observation_read(struct annibale_modem_observation *out)
+{
+	*out = modem_observation;
+	out->ap_state = (uint8_t)modem_status.state;
 }
 
 static void
