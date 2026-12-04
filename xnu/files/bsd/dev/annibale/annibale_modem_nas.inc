@@ -1,10 +1,15 @@
 static const char *
 modem_rat_to_string(uint8_t rat_code)
 {
-	if (rat_code == 0x0c) return "5G";
-	if (rat_code == 0x05 || rat_code == 0x0b) return "3G";
-	if (rat_code == 0x04) return "GSM";
-	return "LTE";
+	switch (rat_code) {
+	case 0x00: return "None";
+	case 0x04: return "GSM";
+	case 0x05:
+	case 0x09: return "3G";
+	case 0x08: return "LTE";
+	case 0x0c: return "5G";
+	default: return "Unknown";
+	}
 }
 
 /* Require an unambiguous Serving System TLV and the exact response result. */
@@ -179,9 +184,7 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 				modem_status.mcc = mcc;
 				modem_status.mnc = mnc;
 			}
-			if (rat != 0) {
-				strlcpy(modem_status.rat, modem_rat_to_string(rat), sizeof(modem_status.rat));
-			}
+			strlcpy(modem_status.rat, modem_rat_to_string(rat), sizeof(modem_status.rat));
 			printf("annibale-modem: QMI NAS reg=%u rat=%s\n", reg, modem_status.rat);
 			if (reg != 2u) {
 				nas_trace.system_info_txn = 0;
@@ -194,13 +197,10 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 	} else if (msg_id == QMI_NAS_GET_SIG_INFO || msg_id == QMI_NAS_SIG_INFO_IND ||
 	    msg_id == QMI_NAS_GET_SIGNAL_STRENGTH) {
 		int16_t rsrp = -140;
-		uint8_t bars = 0, rat = 0;
-		if (annibale_qmi_nas_parse_signal(tlvs, tlv_len, &rsrp, &bars, &rat)) {
+		uint8_t bars = 0;
+		if (annibale_qmi_nas_parse_signal(tlvs, tlv_len, msg_id == QMI_NAS_GET_SIGNAL_STRENGTH, &rsrp, &bars)) {
 			modem_status.rsrp_dbm = rsrp;
 			modem_status.signal_bars = bars;
-			if (rat != 0) {
-				strlcpy(modem_status.rat, modem_rat_to_string(rat), sizeof(modem_status.rat));
-			}
 		}
 	}
 }

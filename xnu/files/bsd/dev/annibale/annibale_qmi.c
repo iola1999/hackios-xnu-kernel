@@ -1077,13 +1077,20 @@ annibale_qmi_nas_parse_serving(const uint8_t *tlvs, size_t tlvs_len, uint8_t *re
 		*reg_state = v[0];      /* 0 = not registered, 1 = registered, 2 = searching, 3 = denied */
 	}
 	if (rat_out != NULL) {
-		uint8_t n_rat = v[4], best = 0;
-
-		for (uint8_t i = 0; i < n_rat; i++) {
-			uint8_t r = v[5 + i];   /* 0x04 = GSM, 0x05 = UMTS, 0x08 = LTE, 0x0c = 5G NR */
-
-			if (r > best) {
-				best = r;
+		/* Prefer supported cellular interfaces over other enum values. */
+		static const uint8_t preference[] = {
+			[0x04] = 2, [0x05] = 3, [0x08] = 4, [0x09] = 3, [0x0c] = 5,
+		};
+		uint8_t best = 0, best_priority = 0;
+		for (uint8_t i = 0; i < v[4]; i++) {
+			uint8_t radio = v[5u + i];
+			uint8_t priority = radio != 0;
+			if (radio < sizeof(preference) && preference[radio] != 0) {
+				priority = preference[radio];
+			}
+			if (priority > best_priority) {
+				best = radio;
+				best_priority = priority;
 			}
 		}
 		*rat_out = best;
@@ -1111,45 +1118,35 @@ annibale_qmi_nas_parse_serving(const uint8_t *tlvs, size_t tlvs_len, uint8_t *re
 	return true;
 }
 
-/* NAS (0x03) QMI_NAS_GET_SIG_INFO (0x004F) / SIGNAL_STRENGTH (0x0020) parser -> RSRP dBm & 0..4 bars. */
+/* NAS signal info and legacy signal strength use different TLV layouts. */
 bool
-annibale_qmi_nas_parse_signal(const uint8_t *tlvs, size_t tlvs_len, int16_t *rsrp_out, uint8_t *bars_out, uint8_t *rat_out)
+annibale_qmi_nas_parse_signal(const uint8_t *tlvs, size_t tlvs_len, bool legacy, int16_t *rsrp_out,
+    uint8_t *bars_out)
 {
 	uint16_t len = 0;
 	const uint8_t *v;
-	int16_t rsrp = -140;
+	int16_t rsrp;
 
-	/* 5G NR signal info TLV 0x17: int16 rsrp, int16 snr, int16 rsrq */
-	v = annibale_qmi_find_tlv(tlvs, tlvs_len, 0x17, &len);
-	if (v != NULL && len >= 2) {
-		rsrp = (int16_t)get_16(v);
-		if (rsrp >= -140 && rsrp <= -40) {
-			if (rat_out != NULL) {
-				*rat_out = 0x0c;
+	if (legacy) {
+		v = annibale_qmi_find_tlv(tlvs, tlvs_len, 0x01u, &len);
+		if (v == NULL || len != 2u) {
+			return false;
+		}
+		rsrp = (int8_t)v[0];
+	} else {
+		/* 0x17 is NR RSRP/SNR here and LTE SNR in legacy signal strength. */
+		v = annibale_qmi_find_tlv(tlvs, tlvs_len, 0x17u, &len);
+		int16_t nr_rsrp = v != NULL && len == 4u ? (int16_t)get_16(v) : -141;
+		if (nr_rsrp >= -140 && nr_rsrp <= -40) {
+			rsrp = nr_rsrp;
+		} else {
+			v = annibale_qmi_find_tlv(tlvs, tlvs_len, 0x14u, &len);
+			if (v == NULL || len != 6u) {
+				return false;
 			}
-			goto done;
+			rsrp = (int16_t)get_16(v + 2);
 		}
 	}
-	/* LTE signal info TLV 0x14: int8 rssi, int8 rsrq, int16 rsrp, int16 snr */
-	v = annibale_qmi_find_tlv(tlvs, tlvs_len, 0x14, &len);
-	if (v != NULL && len >= 4) {
-		rsrp = (int16_t)get_16(v + 2);
-		if (rat_out != NULL && *rat_out == 0) {
-			*rat_out = 0x08;
-		}
-		goto done;
-	}
-	/* Legacy signal strength TLV 0x01: int8 rssi, uint8 radio_if */
-	v = annibale_qmi_find_tlv(tlvs, tlvs_len, 0x01, &len);
-	if (v != NULL && len >= 2) {
-		rsrp = (int16_t)(int8_t)v[0];
-		if (rat_out != NULL && *rat_out == 0) {
-			*rat_out = v[1];
-		}
-		goto done;
-	}
-	return false;
-done:
 	if (rsrp_out != NULL) {
 		*rsrp_out = rsrp;
 	}

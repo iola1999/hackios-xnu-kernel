@@ -56,8 +56,8 @@ extern bool annibale_qmi_uim_parse_card_status(const uint8_t *tlvs, size_t tlvs_
 extern bool annibale_qmi_dms_parse_oper_mode(const uint8_t *tlvs, size_t tlvs_len, uint8_t *mode_out);
 extern bool annibale_qmi_nas_parse_serving(const uint8_t *tlvs, size_t tlvs_len, uint8_t *reg_state,
     uint8_t *rat_out, uint16_t *mcc_out, uint16_t *mnc_out, char *oper_out, size_t oper_cap);
-extern bool annibale_qmi_nas_parse_signal(const uint8_t *tlvs, size_t tlvs_len, int16_t *rsrp_out,
-    uint8_t *bars_out, uint8_t *rat_out);
+extern bool annibale_qmi_nas_parse_signal(const uint8_t *tlvs, size_t tlvs_len, bool legacy, int16_t *rsrp_out,
+    uint8_t *bars_out);
 extern bool annibale_qmi_wds_parse_runtime(const uint8_t *tlvs, size_t tlvs_len, uint32_t *ipv4_out,
     uint32_t *gw_out, uint32_t *mask_out, uint32_t *dns1_out, uint32_t *dns2_out, uint32_t *mtu_out);
 
