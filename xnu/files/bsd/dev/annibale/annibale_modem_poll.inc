@@ -285,7 +285,7 @@ modem_wds_receive(uint8_t flags, uint16_t txn, uint16_t message, const uint8_t *
 	uint32_t handle = 0;
 
 	if (modem_bb_arg != 0 || flags != 0x02u || wds_pending_txn == 0 || txn != wds_pending_txn ||
-	    message != wds_pending_message || !svc_qmi_read_result(tlvs, size, &result, &error)) {
+	    message != wds_pending_message || !svc_qmi_read_exact_result(tlvs, size, &result, &error)) {
 		return 0;
 	}
 	if (result == 0 && message == QMI_WDS_START_NET_IF) {

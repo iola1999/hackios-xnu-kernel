@@ -680,6 +680,16 @@ static void check_route_lifecycle(void)
         assert(!route_live);
         route_reply(QMI_WDS_START_NET_IF, start_ok, sizeof(start_ok));
         modem_wds_poll();
+        if (i == 0) {
+            uint8_t invalid_result[sizeof(settings)];
+            memcpy(invalid_result, settings, sizeof(settings));
+            invalid_result[5] = 70; /* Contradictory success and INVALID_OPERATION. */
+            uint16_t runtime_txn = wds_pending_txn;
+            route_reply(QMI_WDS_GET_RUNTIME_SETTINGS, invalid_result, sizeof(invalid_result));
+            modem_wds_route_reconcile();
+            assert(wds_pending_txn == runtime_txn && wds_pkt_handle == 42);
+            assert(!route_live && !ipa_count && !modem_status.ipv4_addr);
+        }
         route_reply(QMI_WDS_GET_RUNTIME_SETTINGS, settings, sizeof(settings));
         drop_during_install = i == 2;
         route_error = i == 1 ? EEXIST : 0;
@@ -708,6 +718,9 @@ static void check_route_lifecycle(void)
             assert(!route_live && route_removals == 2);
             unsigned ipa_updates = ipa_count;
             uint16_t stop_txn = wds_pending_txn;
+            static const uint8_t conflicting_stop[] = { 2,4,0,0,0,0,0, 2,4,0,1,0,70,0 };
+            route_reply(QMI_WDS_STOP_NET_IF, conflicting_stop, sizeof(conflicting_stop));
+            assert(wds_pending_txn == stop_txn && wds_pkt_handle == 42 && ipa_count == ipa_updates);
             route_reply(QMI_WDS_STOP_NET_IF, start_ok, 7);
             receive_wds(QRTR_NODE_MPSS, 7, stop_txn, QMI_WDS_STOP_NET_IF, start_ok, 7);
             assert(ipa_count == ipa_updates + 1 && !ipa_ip);
@@ -964,11 +977,14 @@ static void check_start_reasons(void)
     receive_wds(0,96,4,QMI_WDS_START_NET_IF,short_verbose,sizeof(short_verbose));
     wds_pending_txn = 5;
     receive_wds(0,96,5,QMI_WDS_START_NET_IF,reasons,sizeof(reasons)-1);
+    assert(wds_pending_txn == 5 && !wds_pkt_handle);
     wds_pending_txn = 6;
     receive_wds_frame(0,96,2,6,QMI_WDS_START_NET_IF,reasons,sizeof(reasons),true);
     assert(wds_pending_txn == 6 && !wds_pkt_handle);
     wds_pending_txn = 7;
     receive_wds(0,96,7,QMI_WDS_START_NET_IF,bad_result,sizeof(bad_result));
+    assert(wds_pending_txn == 7 && !wds_pkt_handle);
+    receive_wds(0,96,7,QMI_WDS_START_NET_IF,only_result,sizeof(only_result));
     assert(!sent_count && !wds_pkt_handle && !ipa_count && !wds_pending_txn);
 }
 
@@ -1145,8 +1161,7 @@ with tempfile.TemporaryDirectory() as directory:
     reasons = subprocess.run([str(exe), "start-reason"], check=True, capture_output=True, text=True).stdout
     expected = [
         "absent verbose=absent", "4660 verbose=6/-2", "malformed verbose=absent",
-        "absent verbose=malformed", "malformed verbose=malformed",
-        "malformed verbose=malformed",
+        "absent verbose=malformed", "absent verbose=absent",
     ]
     actual = [line.split("call_end=", 1)[1] for line in reasons.splitlines() if "WDS Start reason" in line]
     assert actual == expected, actual
