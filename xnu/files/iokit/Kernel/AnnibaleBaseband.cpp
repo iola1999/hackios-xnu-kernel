@@ -495,6 +495,8 @@ bb_finish_read(bb_read *read, IOReturn result, const uint8_t *data, uint32_t len
 		read->memory = NULL;
 	}
 	AnnibaleBBAsync::send(read->reference, result, args, 1);
+	/* The accepted read still owns the wake-port right after sending its completion. */
+	IOUserClient::releaseAsyncReference64(read->reference);
 }
 
 static void

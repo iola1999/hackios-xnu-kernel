@@ -12,13 +12,26 @@ modem_voice_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, u
 {
 	if (qmi_flags == 0x04u && msg_id == QMI_VOICE_ALL_CALL_STATUS_IND) {
 		const unsigned call_info_size = 7;
-		uint16_t len = 0;
-		const uint8_t *calls = annibale_qmi_find_tlv(tlvs, tlv_len, 0x01u, &len);
+		const uint8_t *calls = NULL;
 		uint32_t state = 0;
 		int call_id = -1;
 		unsigned live_calls = 0;
 
-		if (calls == NULL || len == 0 || len != 1u + calls[0] * call_info_size) {
+		while (tlv_len >= 3u) {
+			uint16_t size = tlvs[1] | ((uint16_t)tlvs[2] << 8);
+			if (size > tlv_len - 3u) {
+				return;
+			}
+			if (tlvs[0] == 0x01u) {
+				if (calls != NULL || size == 0 || size != 1u + tlvs[3] * call_info_size) {
+					return;
+				}
+				calls = tlvs + 3u;
+			}
+			tlv_len -= 3u + size;
+			tlvs += 3u + size;
+		}
+		if (tlv_len != 0 || calls == NULL) {
 			return;
 		}
 		for (unsigned i = 0; i < calls[0]; i++) {

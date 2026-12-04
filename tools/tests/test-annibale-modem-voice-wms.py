@@ -235,10 +235,18 @@ static void test_voice_text_targets(void)
 {
     static const uint8_t incoming[] = {1, 8, 0, 1, 37, 2, 0, 2, 4, 0, 0};
     static const uint8_t active[] = {1, 8, 0, 1, 37, 3, 0, 2, 4, 0, 0};
+    static const uint8_t active_with_remote_party[] = {
+        1, 8, 0, 1, 37, 3, 0, 2, 4, 0, 0,
+        0x10, 7, 0, 1, 37, 0, 3, '5', '5', '5'
+    };
     static const uint8_t waiting[] = {1, 8, 0, 1, 37, 7, 0, 2, 4, 0, 0};
     static const uint8_t setup[] = {1, 8, 0, 1, 37, 10, 0, 2, 4, 0, 0};
     static const uint8_t disconnecting[] = {1, 8, 0, 1, 37, 8, 0, 2, 4, 0, 0};
     static const uint8_t ended[] = {1, 8, 0, 1, 37, 9, 0, 2, 4, 0, 0};
+    static const uint8_t ended_truncated[] = {1, 8, 0, 1, 37, 9, 0, 2, 4, 0, 0, 0x10, 2, 0, 0};
+    static const uint8_t duplicate_call_info[] = {
+        1, 8, 0, 1, 13, 2, 0, 2, 4, 0, 0, 1, 8, 0, 1, 37, 3, 0, 2, 4, 0, 0
+    };
     static const uint8_t absent_call_info[] = {0x10, 1, 0, 0};
     static const uint8_t malformed_call_info[] = {1, 1, 0, 1};
     static const uint8_t ambiguous[] = {1, 15, 0, 2, 37, 3, 0, 2, 4, 0, 0, 13, 2, 0, 2, 4, 0, 0};
@@ -272,8 +280,17 @@ static void test_voice_text_targets(void)
     assert(modem_status.call_state == 8);
     voice_text("answer", ENOENT, 0, 0);
     voice_text("hangup", 0, QMI_VOICE_END_CALL, 37);
-    voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, active, sizeof(active));
+    voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND,
+        active_with_remote_party, sizeof(active_with_remote_party));
+    assert(modem_status.call_state == 3);
     voice_text("answer", ENOENT, 0, 0);
+    voice_text("hangup", 0, QMI_VOICE_END_CALL, 37);
+    voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, duplicate_call_info, sizeof(duplicate_call_info));
+    assert(modem_status.call_state == 3);
+    voice_text("answer", ENOENT, 0, 0);
+    voice_text("hangup", 0, QMI_VOICE_END_CALL, 37);
+    voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, ended_truncated, sizeof(ended_truncated));
+    assert(modem_status.call_state == 3);
     voice_text("hangup", 0, QMI_VOICE_END_CALL, 37);
     send_status = EIO;
     voice_text("hangup", EIO, QMI_VOICE_END_CALL, 37);

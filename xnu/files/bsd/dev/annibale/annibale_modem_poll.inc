@@ -312,7 +312,9 @@ modem_wds_receive(uint8_t flags, uint16_t txn, uint16_t message, const uint8_t *
 		}
 	}
 	if (result != 0) {
-		if (message == QMI_WDS_START_NET_IF && modem_wds_route_clear()) {
+		if (message == QMI_WDS_START_NET_IF &&
+		    (modem_wds_route_clear() || modem_wds_manual_arg == 1)) {
+			/* A rejected manual Start needs a new explicit request. */
 			wds_data_wanted = false;
 		}
 		return 0;

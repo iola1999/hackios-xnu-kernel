@@ -17,7 +17,7 @@ using io_user_reference_t = uint64_t;
 using OSAsyncReference64 = io_user_reference_t[8];
 using thread_call_param_t = void *;
 enum { kIOReturnSuccess, kIOReturnBadArgument, kIOReturnVMError, kIOReturnOverrun,
-       kIOReturnAborted, kIOReturnNoResources, kIOReturnNotOpen, kIOReturnTimeout };
+       kIOReturnAborted, kIOReturnNoResources, kIOReturnNotOpen, kIOReturnTimeout, kIOReturnIPCError };
 enum { THREAD_AWAKENED, THREAD_TIMED_OUT, THREAD_INTERRUPTIBLE, kSecondScale, kIODirectionIn };
 constexpr uint32_t BBB_CHANNEL_COUNT = 1;
 static bool held;
@@ -70,17 +70,40 @@ struct IOExternalMethodArguments {
     uint32_t scalarInputCount;
     uint64_t scalarInput[2];
     uint8_t *output;
+    uint64_t wake_right{};
 };
+static bool outstanding_wake_rights[16];
+static unsigned next_wake_right, driver_releases, mig_releases;
+static bool fail_async_send;
+static void (*on_async_send)();
+
+static void release_wake_right(uint64_t right) {
+    assert(right > 0 && right < 16 && outstanding_wake_rights[right]);
+    outstanding_wake_rights[right] = false;
+}
+
+struct IOUserClient {
+    static void releaseAsyncReference64(OSAsyncReference64 ref) {
+        assert(!held);
+        release_wake_right(ref[0]);
+        ++driver_releases;
+    }
+};
+
 struct AnnibaleBBAsync {
-    static void send(OSAsyncReference64, IOReturn status, io_user_reference_t *args, uint32_t count) {
-        assert(!held && count == 1);
+    static IOReturn send(OSAsyncReference64 ref, IOReturn status, io_user_reference_t *args, uint32_t count) {
+        assert(!held && count == 1 && outstanding_wake_rights[ref[0]]);
         ++pending_completions;
         async_status = status;
         async_length = args[0];
+        auto action = on_async_send;
+        on_async_send = nullptr;
+        if (action) action();
+        return fail_async_send ? kIOReturnIPCError : kIOReturnSuccess;
     }
 };
 static bool bb_is_async(IOExternalMethodArguments *args) { return args->async; }
-static void bb_copy_reference(OSAsyncReference64, IOExternalMethodArguments *) {}
+static void bb_copy_reference(OSAsyncReference64 ref, IOExternalMethodArguments *args) { ref[0] = args->wake_right; }
 static IOReturn bb_copy_out(IOExternalMethodArguments *args, const uint8_t *data, uint32_t n) {
     assert(!held);
     memcpy(args->output, data, n);
@@ -101,6 +124,19 @@ static bb_channel &channel = bb_ch[0];
 static uint8_t output[128];
 static IOExternalMethodArguments sync_read{false, 0, {}, output};
 static IOExternalMethodArguments async_read{true, 2, {reinterpret_cast<uint64_t>(output), sizeof(output)}, output};
+static IOReturn submit_async_read(AppleBasebandPCIUserClient &client) {
+    const auto right = ++next_wake_right;
+    assert(right < 16);
+    outstanding_wake_rights[right] = true;
+    async_read.wake_right = right;
+    const auto result = client.read(&async_read);
+    if (result != kIOReturnSuccess) {
+        // On method failure, the MIG error path destroys the request's wake-port right.
+        release_wake_right(right);
+        ++mig_releases;
+    }
+    return result;
+}
 static void enqueue_frame() {
     auto *data = static_cast<uint8_t *>(malloc(1));
     *data = 0x5a;
@@ -112,7 +148,7 @@ int main() {
     channel.owner = &first;
     enqueue_frame();
     assert(second.read(&sync_read) == kIOReturnNotOpen && channel.count == 1);
-    assert(second.read(&async_read) == kIOReturnNotOpen && live_memory == 0);
+    assert(submit_async_read(second) == kIOReturnNotOpen && live_memory == 0);
     assert(first.read(&sync_read) == kIOReturnSuccess && channel.count == 0 && output[0] == 0x5a);
 
     sleep_calls = 0;
@@ -127,20 +163,46 @@ int main() {
 
     channel.owner = &first;
     on_prepare = [] { first.closeChannel(); channel.owner = &first; };
-    assert(first.read(&async_read) == kIOReturnAborted);
+    assert(submit_async_read(first) == kIOReturnAborted);
     assert(channel.reads_waiting == 0 && live_memory == 0 && pending_completions == 0);
+    assert(mig_releases == 2 && driver_releases == 0);
 
-    assert(first.read(&async_read) == kIOReturnSuccess && channel.reads_waiting == 1);
+    assert(submit_async_read(first) == kIOReturnSuccess && channel.reads_waiting == 1);
     second.closeChannel();
     assert(channel.reads_waiting == 1 && channel.owner == &first);
     abort_first();
     assert(pending_completions == 1 && async_status == kIOReturnAborted && async_length == 0);
     assert(channel.owner == &first && live_memory == 0);
+    assert(driver_releases == 1 && mig_releases == 2);
     enqueue_frame();
-    assert(first.read(&async_read) == kIOReturnSuccess && scheduled == 1);
+    assert(submit_async_read(first) == kIOReturnSuccess && scheduled == 1);
     bb_complete(nullptr, nullptr);
     assert(pending_completions == 2 && async_status == kIOReturnSuccess && async_length == 1 && output[0] == 0x5a);
     assert(channel.reads_waiting == 0 && channel.count == 0 && live_memory == 0);
+    assert(driver_releases == 2 && mig_releases == 2);
+
+    assert(submit_async_read(first) == kIOReturnSuccess);
+    first.closeChannel();
+    assert(channel.owner == nullptr && driver_releases == 3 && async_status == kIOReturnAborted);
+    channel.owner = &first;
+    enqueue_frame();
+    assert(submit_async_read(first) == kIOReturnSuccess);
+    fail_async_send = true;
+    bb_complete(nullptr, nullptr);
+    fail_async_send = false;
+    assert(driver_releases == 4 && live_memory == 0);
+
+    enqueue_frame();
+    assert(submit_async_read(first) == kIOReturnSuccess);
+    on_async_send = [] {
+        assert(submit_async_read(first) == kIOReturnSuccess);
+        first.closeChannel();
+    };
+    bb_complete(nullptr, nullptr);
+    assert(driver_releases == 6 && mig_releases == 2 && pending_completions == 6);
+    assert(channel.owner == nullptr && channel.reads_waiting == 0 && live_memory == 0);
+    for (const bool outstanding : outstanding_wake_rights) assert(!outstanding);
+    channel.owner = &first;
 
     enqueue_frame();
     abort_first();

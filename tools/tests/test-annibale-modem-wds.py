@@ -567,16 +567,24 @@ static void check_manual(void)
     modem_no_wds_arg = 0;
     assert(modem_wds_request(true) == 0 && wds_data_wanted);
     assert(sent_count == 1 && sent[0] == QMI_WDS_START_NET_IF);
+    const uint8_t start_rejected[] = { 2, 4, 0, 1, 0, 70, 0 };
+    receive_wds(0, 7, wds_pending_txn, QMI_WDS_START_NET_IF, start_rejected, sizeof(start_rejected));
+    assert(!wds_pending_txn && !wds_pkt_handle);
+    modem_qmi_server_cb(wds, true, 0x01, 1, 0, QRTR_NODE_MPSS, 7);
+    modem_qmi_poll_services();
+    assert(sent_count == 1 && !wds_data_wanted);
+    assert(modem_wds_request(true) == 0 && wds_data_wanted);
+    assert(sent_count == 2 && sent[1] == QMI_WDS_START_NET_IF);
     uint16_t start_txn = wds_pending_txn;
     modem_qmi_server_cb(wds, true, 0x01, 1, 0, QRTR_NODE_MPSS, 8);
     receive_wds(0, 7, start_txn, QMI_WDS_START_NET_IF, start_ok, sizeof(start_ok));
     modem_qmi_poll_services();
-    assert(!wds_pkt_handle && !wds_data_wanted && sent_count == 1);
-    assert(modem_wds_request(true) == 0 && sent_count == 2);
-    assert(modem_wds_request(false) == 0 && !wds_data_wanted && sent_count == 2);
+    assert(!wds_pkt_handle && !wds_data_wanted && sent_count == 2);
+    assert(modem_wds_request(true) == 0 && sent_count == 3);
+    assert(modem_wds_request(false) == 0 && !wds_data_wanted && sent_count == 3);
     receive_wds(0, 8, wds_pending_txn, QMI_WDS_START_NET_IF, start_ok, sizeof(start_ok));
     modem_qmi_poll_services();
-    assert(sent_count == 3 && sent[2] == QMI_WDS_STOP_NET_IF);
+    assert(sent_count == 4 && sent[3] == QMI_WDS_STOP_NET_IF);
     puts("PASS: WDS manual mode requires an eligible explicit request per endpoint");
 }
 
