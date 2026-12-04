@@ -133,6 +133,11 @@ modem_uim_poll_status(void)
 		return;
 	}
 	if (uim_events.refresh_attempts_left == 0) {
+		if (uim->queried && nas_trace.refresh_card_after_mapping) {
+			nas_trace.refresh_card_after_mapping = false;
+			(void)modem_uim_query_status();
+			return;
+		}
 		if (!uim->queried) {
 			(void)modem_qmi_send(SLOT_UIM, QMI_UIM_GET_SLOTS_STATUS, NULL, 0);
 			uim->queried = modem_uim_query_status() == 0;

@@ -73,7 +73,7 @@ static struct {
     unsigned role;
     uint64_t ready, serving_ready, system_info_deadline;
     uint16_t system_info_txn, slots_txn;
-    bool system_info_attempted;
+    bool system_info_attempted, refresh_card_after_mapping;
 } nas_trace;
 static bool nas_trace_enabled;
 static bool modem_nas_trace_enabled(void) { return nas_trace_enabled; }

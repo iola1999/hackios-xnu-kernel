@@ -7,7 +7,7 @@ static struct {
 	uint16_t card_txn, slots_txn, app, system_info_txn;
 	bool system_info_attempted;
 	unsigned role;
-	bool have_mapping;
+	bool have_mapping, refresh_card_after_mapping;
 	uint8_t present_count;
 	uint8_t physical[UIM_MAX_PHYSICAL_SLOTS]; /* Indexed by logical slot; zero means no confirmed mapping. */
 	uint64_t observation_invalidated_ready;
@@ -66,10 +66,12 @@ modem_nas_trace_invalidate(const char *event, bool forget_mapping)
 	}
 	nas_trace.role = 0;
 	nas_trace.card_txn = 0;
+	nas_trace.refresh_card_after_mapping = false;
 	nas_trace.serving_ready = 0;
 	nas_trace.system_info_txn = 0;
 	modem_pin.refresh_txn = 0;
 	if (forget_mapping) {
+		nas_trace.observation_invalidated_ready = 0;
 		nas_trace.slots_txn = 0;
 		nas_trace.have_mapping = false;
 		nas_trace.present_count = 0;
@@ -115,6 +117,7 @@ modem_nas_trace_sent(unsigned slot, uint16_t message, uint16_t txn, int error)
 	} else if (slot == SLOT_UIM && message == QMI_UIM_GET_CARD_STATUS) {
 		modem_pin_invalidate(false);
 		nas_trace.card_txn = txn;
+		nas_trace.refresh_card_after_mapping = false;
 		nas_trace.observation_card_reply = true;
 	} else if (slot == SLOT_UIM && message == QMI_UIM_GET_SLOTS_STATUS) {
 		modem_pin_invalidate(false);
@@ -246,7 +249,15 @@ modem_nas_trace_card(const uint8_t *tlvs, uint16_t len, bool indication, bool ob
 	if (!ready || (nas_trace.ready != 0 && (nas_trace.role != role || nas_trace.app != app))) {
 		modem_nas_trace_invalidate("uim-card", false);
 	}
-	if (ready && nas_trace.ready == 0) {
+	bool target_confirmed = role == 1u && idle && nas_trace.have_mapping && nas_trace.present_count == 1u;
+	bool reaffirmed = ready && observe && target_confirmed && nas_trace.observation_invalidated_ready != 0;
+	if (reaffirmed) {
+		/* This card reply was requested after the notice. Require a new NAS query, too. */
+		nas_serving_txn = 0;
+		nas_trace.serving_ready = 0;
+		qmi_slots[SLOT_NAS].queried = false;
+	}
+	if (ready && (nas_trace.ready == 0 || reaffirmed)) {
 		modem_observation_forget_nas();
 		nas_trace.role = role;
 		nas_trace.app = app;
@@ -254,8 +265,8 @@ modem_nas_trace_card(const uint8_t *tlvs, uint16_t len, bool indication, bool ob
 		modem_nas_trace_log("ready", qmi_slots[SLOT_UIM].port, 0, role);
 	}
 	if (layout_ok && observe) {
-		modem_observation_card(layout, ext != NULL, validity, validity_len,
-		    role == 1u && idle && nas_trace.have_mapping && nas_trace.present_count == 1u);
+		modem_observation_card(layout, ext != NULL, validity, validity_len, target_confirmed);
+		nas_trace.observation_invalidated_ready = 0;
 	}
 	if (role == 1u && ready && nas_trace.present_count == 1u) {
 		modem_pin_ready(app, nas_trace.physical[slot]);
@@ -280,16 +291,23 @@ modem_nas_trace_uim_rx(bool current, uint8_t flags, uint16_t message, uint16_t t
 	}
 	if (indication && !physical) {
 		/* A notice can replace a card without changing the selected endpoint. */
-		nas_trace.observation_invalidated_ready = nas_trace.ready;
+		if (nas_trace.ready != 0) {
+			nas_trace.observation_invalidated_ready = nas_trace.ready;
+		}
+		nas_trace.system_info_txn = 0;
 		modem_observation_forget_card();
 		modem_observation_forget_nas();
 		modem_pin_invalidate(false);
-		if ((modem_pin.refresh_on_notice || modem_pin.refresh_txn != 0 ||
-		    (modem_pin_wds_enabled() && nas_trace.ready != 0)) &&
-		    modem_uim_status_tlvs(tlvs, len, false)) {
+		bool valid_notice = modem_uim_status_tlvs(tlvs, len, false);
+		if (valid_notice && (modem_pin.refresh_on_notice || modem_pin.refresh_txn != 0 ||
+		    (modem_pin_wds_enabled() && nas_trace.ready != 0))) {
 			modem_nas_trace_card(tlvs, len, true, false);
 		} else {
 			modem_nas_trace_invalidate("uim-card", false);
+		}
+		if (nas_trace.observation_invalidated_ready != 0 && modem_pin.refresh_txn == 0 &&
+		    modem_uim_valid_card_status(tlvs, len, true)) {
+			qmi_slots[SLOT_UIM].queried = false;
 		}
 		return;
 	}
@@ -321,6 +339,12 @@ modem_nas_trace_uim_rx(bool current, uint8_t flags, uint16_t message, uint16_t t
 		    memcmp(nas_trace.physical, physical_map, sizeof(physical_map)) != 0))) {
 			modem_pin_invalidate(true);
 			modem_nas_trace_invalidate("uim-slots", true);
+		}
+		/* A card reply consumed before the first usable mapping needs a fresh read. */
+		if (!indication && !nas_trace.have_mapping && nas_trace.card_txn == 0 &&
+		    modem_observation.primary_gw == ANNIBALE_MODEM_GW_ASSIGNED && present_count == 1 &&
+		    memcmp(nas_trace.physical, physical_map, sizeof(physical_map)) != 0) {
+			nas_trace.refresh_card_after_mapping = true;
 		}
 		memcpy(nas_trace.physical, physical_map, sizeof(physical_map));
 		nas_trace.have_mapping = true;

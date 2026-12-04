@@ -1139,6 +1139,7 @@ int main(void) {
     test_uim_duplicate_announcement_reply();
     test_snapshot();
     test_uim_event_registration();
+    test_mapping_order_worker();
 }
 '''
 

@@ -27,6 +27,65 @@ static struct annibale_modem_observation snapshot(void)
     return read;
 }
 
+static void poll_services(void);
+
+static void test_ready_notice_worker(void)
+{
+    uint8_t notice[sizeof(card) - 7];
+    memcpy(notice, card + 7, sizeof(notice));
+    notice[39 - 7] = 0x11;
+    for (unsigned manual = 0; manual != 2; manual++) {
+        modem_ssr_forget_clients();
+        modem_boot_arg = 3;
+        modem_nas_trace_arg = 1;
+        modem_pin_verify_arg = modem_wds_manual_arg = manual;
+        modem_no_wds_arg = !manual;
+        modem_pin.status = (struct annibale_modem_pin_status){0};
+        qmi_slots[SLOT_DMS].online = false;
+        qmi_slots[SLOT_UIM].qrtr_port = &uim_sends;
+        unsigned port = 73u + manual;
+        uim_server(true, port);
+        advertise(true, 0, 17);
+        poll_services();
+        uim_rx(0, port, 2, nas_trace.slots_txn, 0x47, physical, sizeof(physical), false);
+        uim_rx(0, port, 2, nas_trace.card_txn, 0x2f, card, sizeof(card), false);
+        uint64_t ready = snapshot().ready_interval;
+        assert(ready);
+        rx(0, 17, 2, send_qmi(0x24, 0), 0x24, success, sizeof(success), false);
+        assert(snapshot().nas_source == ANNIBALE_MODEM_NAS_MATCHED_REPLY);
+        if (manual) {
+            assert(wds_refresh == WDS_REFRESH_NONE);
+        }
+
+        uint16_t old_nas = send_qmi(0x24, 0);
+        unsigned pin_before = pin_sends, wds_before = wds_sends;
+        unsigned before = uim_sends;
+        uim_rx(0, port, 4, 0, 0x32, notice, sizeof(notice), false);
+        rx(0, 17, 2, old_nas, 0x24, success, sizeof(success), false);
+        assert(!snapshot().ready_interval && snapshot().nas_registration == UINT8_MAX);
+        poll_services();
+        uint16_t old_card = nas_trace.card_txn;
+        assert(old_card && uim_sends == before + 2 && "worker must issue one slot and card query after the notice");
+        before = uim_sends;
+        uim_rx(0, port, 4, 0, 0x32, notice, sizeof(notice), false);
+        poll_services();
+        uint16_t new_card = nas_trace.card_txn;
+        assert(new_card && new_card != old_card && uim_sends == before + 2);
+        uim_rx(0, port, 2, old_card, 0x2f, card, sizeof(card), false);
+        assert(!snapshot().ready_interval);
+        uim_rx(0, port, 2, new_card, 0x2f, card, sizeof(card), false);
+        assert(snapshot().ready_interval > ready && snapshot().nas_registration == UINT8_MAX);
+        before = uim_sends;
+        poll_services();
+        assert(nas_serving_txn && uim_sends == before);
+        rx(0, 17, 2, nas_serving_txn, 0x24, success, sizeof(success), false);
+        assert(snapshot().nas_source == ANNIBALE_MODEM_NAS_MATCHED_REPLY);
+        assert(pin_sends == pin_before && wds_sends == wds_before);
+        puts(manual ? "PASS: manual WDS trace confirms READY via worker after repeated card notices" :
+            "PASS: standalone trace confirms READY via worker after repeated card notices");
+    }
+}
+
 static void test_snapshot(void)
 {
     struct annibale_modem_observation snap = {0};
@@ -109,30 +168,64 @@ static void test_snapshot(void)
     rx(0, 17, 2, send_qmi(0x24, 0), 0x24, failed, sizeof(failed), false);
     assert(snapshot().nas_registration == UINT8_MAX && !snapshot().nas_ticks);
 
-    /* A same-index READY notice can describe a replacement. Preserve driver trace
-     * behavior, but do not export the old interval or a pre-notice card reply. */
+    /* A same-index READY notice can describe a replacement. Require a new card reply. */
     modem_boot_arg = 3;
     modem_pin_verify_arg = modem_wds_manual_arg = 1;
     modem_no_wds_arg = 0;
     modem_pin.status = (struct annibale_modem_pin_status){0};
     uint64_t old_ready = snapshot().ready_interval;
+    const uint8_t searching[] = {2,4,0,0,0,0,0, 1,6,0,2,0,0,0,1,8};
+    const uint8_t old_ps_info[39] = {2,4,0,0,0,0,0, 0x4b,29,0, 1,2};
+    modem_nas_system_info_arg = 1;
+    system_send_error = 0;
+    nas_trace.system_info_attempted = false;
+    rx(0, 17, 2, send_qmi(0x24, 0), 0x24, searching, sizeof(searching), false);
+    uint16_t old_info = nas_trace.system_info_txn;
+    assert(old_info);
     uint16_t old_card = send_uim(0x2f);
+    uint16_t old_nas = send_qmi(0x24, 0);
+    qmi_slots[SLOT_NAS].queried = true;
     uint8_t notice[sizeof(card) - 7];
     memcpy(notice, card + 7, sizeof(notice));
     notice[39 - 7] = 0x11; /* Validity in a STATUS_CHANGE indication. */
     uim_rx(0, 43, 4, 0, 0x32, notice, sizeof(notice), false);
     assert(nas_trace.ready == old_ready && !snapshot().ready_interval && !snapshot().target_confirmed);
+    assert(!nas_trace.system_info_txn);
+    rx(0, 17, 2, old_info, 0x4d, old_ps_info, sizeof(old_ps_info), false);
     uim_rx(0, 43, 2, old_card, 0x2f, card, sizeof(card), false);
     assert(snapshot().primary_gw == ANNIBALE_MODEM_GW_UNKNOWN);
-    report_card();
-    assert(snapshot().target_confirmed && !snapshot().ready_interval);
-    rx(0, 17, 2, send_qmi(0x24, 0), 0x24, success, sizeof(success), false);
+    rx(0, 17, 2, old_nas, 0x24, success, sizeof(success), false);
+    rx(0, 17, 4, 0, 0x24, serving, sizeof(serving), false);
     assert(snapshot().nas_registration == UINT8_MAX);
+
+    uint16_t before_new_ready = send_qmi(0x24, 0);
+    uim_rx(0, 43, 4, 0, 0x32, notice, sizeof(notice), false);
+    report_card();
+    snap = snapshot();
+    assert(snap.target_confirmed && snap.ready_interval > old_ready);
+    assert(snap.nas_registration == UINT8_MAX && !qmi_slots[SLOT_NAS].queried);
+    uint64_t new_ready = snap.ready_interval;
+    poll_services();
+    uint16_t current_nas = nas_serving_txn;
+    assert(current_nas && current_nas != before_new_ready && nas_trace.serving_ready == new_ready);
+    rx(0, 17, 2, before_new_ready, 0x24, success, sizeof(success), false);
+    assert(nas_serving_txn == current_nas && snapshot().nas_registration == UINT8_MAX);
+    rx(0, 17, 2, current_nas, 0x24, success, sizeof(success), false);
+    snap = snapshot();
+    assert(snap.ready_interval == new_ready && snap.nas_registration == 1 &&
+        snap.nas_source == ANNIBALE_MODEM_NAS_MATCHED_REPLY);
+
+    advertise(true, 0, 18);
+    rx(0, 17, 2, current_nas, 0x24, success, sizeof(success), false);
+    assert(!snapshot().ready_interval && snapshot().nas_registration == UINT8_MAX);
+    advertise(true, 0, 17);
+    report_card();
+    assert(snapshot().ready_interval > new_ready && snapshot().nas_registration == UINT8_MAX);
 
     uim_rx(0, 43, 2, send_uim(0x2f), 0x2f, failed, sizeof(failed), false);
     assert(!snapshot().target_confirmed && snapshot().primary_gw == ANNIBALE_MODEM_GW_UNKNOWN);
     report_card();
-    assert(snapshot().ready_interval > old_ready);
+    assert(snapshot().ready_interval > new_ready);
     uint16_t obsolete = send_qmi(0x24, 0);
     modem_ssr_forget_clients();
     rx(0, 17, 2, obsolete, 0x24, success, sizeof(success), false);
@@ -141,9 +234,8 @@ static void test_snapshot(void)
     assert(snap.primary_gw == ANNIBALE_MODEM_GW_UNKNOWN && !snap.uim_ticks);
     assert(snap.nas_registration == UINT8_MAX && !snap.nas_ticks);
     puts("PASS: root-only cached UIM/NAS observation and READY/SSR generation boundaries");
+    test_ready_notice_worker();
 }
-
-static void poll_services(void);
 
 static void test_uim_event_registration(void)
 {
@@ -250,4 +342,119 @@ static void test_uim_event_registration(void)
     poll_services();
     assert(uim_event_sends == before + 9 && !uim_events.txn);
     puts("PASS: UIM event retry, timeout, endpoint and SSR independently of card status");
+}
+
+static void test_mapping_dms_refresh(void);
+
+static void test_mapping_order_worker(void)
+{
+    modem_nas_trace_arg = 1;
+    modem_pin_verify_arg = 0;
+    modem_bb_arg = modem_uim_extended_arg = 0;
+    modem_no_wds_arg = 1;
+    qmi_slots[SLOT_DMS].online = qmi_slots[SLOT_NAS].online = false;
+    uim_server(false, qmi_slots[SLOT_UIM].port);
+    qmi_slots[SLOT_UIM].qrtr_port = &uim_sends;
+    card[10] = card[11] = 0;
+    card[14] = card[15] = 0xff;
+    card[26] = 7;
+    card[48] = 0;
+
+    for (unsigned order = 0; order <= 2; order++) {
+        unsigned port = 61u + order;
+        uim_server(true, port);
+        poll_services();
+        uint16_t map_txn = nas_trace.slots_txn;
+        uint16_t card_txn = nas_trace.card_txn;
+        assert(map_txn != 0 && card_txn != 0 && qmi_slots[SLOT_UIM].queried);
+        unsigned before = uim_sends;
+
+        if (order == 0) {
+            uim_rx(0, port, 2, map_txn, 0x47, physical, sizeof(physical), false);
+            poll_services();
+            assert(uim_sends == before && nas_trace.card_txn == card_txn);
+            uim_rx(0, port, 2, card_txn, 0x2f, card, sizeof(card), false);
+        } else {
+            uim_rx(0, port, 2, card_txn, 0x2f, card, sizeof(card), false);
+            assert(snapshot().primary_gw == ANNIBALE_MODEM_GW_ASSIGNED && !snapshot().ready_interval);
+            if (order == 2) {
+                card_txn = send_uim(0x2f);
+                before = uim_sends;
+            }
+            uim_rx(0, port, 2, map_txn, 0x47, physical, sizeof(physical), false);
+            assert(!snapshot().ready_interval);
+            poll_services();
+            if (order == 1) {
+                assert(uim_sends == before + 1 && "worker must issue one new card query after confirming the mapping");
+                assert(nas_trace.card_txn != 0 && nas_trace.card_txn != card_txn);
+                uim_rx(0, port, 2, card_txn, 0x2f, card, sizeof(card), false);
+                assert(!snapshot().ready_interval);
+                card_txn = nas_trace.card_txn;
+            } else {
+                assert(uim_sends == before && nas_trace.card_txn == card_txn);
+            }
+            uim_rx(0, port, 2, card_txn, 0x2f, card, sizeof(card), false);
+        }
+        assert(snapshot().ready_interval != 0);
+        const unsigned settled = uim_sends;
+        poll_services();
+        assert(uim_sends == settled);
+        uim_server(false, port);
+    }
+
+    uim_server(true, 64);
+    poll_services();
+    const uint16_t old_map = nas_trace.slots_txn;
+    uim_rx(0, 64, 2, nas_trace.card_txn, 0x2f, card, sizeof(card), false);
+    uim_server(false, 64);
+    unsigned before = uim_sends;
+    uim_rx(0, 64, 2, old_map, 0x47, physical, sizeof(physical), false);
+    poll_services();
+    assert(uim_sends == before && !nas_trace.have_mapping && !snapshot().ready_interval);
+    uim_server(true, 64);
+    poll_services();
+    before = uim_sends;
+    uim_rx(0, 64, 2, old_map, 0x47, physical, sizeof(physical), false);
+    poll_services();
+    assert(uim_sends == before && !nas_trace.have_mapping && !snapshot().ready_interval);
+    uim_server(false, 64);
+    uim_server(true, 65);
+    poll_services();
+    uim_rx(0, 65, 2, nas_trace.card_txn, 0x2f, card, sizeof(card), false);
+    uim_rx(0, 65, 2, nas_trace.slots_txn, 0x47, physical, sizeof(physical), false);
+    before = uim_sends;
+    uim_card_send_error = EBUSY;
+    poll_services();
+    uim_card_send_error = 0;
+    assert(uim_sends == before + 1 && !nas_trace.card_txn);
+    poll_services();
+    assert(uim_sends == before + 1 && !snapshot().ready_interval);
+    puts("PASS: UIM worker joins unordered card and slot replies without stale readiness");
+    test_mapping_dms_refresh();
+}
+
+static void dms_rx(unsigned, unsigned, uint8_t, uint16_t, uint16_t, const uint8_t *, uint16_t, int);
+static uint16_t dms_get_mode(void);
+
+static void test_mapping_dms_refresh(void)
+{
+    static const uint8_t online[] = {2,4,0,0,0,0,0,1,1,0,0};
+    uim_server(false, qmi_slots[SLOT_UIM].port);
+    uim_server(true, 71);
+    poll_services();
+    uim_rx(0, 71, 2, nas_trace.card_txn, 0x2f, card, sizeof(card), false);
+    uim_rx(0, 71, 2, nas_trace.slots_txn, 0x47, physical, sizeof(physical), false);
+    assert(!snapshot().ready_interval);
+    modem_qmi_server_cb((void *)(uintptr_t)SLOT_DMS, true, 2, 1, 0, 0, 106);
+    qmi_slots[SLOT_DMS].qrtr_port = &dms_sends;
+    dms_rx(0, 106, 2, dms_get_mode(), 0x2d, online, sizeof(online), 0);
+    assert(!qmi_slots[SLOT_UIM].queried);
+    const unsigned before = uim_sends;
+    poll_services();
+    assert(uim_sends == before + 2 && nas_trace.card_txn);
+    poll_services();
+    assert(uim_sends == before + 2);
+    uim_rx(0, 71, 2, nas_trace.card_txn, 0x2f, card, sizeof(card), false);
+    assert(snapshot().ready_interval != 0);
+    puts("PASS: DMS Online reuses the pending mapping refresh without a duplicate card query");
 }
