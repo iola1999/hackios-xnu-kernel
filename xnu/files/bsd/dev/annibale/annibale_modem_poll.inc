@@ -17,12 +17,27 @@ modem_uim_query_status(void)
 	bool diagnostic = modem_uim_extended_arg == 1;
 	int error = modem_qmi_send(SLOT_UIM, QMI_UIM_GET_CARD_STATUS, diagnostic ? request : NULL,
 	    diagnostic ? sizeof(request) : 0);
-	modem_uim_status_txn = (diagnostic || wds_refresh != WDS_REFRESH_NONE) && error == 0 ?
-	    qmi_slots[SLOT_UIM].next_txn : 0;
+	bool track_reply = diagnostic || modem_wds_manual_arg == 1 || wds_refresh != WDS_REFRESH_NONE;
+	modem_uim_status_txn = track_reply && error == 0 ? qmi_slots[SLOT_UIM].next_txn : 0;
 	return error;
 }
 
 #define WDS_RESPONSE_SECONDS 45u
+
+static void
+modem_wds_clear_ipv4(void)
+{
+	if (modem_status.ipv4_addr == 0) {
+		return;
+	}
+	modem_status.ipv4_addr = modem_status.ipv4_gw = 0;
+	modem_status.ipv4_dns1 = modem_status.ipv4_dns2 = 0;
+	modem_status.mtu = 1500;
+	if (modem_status.state == MODEM_STATE_DATA_CONNECTED) {
+		modem_status.state = modem_status.reg_state == 1 ?
+		    MODEM_STATE_REGISTERED : MODEM_STATE_QMI_READY;
+	}
+}
 
 static void
 modem_wds_refresh_uim(void)
@@ -35,6 +50,7 @@ modem_wds_refresh_uim(void)
 	wds_refresh = WDS_REFRESH_UIM;
 	if (modem_wds_manual_arg == 1) {
 		modem_wds_route_clear();
+		modem_wds_clear_ipv4();
 		wds_data_wanted = false;
 		qmi_slots[SLOT_WDS].queried = false;
 	}
@@ -295,6 +311,9 @@ modem_wds_request(bool wanted)
 		    modem_status.reg_state != 1 || !qmi_slots[SLOT_WDS].online || !qmi_slots[SLOT_UIM].online ||
 		    !qmi_slots[SLOT_NAS].online || qmi_slots[SLOT_NAS].node != QRTR_NODE_MPSS) {
 			return EAGAIN;
+		}
+		if (!wds_data_wanted && (wds_pkt_handle != 0 || wds_pending_txn != 0)) {
+			return EBUSY;
 		}
 	}
 	if (!wanted) {

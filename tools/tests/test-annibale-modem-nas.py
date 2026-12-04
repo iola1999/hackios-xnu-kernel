@@ -22,7 +22,7 @@ def section(text, first, last):
 rx = section(modem, "static void\nmodem_qmi_rx_cb(", "static void\nmodem_qmi_server_cb(")
 # Only omit the unrelated service branches; retain framing, lock and UIM/NAS dispatch.
 rx = (rx[:rx.index("\tcase SLOT_DMS:")] + section(rx, "\tcase SLOT_DMS:", "\tcase SLOT_WDS:")
-      + rx[rx.rindex("\t}\n\tmodem_sync_sysctls();"):])
+      + rx[rx.rindex("\t}\n\tbool clear_wds_ipv4"):])
 production = (
     section(codec, "static inline void put_16(", "static inline uint32_t get_32(")
     + section(codec, "size_t\nannibale_qmi_encode_msg(", "\nbool\n")
@@ -369,7 +369,9 @@ static void test_nas(void) {
 static uint16_t send_uim(unsigned message)
 {
     lck_mtx_lock(&modem_lock);
-    assert(modem_qmi_send(SLOT_UIM, message, NULL, 0) == 0);
+    int error = message == QMI_UIM_GET_CARD_STATUS ? modem_uim_query_status() :
+        modem_qmi_send(SLOT_UIM, message, NULL, 0);
+    assert(error == 0);
     lck_mtx_unlock(&modem_lock);
     return qmi_slots[SLOT_UIM].next_txn;
 }

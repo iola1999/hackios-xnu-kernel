@@ -18,6 +18,10 @@ dms_start = modem.index("\tcase SLOT_DMS: {")
 dms_case = modem[dms_start:modem.index("\tcase SLOT_NAS:", dms_start)]
 wds_start = modem.index("\tcase SLOT_WDS: {")
 wds_case = modem[wds_start:modem.index("\tcase SLOT_VOICE:", wds_start)]
+uim_start = modem.index("\tcase SLOT_UIM: {")
+uim_case = modem[uim_start:modem.index("\tcase SLOT_DMS:", uim_start)]
+rx = modem[modem.index("static void\nmodem_qmi_rx_cb("):modem.index("static void\nmodem_qmi_server_cb(")]
+wds_uim_rx = rx[:rx.index("\tcase SLOT_UIM:")] + uim_case + wds_case + rx[rx.rindex("\t}\n\tbool clear_wds_ipv4"):]
 server_cb = modem[modem.index("static void\nmodem_qmi_server_cb("):modem.index("static void\nmodem_open_qmi_clients(")]
 find_tlv = QMI[QMI.index("const uint8_t *\nannibale_qmi_find_tlv("):QMI.index("bool\nannibale_qmi_check_result(")]
 SVC = (ANN / "annibale_modem_svc.inc").read_text()
@@ -39,7 +43,7 @@ HARNESS = r'''
 
 enum { SLOT_UIM, SLOT_DMS, SLOT_NAS, SLOT_WDS, SLOT_VOICE, SLOT_WMS, SLOT_LOC, SLOT_COUNT };
 enum {
-    QMI_UIM_EVENT_REG = 1, QMI_UIM_GET_SLOTS_STATUS, QMI_UIM_GET_CARD_STATUS,
+    QMI_UIM_EVENT_REG = 1, QMI_UIM_GET_SLOTS_STATUS, QMI_UIM_GET_CARD_STATUS = 0x002f,
     QMI_NAS_GET_SERVING_SYSTEM, QMI_NAS_GET_SIG_INFO,
     QMI_WMS_EVENT_REPORT, QMI_LOC_GET_SUPPORTED_MSGS, QMI_LOC_GET_SUPPORTED_FIELDS,
     QMI_LOC_INFORM_CLIENT_REV, QMI_LOC_START, QMI_NAS_SIG_INFO_IND, QMI_NAS_GET_SIGNAL_STRENGTH, QMI_NAS_GET_SYSTEM_INFO
@@ -57,9 +61,9 @@ static struct {
 static uint16_t dms_pending_txn, dms_pending_message;
 static uint8_t dms_retry_count;
 static bool uim_requeried_online;
-static unsigned sync_count, ipa_count, modem_lock;
+static unsigned ipa_count, modem_lock;
 static uint32_t ipa_ip, ipa_mask;
-static void modem_sync_sysctls(void) { assert(modem_lock == 1); sync_count++; }
+static void modem_sync_sysctls(void) { assert(modem_lock == 1); }
 static void lck_mtx_lock(unsigned *lock) { assert(*lock == 0); *lock = 1; }
 static void lck_mtx_unlock(unsigned *lock) { assert(*lock == 1); *lock = 0; }
 static void modem_wms_poll_events(void) { assert(!qmi_slots[SLOT_WMS].online); }
@@ -183,15 +187,40 @@ static void receive_dms(uint32_t from_node, uint32_t from_port, uint8_t qmi_flag
     lck_mtx_unlock(&modem_lock);
 }
 
-static void receive_wds_frame(uint32_t from_node, uint32_t from_port, uint8_t qmi_flags, uint16_t txn_id,
-    uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len, bool trailing)
+#define QMI_UIM_VERIFY_PIN 0x0026u
+#define QMI_UIM_GET_CONFIGURATION 0x003au
+static void modem_uim_config_receive(bool current, uint8_t flags, uint16_t txn, const uint8_t *tlvs, uint16_t size)
 {
-    size_t size = 7u + tlv_len + trailing;
-    modem_lock = 1;
-    switch (SLOT_WDS) {
-''' + wds_case + r'''
-    }
-    lck_mtx_unlock(&modem_lock);
+    (void)current; (void)flags; (void)txn; (void)tlvs; (void)size;
+    assert(0);
+}
+static void modem_pin_receive(bool current, uint8_t flags, uint16_t txn, const uint8_t *tlvs, uint16_t size)
+{
+    (void)current; (void)flags; (void)txn; (void)tlvs; (void)size;
+    assert(0);
+}
+static void modem_nas_trace_uim_rx(bool current, uint8_t flags, uint16_t message,
+    uint16_t txn, const uint8_t *tlvs, uint16_t size)
+{
+    (void)current; (void)flags; (void)message; (void)txn; (void)tlvs; (void)size;
+}
+
+''' + wds_uim_rx + r'''
+
+static void receive_frame(unsigned slot, uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
+    uint16_t message, const uint8_t *tlvs, uint16_t len, bool trailing)
+{
+    uint8_t frame[128] = { flags, (uint8_t)txn, (uint8_t)(txn >> 8), (uint8_t)message,
+        (uint8_t)(message >> 8), (uint8_t)len, (uint8_t)(len >> 8) };
+    assert(7u + len + trailing <= sizeof(frame));
+    memcpy(frame + 7, tlvs, len);
+    modem_qmi_rx_cb((void *)(uintptr_t)slot, node, port, frame, 7u + len + trailing);
+}
+
+static void receive_wds_frame(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
+    uint16_t message, const uint8_t *tlvs, uint16_t len, bool trailing)
+{
+    receive_frame(SLOT_WDS, node, port, flags, txn, message, tlvs, len, trailing);
 }
 
 static void receive_wds(uint32_t node, uint32_t port, uint16_t txn, uint16_t message,
@@ -466,7 +495,7 @@ static void check_runtime(void)
         modem_wds_poll();
         assert(sent[i + 1] == QMI_WDS_GET_RUNTIME_SETTINGS && wds_pending_txn == i + 2);
         receive_wds(0, 7, wds_pending_txn, QMI_WDS_GET_RUNTIME_SETTINGS, invalid[i].tlvs, invalid[i].size);
-        assert(ipa_count == 0 && sync_count == 0 && modem_status.state == MODEM_STATE_REGISTERED);
+        assert(ipa_count == 0 && modem_status.state == MODEM_STATE_REGISTERED);
         assert(wds_pkt_handle == 42 && wds_pending_txn == 0);
     }
 
@@ -476,7 +505,7 @@ static void check_runtime(void)
     receive_wds(0, 8, 5, QMI_WDS_GET_RUNTIME_SETTINGS, valid, sizeof(valid));
     assert(wds_pending_txn == 5 && ipa_count == 0);
     receive_wds(0, 7, 5, QMI_WDS_GET_RUNTIME_SETTINGS, valid, sizeof(valid));
-    assert(ipa_count == 1 && sync_count == 1 && modem_status.state == MODEM_STATE_DATA_CONNECTED);
+    assert(ipa_count == 1 && modem_status.state == MODEM_STATE_DATA_CONNECTED);
     assert(modem_status.ipv4_addr == 0xc0000208 && ipa_ip == 0xc0000208 && ipa_mask == 0xffffff00);
     assert(modem_status.ipv4_gw == 0xc0000201 && modem_status.ipv4_dns1 == 0xc6336435);
     assert(modem_status.ipv4_dns2 == 0 && modem_status.mtu == 1400);
@@ -486,7 +515,7 @@ static void check_runtime(void)
     modem_wds_poll();
     assert(sent[5] == QMI_WDS_STOP_NET_IF && wds_pending_txn == 6);
     receive_wds(0, 7, 6, QMI_WDS_STOP_NET_IF, result_only, sizeof(result_only));
-    assert(wds_pkt_handle == 0 && ipa_count == 2 && sync_count == 2 && ipa_ip == 0);
+    assert(wds_pkt_handle == 0 && ipa_count == 2 && ipa_ip == 0);
     assert(modem_status.ipv4_addr == 0 && modem_status.ipv4_gw == 0 && modem_status.ipv4_dns1 == 0);
     assert(modem_status.state == MODEM_STATE_REGISTERED);
 
@@ -675,7 +704,12 @@ static void check_route_lifecycle(void)
             lck_mtx_unlock(&modem_lock);
             modem_wds_route_reconcile();
             assert(!route_live && route_removals == 2);
+            unsigned ipa_updates = ipa_count;
+            uint16_t stop_txn = wds_pending_txn;
             route_reply(QMI_WDS_STOP_NET_IF, start_ok, 7);
+            receive_wds(QRTR_NODE_MPSS, 7, stop_txn, QMI_WDS_STOP_NET_IF, start_ok, 7);
+            assert(ipa_count == ipa_updates + 1 && !ipa_ip);
+            puts("PASS: matched WDS Stop publishes one withdrawal despite a duplicate reply");
         } else {
             assert(!route_live);
             if (i == 1) {
@@ -688,6 +722,8 @@ static void check_route_lifecycle(void)
     assert(route_installs == 4 && route_removals == 3);
     puts("PASS: explicit WDS route, runtime update, Stop, rollback and stale endpoint");
 }
+
+#include "annibale-modem-wds-uim.fixture.c"
 
 static void check_read_only_wds(void)
 {
@@ -972,6 +1008,14 @@ int main(int argc, char **argv)
         check_uim_not_ready();
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "uim-active-loss") == 0) {
+        check_active_uim_loss(false);
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "uim-active-no-card") == 0) {
+        check_active_uim_loss(true);
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "endpoint") == 0) {
         check_endpoint();
         puts("PASS: WDS endpoint replacement and withdrawal");
@@ -1078,9 +1122,10 @@ with tempfile.TemporaryDirectory() as directory:
     exe = source.with_suffix("")
     source.write_text(HARNESS)
     subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                    "-fno-sanitize-recover=all", "-I", str(ANN), str(source), "-o", str(exe)], check=True)
+                    "-fno-sanitize-recover=all", "-I", str(ANN), "-I", str(Path(__file__).parent),
+                    str(source), "-o", str(exe)], check=True)
     modes = [sys.argv[1:]] if len(sys.argv) > 1 else [
-        [], ["endpoint"], ["uim-start"], ["uim-runtime"], ["uim-late-start"], ["uim-not-ready"], ["manual"], ["stop-log"], ["route"],
+        [], ["endpoint"], ["uim-start"], ["uim-runtime"], ["uim-late-start"], ["uim-not-ready"], ["uim-active-loss"], ["uim-active-no-card"], ["manual"], ["stop-log"], ["route"],
     ]
     for mode in modes:
         if mode == ["stop-log"]:

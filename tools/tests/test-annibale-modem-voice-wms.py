@@ -33,7 +33,7 @@ ids = section("annibale_modem.c", "#define QMI_DMS_GET_OPERATING_MODE", "/* ----
 
 rx = section("annibale_modem.c", "static void\nmodem_qmi_rx_cb(", "static void\nmodem_qmi_server_cb(")
 rx = (rx[:rx.index("\tcase SLOT_UIM:")] + rx[rx.index("\tcase SLOT_VOICE:"):rx.index("\tcase SLOT_LOC:")]
-      + rx[rx.rindex("\t}\n\tmodem_sync_sysctls();"):])
+      + rx[rx.rindex("\t}\n\tbool clear_wds_ipv4"):])
 server = section("annibale_modem.c", "static void\nmodem_qmi_server_cb(", "static void\nmodem_open_qmi_clients(")
 encoder = section("annibale_qmi.c", "static inline void put_16(", "static inline uint16_t get_16(") + section(
     "annibale_qmi.c", "size_t\nannibale_qmi_encode_msg(", "const uint8_t *\nannibale_qmi_find_tlv(")
@@ -90,6 +90,7 @@ static void modem_nas_forget_endpoint(void) { assert(0); }
 static void modem_wds_refresh_uim(void) { assert(0); }
 static bool modem_pin_wds_ready(void) { assert(0); return false; }
 static void modem_uim_change_endpoint(bool was_online) { (void)was_online; assert(0); }
+static void modem_wds_clear_ipv4(void) { assert(0); }
 static void modem_wds_diag_cancel(const char *status) { (void)status; assert(modem_lock); }
 static void modem_wds_diag_dms_mode(bool online) { assert(!online); }
 static void modem_wds_diag_sent(unsigned slot, uint16_t message) { (void)slot; (void)message; }
@@ -387,17 +388,24 @@ static unsigned send_sms(int error)
     return sent_wms_txn;
 }
 
+static void wms_response(unsigned port, uint16_t txn, uint16_t message, uint8_t flags,
+                         const uint8_t *tlvs, uint16_t len)
+{
+    uint8_t frame[32];
+    size_t n = annibale_qmi_encode_msg(frame, sizeof(frame), flags, txn, message, tlvs, len);
+    assert(n != 0);
+    modem_qmi_rx_cb((void *)(uintptr_t)SLOT_WMS, 0, port, frame, n);
+}
+
 static void wms_reply(unsigned port, uint16_t txn, uint16_t message, uint8_t flags, int outcome)
 {
-    uint8_t frame[16], result[] = {2, 4, 0, 0, 0, 0, 0};
+    uint8_t result[] = {2, 4, 0, 0, 0, 0, 0};
     if (outcome > 0) {
         result[3] = 1;
         result[5] = outcome;
     }
-    size_t n = annibale_qmi_encode_msg(frame, sizeof(frame), flags, txn, message,
+    wms_response(port, txn, message, flags,
         result, outcome < 0 ? sizeof(result) - 1 : sizeof(result));
-    assert(n != 0);
-    modem_qmi_rx_cb((void *)(uintptr_t)SLOT_WMS, 0, port, frame, n);
 }
 
 static void test_raw_send_transactions(void)
@@ -417,12 +425,22 @@ static void test_raw_send_transactions(void)
     wms_reply(61, first, QMI_WMS_RAW_SEND, 4, 0);
     wms_reply(61, first, QMI_WMS_RAW_SEND, 2, -1);
     assert(modem_status.sms_sent == 0);
+
+    static const uint8_t contradictory[] = {2, 4, 0, 0, 0, 14, 0};
+    static const uint8_t duplicate_result[] = {2, 4, 0, 0, 0, 0, 0, 2, 4, 0, 1, 0, 14, 0};
+    static const uint8_t truncated_id[] = {2, 4, 0, 0, 0, 0, 0, 1, 2, 0, 42};
+    wms_response(61, first, QMI_WMS_RAW_SEND, 2, contradictory, sizeof(contradictory));
+    wms_response(61, second, QMI_WMS_RAW_SEND, 2, duplicate_result, sizeof(duplicate_result));
+    wms_response(61, second, QMI_WMS_RAW_SEND, 2, truncated_id, sizeof(truncated_id));
+    assert(modem_status.sms_sent == 0 && modem_wms_has_pending_send(first) && modem_wms_has_pending_send(second));
+
     wms_reply(61, second, QMI_WMS_RAW_SEND, 2, 0);
     wms_reply(61, second, QMI_WMS_RAW_SEND, 2, 0);
     assert(modem_status.sms_sent == 1);
     modem_qmi_server_cb(wms, true, 5, 1, 0, 0, 61);
     modem_qmi_server_cb(wms, false, 5, 1, 0, 0, 60);
-    wms_reply(61, first, QMI_WMS_RAW_SEND, 2, 0);
+    static const uint8_t with_message_id[] = {2, 4, 0, 0, 0, 0, 0, 1, 2, 0, 42, 0};
+    wms_response(61, first, QMI_WMS_RAW_SEND, 2, with_message_id, sizeof(with_message_id));
     assert(modem_status.sms_sent == 2);
 
     uint16_t rejected = send_sms(0);
@@ -499,10 +517,7 @@ static void test_control_permissions(void)
 
 static void wms_event_response(uint32_t port, uint16_t txn, const uint8_t *tlvs, uint16_t len)
 {
-    uint8_t frame[32];
-    size_t n = annibale_qmi_encode_msg(frame, sizeof(frame), 2, txn, QMI_WMS_EVENT_REPORT, tlvs, len);
-    assert(n != 0);
-    modem_qmi_rx_cb((void *)(uintptr_t)SLOT_WMS, 0, port, frame, n);
+    wms_response(port, txn, QMI_WMS_EVENT_REPORT, 2, tlvs, len);
 }
 
 static void announce_wms(bool arrived, uint32_t port)

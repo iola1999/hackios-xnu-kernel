@@ -761,10 +761,15 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 	tlvs = buf + 7;
 
 	lck_mtx_lock(&modem_lock);
+	bool had_ipv4 = modem_status.ipv4_addr != 0;
 	switch (slot_idx) {
 	case SLOT_UIM: {
 		bool current = qmi_slots[SLOT_UIM].online && from_node == QRTR_NODE_MPSS &&
 		    from_port == qmi_slots[SLOT_UIM].port && (size_t)7 + tlv_len == size;
+		if (modem_wds_manual_arg == 1 && qmi_flags == 0x02u && msg_id == QMI_UIM_GET_CARD_STATUS &&
+		    (!current || modem_uim_status_txn == 0 || txn_id != modem_uim_status_txn)) {
+			break;
+		}
 		if (msg_id == QMI_UIM_GET_CONFIGURATION) {
 			modem_uim_config_receive(current, qmi_flags, txn_id, tlvs, tlv_len);
 			break;
@@ -888,8 +893,12 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		break;
 	}
 	}
+	bool clear_wds_ipv4 = had_ipv4 && modem_status.ipv4_addr == 0;
 	modem_sync_sysctls();
 	lck_mtx_unlock(&modem_lock);
+	if (clear_wds_ipv4) {
+		annibale_ipa_configure_v4(0, 0, 0, 0, 0, 1500);
+	}
 }
 
 static void
@@ -897,7 +906,6 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
     uint32_t instance, uint32_t node, uint32_t port)
 {
 	unsigned slot_idx = (unsigned)(uintptr_t)context;
-	bool clear_wds_ipv4 = false;
 
 	(void)svc_version;
 	(void)instance;
@@ -906,6 +914,7 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 		return;
 	}
 	lck_mtx_lock(&modem_lock);
+	bool had_ipv4 = modem_status.ipv4_addr != 0;
 	modem_nas_trace_service(slot_idx, arrived, node, port);
 	if (slot_idx == SLOT_NAS) {
 		bool selected = qmi_slots[slot_idx].online && qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port;
@@ -963,16 +972,7 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 			wds_pkt_handle = 0;
 			wds_pending_txn = 0;
 			wds_pending_deadline = 0;
-			clear_wds_ipv4 = modem_status.ipv4_addr != 0;
-			if (clear_wds_ipv4) {
-				modem_status.ipv4_addr = modem_status.ipv4_gw = 0;
-				modem_status.ipv4_dns1 = modem_status.ipv4_dns2 = 0;
-				modem_status.mtu = 1500;
-				if (modem_status.state == MODEM_STATE_DATA_CONNECTED) {
-					modem_status.state = modem_status.reg_state == 1 ?
-					    MODEM_STATE_REGISTERED : MODEM_STATE_QMI_READY;
-				}
-			}
+			modem_wds_clear_ipv4();
 		}
 	}
 	if (slot_idx == SLOT_VOICE || slot_idx == SLOT_WMS) {
@@ -1003,6 +1003,7 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 		qmi_slots[slot_idx].online = false;
 		qmi_slots[slot_idx].queried = false;
 	}
+	bool clear_wds_ipv4 = had_ipv4 && modem_status.ipv4_addr == 0;
 	modem_sync_sysctls();
 	lck_mtx_unlock(&modem_lock);
 	if (clear_wds_ipv4) {
