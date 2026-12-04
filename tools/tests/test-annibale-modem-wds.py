@@ -83,11 +83,11 @@ static void modem_nas_trace_log(const char *event, unsigned port, unsigned txn, 
     assert(0);
 }
 static void modem_observation_forget_nas(void) {}
-static void modem_observation_nas(uint32_t node, bool response, uint8_t reg)
-{ (void)node; (void)response; (void)reg; }
-static void modem_nas_trace_rx(uint32_t node, uint32_t port, uint16_t txn, const char *event, uint8_t reg)
+static bool modem_observation_nas(uint32_t node, bool response, uint8_t reg)
+{ (void)node; (void)response; (void)reg; return false; }
+static void modem_nas_trace_rx(uint32_t node, uint32_t port, uint16_t txn, const char *event, uint8_t reg, uint8_t ps_attach)
 {
-    (void)node; (void)port; (void)txn; (void)event; (void)reg;
+    (void)node; (void)port; (void)txn; (void)event; (void)reg; (void)ps_attach;
 }
 static uint16_t modem_uim_config_txn;
 static void modem_pin_invalidate(bool session) { assert(session); }

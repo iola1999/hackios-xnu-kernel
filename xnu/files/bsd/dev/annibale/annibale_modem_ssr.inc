@@ -24,10 +24,9 @@
 
 static uint32_t mpss_crash_count, mpss_restart_count;
 
-/* qrtr_endpoint_unregister() (net/qrtr/af_qrtr.c): when a node's link goes, the router's own control port hears a BYE
- * from that node, and every lookup is told that the node's services are gone. */
+/* The worker stops RX before withdrawal. QMUX Sync can wake clients as soon as it is queued. */
 static void
-mpss_qrtr_said_bye(void)
+mpss_qrtr_stop(void)
 {
 	const uint32_t bye[8u + MPSS_QRTR_CONTROL_SIZE / 4u] = {
 		MPSS_QRTR_VERSION, MPSS_QRTR_TYPE_BYE, QRTR_NODE_MPSS, MPSS_QRTR_CONTROL_PORT,
@@ -36,6 +35,8 @@ mpss_qrtr_said_bye(void)
 	};
 
 	annibale_qrtr_input(bye, sizeof(bye));
+	annibale_qrtr_attach_node(QRTR_NODE_MPSS, NULL);
+	annibale_bb_modem_reset();
 }
 
 /* What the kernel's QMI clients and the rmtfs server knew of the stopped MPSS; a restarted one opens and asks again. */
@@ -98,17 +99,13 @@ modem_ssr_handle_crash(void)
 	mpss_running = false;
 	mpss_crash_count++;
 
-	/* rproc_stop(): subdevices first, the last registered first. The SSR notifier's listener here is the baseband
-	 * bridge; then the GLINK edge goes. */
-	annibale_bb_modem_reset();
 	lck_mtx_lock(&mpss_glink_lock);
 	glink_rx = mpss_glink.rx_count;
 	glink_tx = mpss_glink.tx_count;
 	mpss_glink.ipcrtr_open = false;
 	mpss_glink.ready = false;
 	lck_mtx_unlock(&mpss_glink_lock);
-	mpss_qrtr_said_bye();
-	annibale_qrtr_attach_node(QRTR_NODE_MPSS, NULL);
+	mpss_qrtr_stop();
 	modem_ssr_forget_clients();
 	modem_wds_route_remove();
 

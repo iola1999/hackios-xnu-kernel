@@ -1,3 +1,28 @@
+static void test_uim_lifecycle(void) {
+    uim_server(true, 42);
+    /* Seed the published result of a prior UIM read; this test only drives service events. */
+    modem_status.sim_state = 2;
+    modem_uim_status_txn = 11;
+    uim_server(false, 99);
+    assert(published_sim == 2 && modem_uim_status_txn == 11);
+    uim_server(false, 42);
+    assert(!published_sim && !modem_status.sim_state && !modem_uim_status_txn);
+    uim_server(true, 42);
+    modem_status.sim_state = 1;
+    modem_uim_status_txn = 12;
+    uim_server(true, 43);
+    assert(!published_sim && !modem_status.sim_state && !modem_uim_status_txn);
+    assert(qmi_slots[SLOT_UIM].online && qmi_slots[SLOT_UIM].port == 43 &&
+        !qmi_slots[SLOT_UIM].queried);
+    modem_status.sim_state = 1;
+    modem_uim_status_txn = 13;
+    qmi_slots[SLOT_UIM].queried = true;
+    unsigned published_before_duplicate = published_sim;
+    uim_server(true, 43);
+    assert(published_sim == published_before_duplicate && modem_status.sim_state == 1);
+    assert(modem_uim_status_txn == 13 && qmi_slots[SLOT_UIM].queried);
+}
+
 static uint8_t card[] = {
     2,4,0, 0,0,0,0,                      /* Success. */
     0x10,29,0, 0,0, 0xff,0xff, 0xff,0xff, 0xff,0xff, 1,  /* Primary GW selects slot 0/app 0. */
@@ -86,6 +111,41 @@ static void test_ready_notice_worker(void)
     }
 }
 
+static void test_ps_attach_trace(void)
+{
+    uint8_t packet[sizeof(success)];
+    memcpy(packet, success, sizeof(packet));
+    packet[11] = 1; /* CS Attached is independent of the following PS Attach. */
+    puts("PS ATTACH CASES BEGIN");
+    rx(0, 17, 2, send_qmi(0x24, 0), 0x24, packet, sizeof(packet), false);
+
+    packet[12] = 1;
+    uint16_t transaction = send_qmi(0x24, 0);
+    rx(1, 17, 2, transaction, 0x24, packet, sizeof(packet), false);
+    rx(0, 18, 2, transaction, 0x24, packet, sizeof(packet), false);
+    rx(0, 17, 2, transaction - 1, 0x24, packet, sizeof(packet), false);
+    rx(0, 17, 2, transaction, 0x24, packet, sizeof(packet), true);
+    assert(nas_serving_txn == transaction);
+    rx(0, 17, 2, transaction, 0x24, packet, sizeof(packet), false);
+
+    packet[12] = 2;
+    transaction = send_qmi(0x24, 0);
+    rx(0, 17, 4, 0, 0x24, packet + 7, sizeof(packet) - 7, false);
+    packet[12] = 1;
+    rx(0, 17, 2, transaction, 0x24, packet, sizeof(packet), false);
+
+    packet[12] = 0xff;
+    rx(0, 17, 2, send_qmi(0x24, 0), 0x24, packet, sizeof(packet), false);
+
+    packet[12] = 1;
+    packet[3] = 1;
+    packet[5] = 70;
+    rx(0, 17, 2, send_qmi(0x24, 0), 0x24, packet, sizeof(packet), false);
+    packet[3] = packet[5] = 0;
+    rx(0, 17, 2, send_qmi(0x24, 0), 0x24, packet, sizeof(packet) - 1, false);
+    puts("PS ATTACH CASES END");
+}
+
 static void test_snapshot(void)
 {
     struct annibale_modem_observation snap = {0};
@@ -161,6 +221,7 @@ static void test_snapshot(void)
     snap = snapshot();
     assert(snap.nas_registration == 1 && snap.nas_ticks != 0 &&
         snap.nas_source == ANNIBALE_MODEM_NAS_MATCHED_REPLY);
+    test_ps_attach_trace();
     rx(0, 17, 4, 0, 0x24, serving, sizeof(serving), false);
     assert(snapshot().nas_source == ANNIBALE_MODEM_NAS_INDICATION);
 

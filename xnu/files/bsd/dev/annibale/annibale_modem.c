@@ -1140,7 +1140,11 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 		modem_sleep_ms(annibale_bb_pending() ? 2 : is_open ? 25 : 200);
 	}
 	modem_wds_route_remove();
-	annibale_bb_modem_reset();
+	lck_mtx_lock(&mpss_glink_lock);
+	mpss_glink.ipcrtr_open = false;
+	mpss_glink.ready = false;
+	lck_mtx_unlock(&mpss_glink_lock);
+	mpss_qrtr_stop();
 }
 
 /* ---- /dev/annibale-modem character device ----------------------------------------------------------- */

@@ -48,11 +48,17 @@ modem_nas_trace_enabled(void)
 }
 
 static void
+modem_nas_trace_line(const char *event, unsigned port, unsigned txn, unsigned value, const char *suffix)
+{
+	printf("annibale-modem: NAS trace seq=%llu ticks=%llu ready=%llu event=%s port=%u txn=%u value=%u%s\n",
+	    (unsigned long long)++nas_trace.seq, (unsigned long long)mach_absolute_time(),
+	    (unsigned long long)nas_trace.ready, event, port, txn, value, suffix);
+}
+
+static void
 modem_nas_trace_log(const char *event, unsigned port, unsigned txn, unsigned value)
 {
-	printf("annibale-modem: NAS trace seq=%llu ticks=%llu ready=%llu event=%s port=%u txn=%u value=%u\n",
-	    (unsigned long long)++nas_trace.seq, (unsigned long long)mach_absolute_time(),
-	    (unsigned long long)nas_trace.ready, event, port, txn, value);
+	modem_nas_trace_line(event, port, txn, value, "");
 }
 
 static void modem_wds_refresh_uim(void);
@@ -356,18 +362,21 @@ modem_nas_trace_uim_rx(bool current, uint8_t flags, uint16_t message, uint16_t t
 	}
 }
 
-static void
+static bool
 modem_observation_nas(uint32_t node, bool response, uint8_t reg)
 {
 	if (node != QRTR_NODE_MPSS || !modem_nas_trace_enabled()) {
-		return;
+		return false;
 	}
-	if (nas_trace.ready == modem_observation.ready_interval && (!response || nas_trace.observation_nas_reply)) {
+	bool current = nas_trace.ready == modem_observation.ready_interval &&
+	    (!response || nas_trace.observation_nas_reply);
+	if (current) {
 		modem_observation.nas_ticks = mach_absolute_time();
 		modem_observation.nas_registration = reg;
 		modem_observation.nas_source = response ? ANNIBALE_MODEM_NAS_MATCHED_REPLY : ANNIBALE_MODEM_NAS_INDICATION;
 	}
 	nas_trace.observation_nas_reply = false;
+	return current && modem_observation.ready_interval != 0;
 }
 
 static void
@@ -378,9 +387,13 @@ modem_observation_read(struct annibale_modem_observation *out)
 }
 
 static void
-modem_nas_trace_rx(uint32_t node, uint32_t port, uint16_t txn, const char *event, uint8_t reg)
+modem_nas_trace_rx(uint32_t node, uint32_t port, uint16_t txn, const char *event, uint8_t reg,
+    uint8_t ps_attach)
 {
+	static const char *const attach_fields[] = { " ps_attach=0", " ps_attach=1", " ps_attach=2" };
 	if (node == QRTR_NODE_MPSS && modem_nas_trace_enabled()) {
-		modem_nas_trace_log(event, port, txn, reg);
+		const char *suffix = ps_attach < sizeof(attach_fields) / sizeof(attach_fields[0]) ?
+		    attach_fields[ps_attach] : "";
+		modem_nas_trace_line(event, port, txn, reg, suffix);
 	}
 }

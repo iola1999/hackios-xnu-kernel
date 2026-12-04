@@ -252,30 +252,7 @@ static void uim_server(bool arrived, unsigned port) {
     modem_qmi_server_cb((void *)(uintptr_t)SLOT_UIM, arrived, 0x0b, 1, 0, QRTR_NODE_MPSS, port);
 }
 
-static void test_uim_lifecycle(void) {
-    uim_server(true, 42);
-    /* Seed the published result of a prior UIM read; this test only drives service events. */
-    modem_status.sim_state = 2;
-    modem_uim_status_txn = 11;
-    uim_server(false, 99);
-    assert(published_sim == 2 && modem_uim_status_txn == 11);
-    uim_server(false, 42);
-    assert(!published_sim && !modem_status.sim_state && !modem_uim_status_txn);
-    uim_server(true, 42);
-    modem_status.sim_state = 1;
-    modem_uim_status_txn = 12;
-    uim_server(true, 43);
-    assert(!published_sim && !modem_status.sim_state && !modem_uim_status_txn);
-    assert(qmi_slots[SLOT_UIM].online && qmi_slots[SLOT_UIM].port == 43 &&
-        !qmi_slots[SLOT_UIM].queried);
-    modem_status.sim_state = 1;
-    modem_uim_status_txn = 13;
-    qmi_slots[SLOT_UIM].queried = true;
-    unsigned published_before_duplicate = published_sim;
-    uim_server(true, 43);
-    assert(published_sim == published_before_duplicate && modem_status.sim_state == 1);
-    assert(modem_uim_status_txn == 13 && qmi_slots[SLOT_UIM].queried);
-}
+static void test_uim_lifecycle(void);
 
 static void test_nas(void) {
     test_uim_lifecycle();
@@ -1191,6 +1168,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert set(trace[0]) == {"seq", "ticks", "event", "ready", "port", "txn", "value"}
     assert trace[0]["event"] == "nas-send" and trace[0]["ready"] == "0"
     assert trace[2]["txn"] == trace[0]["txn"] and trace[2]["ready"] == trace[1]["seq"]
+    assert "ps_attach" not in trace[2]
     assert trace[3]["event"] == "nas-send" and trace[4]["event"] == "nas-response"
     assert trace[3]["ready"] == trace[4]["ready"] == trace[1]["seq"]
     assert trace[3]["txn"] == trace[4]["txn"] and trace[4]["value"] == "1"
@@ -1198,3 +1176,20 @@ with tempfile.TemporaryDirectory() as directory:
     assert {"uim-card", "uim-slots", "uim-endpoint", "nas-endpoint", "mpss-ssr"} <= {
         event["event"] for event in trace if event["ready"] != "0"
     }
+
+    attach_block = result.stdout.split("PS ATTACH CASES BEGIN\n", 1)[1].split("PS ATTACH CASES END", 1)[0]
+    attach_trace = [dict(field.split("=") for field in line.split()[3:]) for line in attach_block.splitlines()
+                    if line.startswith("annibale-modem: NAS trace ")]
+    assert len({event["ready"] for event in attach_trace} - {"0"}) == 1
+    assert [(event["event"], event.get("ps_attach")) for event in attach_trace] == [
+        ("nas-send", None), ("nas-response", "0"),
+        ("nas-send", None), ("nas-response", "1"),
+        ("nas-send", None), ("nas-indication", "2"),
+        ("nas-send", None), ("nas-response", None),
+        ("nas-send", None), ("nas-rejected", None),
+        ("nas-send", None), ("nas-rejected", None),
+    ]
+    assert all(event["ready"] != "0" and event["port"] == "17" for event in attach_trace)
+    assert attach_trace[1]["txn"] == attach_trace[0]["txn"]
+    assert attach_trace[3]["txn"] == attach_trace[2]["txn"] and attach_trace[5]["txn"] == "0"
+    print("PASS: PS Attach trace accepts current READY replies or indications with a valid enumeration")

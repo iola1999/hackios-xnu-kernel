@@ -27,6 +27,7 @@ assert 'static bool mpss_dsm_assigned;' in modem_src
 assert modem_src.index('#include "annibale_modem_proxy.inc"') < modem_src.index('#include "annibale_modem_boot.inc"')
 loop = between(modem_src, "modem_worker_thread(__unused void *arg", "/* ---- /dev/annibale-modem character device")
 assert loop.index("modem_worker_glink_tick(") < loop.index("modem_ssr_tick(&smp2p_last_val);")
+worker_exit = loop[loop.rindex("\tmodem_wds_route_remove();"):]
 bringup = between(boot_inc, "static void\nmodem_bringup_sequence(", "static void mpss_glink_poll_rx(void);")
 assert "uint32_t proxies = mpss_take_proxy_votes();" in bringup
 assert 'annibale_rpmh_arc_vote(' not in bringup and 'annibale_rpmh_bcm_vote(' not in bringup
@@ -57,6 +58,7 @@ harness = rf'''
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include "annibale_bb_qmux.h"
 
 #define os_atomic_load(p, order) __atomic_load_n(p, __ATOMIC_SEQ_CST)
 #define os_atomic_store(p, value, order) __atomic_store_n(p, value, __ATOMIC_SEQ_CST)
@@ -204,14 +206,48 @@ static uint32_t annibale_rpmh_bcm_kbps(const char *n, uint64_t kbps, uint32_t di
 static void modem_sleep_ms(uint32_t ms) {{ ev("sleep %u", ms); }}
 
 /* Platform calls, recorded in order. */
-static void annibale_bb_modem_reset(void) {{ ev("bb reset"); }}
+static struct bbq_bridge bridge;
+static bool mpss_nas_advertised, mpss_transport_attached;
+
+static int find_nas(void *context, uint32_t service, uint32_t *node, uint32_t *port) {{
+    (void)context;
+    if (service != 3u || !mpss_nas_advertised) return 0;
+    *node = QRTR_NODE_MPSS;
+    *port = 41u;
+    return 1;
+}}
+
+static struct bbq_result get_nas_client(void) {{
+    static const uint8_t request[] = {{
+        BBQ_IF_TYPE, 15, 0, 0, 0, 0, BBQ_REQUEST, 1, BBQ_CTL_GET_CLIENT_ID, 0, 4, 0, 1, 1, 0, 3,
+    }};
+    uint8_t response[32];
+    struct bbq_result r = bbq_host(&bridge, 0, request, sizeof(request), response, sizeof(response));
+    assert(r.action == BBQ_REPLY && r.len >= 19u && response[6] == BBQ_CTL_RESPONSE);
+    assert(bbq_rd16(response + 17) == (r.slot < 0 ? BBQ_ERR_INVALID_SERVICE_TYPE : 0));
+    return r;
+}}
+
+static void annibale_bb_modem_reset(void) {{
+    uint8_t sync[32];
+    uint32_t size = bbq_restart(&bridge, sync, sizeof(sync));
+    assert(size != 0 && sync[6] == BBQ_CTL_INDICATION && bbq_rd16(sync + 8) == BBQ_CTL_SYNC);
+    struct bbq_result r = get_nas_client();
+    assert(r.action == BBQ_REPLY && r.slot < 0 && "Sync must not expose the withdrawn MPSS endpoint");
+    assert(!mpss_transport_attached && !mpss_glink.ready && !mpss_glink.ipcrtr_open);
+    assert(mpss_glink_lock == 0 && modem_lock == 0);
+    ev("bb reset");
+}}
 static uint32_t last_bye[13];
 static void annibale_qrtr_input(const void *d, uint32_t len) {{
     assert(mpss_glink_lock == 0 && modem_lock == 0 && len == sizeof(last_bye));
     memcpy(last_bye, d, len);
+    mpss_nas_advertised = false;
     ev("qrtr bye");
 }}
 static void annibale_qrtr_attach_node(uint32_t node, int (*send)(const void *, uint32_t)) {{
+    assert(node == QRTR_NODE_MPSS && mpss_glink_lock == 0 && modem_lock == 0);
+    mpss_transport_attached = send != NULL;
     ev("attach %u %s", node, send == NULL ? "none" : "send");
 }}
 static unsigned pas_fail_left;
@@ -241,6 +277,9 @@ static void modem_pin_invalidate(bool session) {{ assert(session); }}
 {voice_call_decl}
 {ssr_inc}
 
+static void worker_exit_path(void) {{
+{worker_exit}
+
 static void set_theirs(uint32_t features, uint32_t flags, uint32_t val) {{
     struct modem_smp2p_item it;
     memset(&it, 0, sizeof(it));
@@ -260,6 +299,8 @@ static void running_state(void) {{
     mpss_crashed = mpss_offline = mpss_stopping = false;
     mpss_proxy_held = ALL_PROXIES;
     mpss_glink.ready = mpss_glink.ipcrtr_open = true;
+    bbq_init(&bridge, find_nas, NULL);
+    mpss_nas_advertised = mpss_transport_attached = true;
     mpss_glink.rx_count = 41u;
     mpss_glink.tx_count = 17u;
     set_theirs(SMP2P_SSR_ACK, 0u, 0x107u);
@@ -331,8 +372,10 @@ int main(void) {{
     modem_ssr_tick(&sv);
     assert(n_events == 5);
 
-    /* 4. Crash of a running MPSS: Linux rproc_stop order, then a restart. */
+    /* 4. Withdraw MPSS before the bridge sends Sync, then restart. */
     running_state();
+    struct bbq_result previous_nas = get_nas_client();
+    assert(previous_nas.slot >= 0);
     for (unsigned i = 0; i < SLOT_COUNT; i++) qmi_slots[i].queried = true;
     loc_rev_done = loc_reg_sent = loc_reg_ok = loc_probe_started = loc_probe_stopped = true;
     dms_retry_count = 3; wds_pkt_handle = 9; wds_pending_txn = 13; nas_serving_txn = 14;
@@ -347,7 +390,7 @@ int main(void) {{
     mpss_crashed = true;
     modem_ssr_tick(&sv);
     const char *order[] = {{
-        "bb reset", "qrtr bye", "attach 0 none", "PAS_SHUTDOWN 4", "sleep 100", "PAS_SHUTDOWN 4", "sleep 100",
+        "qrtr bye", "attach 0 none", "bb reset", "PAS_SHUTDOWN 4", "sleep 100", "PAS_SHUTDOWN 4", "sleep 100",
         "PAS_SHUTDOWN 4", "PAS_SHUTDOWN 38", "aoss off", "arc cx.lvl 0", "arc mss.lvl 0", "bcm CE0 0 0",
         "bcm SH0 0 0 keepalive", "bcm MC0 0 0 keepalive", "lock<-0", "bringup",
     }};
@@ -355,6 +398,12 @@ int main(void) {{
     for (unsigned i = 0; i < n_events; i++) assert(strcmp(events[i], order[i]) == 0);
     const uint32_t bye[13] = {{ 1u, 3u, 0u, 0xfffffffeu, 0u, 20u, 1u, 0xfffffffeu, 3u, 0u, 0u, 0u, 0u }};
     assert(memcmp(last_bye, bye, sizeof(bye)) == 0);
+    assert(bridge.client[previous_nas.slot].state == BBQ_CLOSING);
+    assert(get_nas_client().slot < 0);
+    mpss_nas_advertised = true;
+    struct bbq_result current_nas = get_nas_client();
+    assert(current_nas.slot >= 0 && current_nas.cid != previous_nas.cid);
+    assert(bridge.client[current_nas.slot].node == QRTR_NODE_MPSS && bridge.client[current_nas.slot].port == 41u);
     assert(!mpss_glink.ready && !mpss_glink.ipcrtr_open && !mpss_crashed && !mpss_offline && mpss_running);
     for (unsigned i = 0; i < SLOT_COUNT; i++) assert(!qmi_slots[i].queried);
     assert(!loc_rev_done && !loc_reg_sent && !loc_reg_ok && !loc_probe_started && !loc_probe_stopped);
@@ -447,7 +496,15 @@ int main(void) {{
     modem_ssr_forget_clients();
     assert(!wds_data_wanted && !wds_pkt_handle && wds_refresh == WDS_REFRESH_UIM);
 
-    printf("ok  test-annibale-modem-ssr (SMP2P SSR ack, err-fatal edge, handover, crash stop order, bounded restart)\n");
+    running_state();
+    assert(get_nas_client().slot >= 0);
+    mpss_stopping = true;
+    worker_exit_path();
+    assert(n_events == 3 && strcmp(events[0], "qrtr bye") == 0 &&
+        strcmp(events[1], "attach 0 none") == 0 && strcmp(events[2], "bb reset") == 0);
+    assert(get_nas_client().slot < 0);
+
+    printf("ok  test-annibale-modem-ssr (SMP2P SSR ack, err-fatal edge, handover, MPSS withdrawal before QMUX Sync, bounded restart and worker exit)\n");
     return 0;
 }}
 '''
@@ -458,6 +515,6 @@ with tempfile.TemporaryDirectory() as tmp:
     src.write_text(harness)
     subprocess.run([
         "cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-        "-fsanitize=address,undefined", "-fno-sanitize-recover=all", str(src), "-o", str(exe),
+        "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-I", str(ANNIBALE), str(src), "-o", str(exe),
     ], check=True)
     subprocess.run([str(exe)], check=True)

@@ -14,7 +14,7 @@ modem_rat_to_string(uint8_t rat_code)
 
 /* Require an unambiguous Serving System TLV and the exact response result. */
 static bool
-modem_nas_serving_tlvs(const uint8_t *tlvs, uint16_t len, bool response)
+modem_nas_serving_tlvs(const uint8_t *tlvs, uint16_t len, bool response, uint8_t *ps_attach)
 {
 	bool serving = false, result = false;
 	while (len >= 3u) {
@@ -24,9 +24,11 @@ modem_nas_serving_tlvs(const uint8_t *tlvs, uint16_t len, bool response)
 			return false;
 		}
 		if (id == 0x01u) {
-			if (serving) {
+			if (serving || size < 5u) {
 				return false;
 			}
+			/* Registration, CS Attach and PS Attach precede the network and RAT list. */
+			*ps_attach = tlvs[5];
 			serving = true;
 		} else if (id == 0x02u && response) {
 			if (result || size != 4u || tlvs[3] != 0 || tlvs[4] != 0 || tlvs[5] != 0 || tlvs[6] != 0) {
@@ -156,12 +158,13 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 		} else if (flags != 0x04u) {
 			return;
 		}
-		if (!modem_nas_serving_tlvs(tlvs, tlv_len, response)) {
+		uint8_t ps_attach = UINT8_MAX;
+		if (!modem_nas_serving_tlvs(tlvs, tlv_len, response, &ps_attach)) {
 			if (response) {
 				if (node == QRTR_NODE_MPSS && modem_nas_trace_enabled()) {
 					modem_observation_forget_nas();
 				}
-				modem_nas_trace_rx(node, port, txn, "nas-rejected", 0);
+				modem_nas_trace_rx(node, port, txn, "nas-rejected", 0, UINT8_MAX);
 			}
 			return;
 		}
@@ -177,12 +180,13 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 			/* A valid indication supersedes any query sent before it. */
 			nas_serving_txn = 0;
 			modem_nas_set_registration(reg);
-			modem_observation_nas(node, response, reg);
+			bool current_ready = modem_observation_nas(node, response, reg);
 			if (wds_refresh == WDS_REFRESH_NAS && response && node == QRTR_NODE_MPSS &&
 			    (modem_wds_manual_arg != 1 || reg == 1)) {
 				wds_refresh = WDS_REFRESH_NONE;
 			}
-			modem_nas_trace_rx(node, port, response ? txn : 0, response ? "nas-response" : "nas-indication", reg);
+			modem_nas_trace_rx(node, port, response ? txn : 0, response ? "nas-response" : "nas-indication",
+			    reg, current_ready ? ps_attach : UINT8_MAX);
 			if (mcc != 0) {
 				modem_status.mcc = mcc;
 				modem_status.mnc = mnc;
@@ -199,7 +203,7 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 			if (node == QRTR_NODE_MPSS && modem_nas_trace_enabled()) {
 				modem_observation_forget_nas();
 			}
-			modem_nas_trace_rx(node, port, txn, "nas-rejected", 0);
+			modem_nas_trace_rx(node, port, txn, "nas-rejected", 0, UINT8_MAX);
 		}
 	} else if (msg_id == QMI_NAS_GET_SIG_INFO || msg_id == QMI_NAS_SIG_INFO_IND ||
 	    msg_id == QMI_NAS_GET_SIGNAL_STRENGTH) {
