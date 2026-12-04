@@ -49,6 +49,14 @@ static LCK_MTX_DECLARE(annibale_rpmh_lock, &annibale_rpmh_lck_grp);
 static const struct cmd_db_header *cmd_db_va;
 static vm_offset_t rsc_va;
 
+enum rpmh_tcs_result {
+	RPMH_TCS_NOT_SUBMITTED,
+	RPMH_TCS_COMPLETED,
+	RPMH_TCS_UNCONFIRMED,
+};
+
+static enum rpmh_tcs_result rpmh_tcs_send(const uint32_t *addrs, const uint32_t *vals, unsigned count);
+
 static inline uint32_t
 rpmh_rd(vm_offset_t addr)
 {
@@ -124,8 +132,26 @@ annibale_cmd_db_lookup(const char *name, const uint8_t **data_out, uint32_t *len
 	return 0;
 }
 
+void
+annibale_rpmh_tcs_lock(void)
+{
+	lck_mtx_lock(&annibale_rpmh_lock);
+}
+
+void
+annibale_rpmh_tcs_unlock(void)
+{
+	lck_mtx_unlock(&annibale_rpmh_lock);
+}
+
 bool
 annibale_rpmh_tcs_send(const uint32_t *addrs, const uint32_t *vals, unsigned count)
+{
+	return rpmh_tcs_send(addrs, vals, count) == RPMH_TCS_COMPLETED;
+}
+
+static enum rpmh_tcs_result
+rpmh_tcs_send(const uint32_t *addrs, const uint32_t *vals, unsigned count)
 {
 	uint32_t major, off_wait, off_ctrl, off_stat, off_en, off_cmd, stride;
 	uint32_t irq_before, mask, ctrl, done = 0;
@@ -133,14 +159,14 @@ annibale_rpmh_tcs_send(const uint32_t *addrs, const uint32_t *vals, unsigned cou
 	bool idle = false;
 
 	if (addrs == NULL || vals == NULL || count == 0 || count > 8u) {
-		return false;
+		return RPMH_TCS_NOT_SUBMITTED;
 	}
 	lck_mtx_lock(&annibale_rpmh_lock);
 	if (rsc_va == 0) {
 		rsc_va = ml_io_map(RSC_PHYS, RSC_SIZE);
 		if (rsc_va == 0) {
 			lck_mtx_unlock(&annibale_rpmh_lock);
-			return false;
+			return RPMH_TCS_NOT_SUBMITTED;
 		}
 	}
 	major = (rpmh_rd(rsc_va) >> 16) & 0xffu;
@@ -165,7 +191,7 @@ annibale_rpmh_tcs_send(const uint32_t *addrs, const uint32_t *vals, unsigned cou
 	}
 	if (!idle) {
 		lck_mtx_unlock(&annibale_rpmh_lock);
-		return false;
+		return RPMH_TCS_NOT_SUBMITTED;
 	}
 
 	mask = (1u << count) - 1u;
@@ -206,7 +232,7 @@ annibale_rpmh_tcs_send(const uint32_t *addrs, const uint32_t *vals, unsigned cou
 	rpmh_wr(rsc_va + RSC_IRQ_CLEAR, 1u << tcs);
 	rpmh_wr(rsc_va + RSC_IRQ_ENABLE, irq_before);
 	lck_mtx_unlock(&annibale_rpmh_lock);
-	return done != 0;
+	return done != 0 ? RPMH_TCS_COMPLETED : RPMH_TCS_UNCONFIRMED;
 }
 
 bool
@@ -265,9 +291,6 @@ rpmh_request_of(uint32_t addr)
 			spare = &rpmh_requests[i];
 		}
 	}
-	if (spare != NULL) {
-		spare->addr = addr;
-	}
 	return spare;
 }
 
@@ -289,6 +312,7 @@ annibale_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level)
 	lck_mtx_lock(&annibale_rpmh_request_lock);
 	r = rpmh_request_of(addr);
 	if (r != NULL) {
+		r->addr = addr;
 		r->level[client] = min_level;
 		for (unsigned c = 0; c < ANNIBALE_RPMH_CLIENTS; c++) {
 			level = r->level[c] > level ? r->level[c] : level;
@@ -327,20 +351,29 @@ annibale_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, ui
 	lck_mtx_lock(&annibale_rpmh_request_lock);
 	r = rpmh_request_of(addr);
 	if (r != NULL) {
-		r->x[client] = vote_x > BCM_VOTE_MASK ? BCM_VOTE_MASK : vote_x;
-		r->y[client] = vote_y > BCM_VOTE_MASK ? BCM_VOTE_MASK : vote_y;
-		r->keepalive = r->keepalive || keepalive;
+		struct rpmh_request request = *r;
+
+		request.addr = addr;
+		request.x[client] = vote_x > BCM_VOTE_MASK ? BCM_VOTE_MASK : vote_x;
+		request.y[client] = vote_y > BCM_VOTE_MASK ? BCM_VOTE_MASK : vote_y;
+		request.keepalive = request.keepalive || keepalive;
 		for (unsigned c = 0; c < ANNIBALE_RPMH_CLIENTS; c++) {
-			x += r->x[c];
-			y = r->y[c] > y ? r->y[c] : y;
+			x += request.x[c];
+			y = request.y[c] > y ? request.y[c] : y;
 		}
 		x = x > BCM_VOTE_MASK ? BCM_VOTE_MASK : x;
-		if (x == 0 && y == 0 && r->keepalive) {
+		if (x == 0 && y == 0 && request.keepalive) {
 			x = y = 1u;
 		}
 		/* A request of nothing carries COMMIT without VALID, so that RPMh retires this DRV's vote. */
 		cmd = BCM_CMD_COMMIT | ((x | y) != 0 ? BCM_CMD_VALID : 0u) | (x << BCM_VOTE_X_SHIFT) | y;
-		ok = annibale_rpmh_tcs_send(&addr, &cmd, 1u);
+		enum rpmh_tcs_result result = rpmh_tcs_send(&addr, &cmd, 1u);
+
+		/* Keep the submitted request when a completion timeout leaves its effect unknown. */
+		if (result != RPMH_TCS_NOT_SUBMITTED) {
+			*r = request;
+		}
+		ok = result == RPMH_TCS_COMPLETED;
 	}
 	lck_mtx_unlock(&annibale_rpmh_request_lock);
 	return ok;

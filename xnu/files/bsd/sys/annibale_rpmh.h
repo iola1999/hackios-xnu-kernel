@@ -30,6 +30,9 @@
 #define ANNIBALE_RPMPD_LEVEL_TURBO      384u
 
 uint32_t annibale_cmd_db_lookup(const char *name, const uint8_t **data_out, uint32_t *len_out);
+/* Hold across a direct DRV2 transaction from slot selection through IRQ restore. */
+void annibale_rpmh_tcs_lock(void);
+void annibale_rpmh_tcs_unlock(void);
 bool annibale_rpmh_tcs_send(const uint32_t *addrs, const uint32_t *vals, unsigned count);
 bool annibale_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mode);
 bool annibale_rpmh_arc_vote(const char *name, uint32_t min_level);

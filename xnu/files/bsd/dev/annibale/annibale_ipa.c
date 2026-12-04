@@ -26,6 +26,7 @@
 #include <sys/kpi_mbuf.h>
 #include <sys/proc.h>
 #include <sys/annibale_input.h>
+#include <sys/annibale_rpmh.h>
 #include <sys/sockio.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -423,11 +424,31 @@ annibale_ipa_init(void)
 	};
 	ifnet_t ifp = NULL;
 	errno_t error;
+	uint32_t mpss_diag = 0;
 
 	if (!annibale_platform_is_annibale() || ipa_inited) {
 		return;
 	}
 	ipa_inited = true;
+
+	if (PE_parse_boot_argn("mpss_diag", &mpss_diag, sizeof(mpss_diag)) && mpss_diag == 1) {
+		const uint8_t *aux = NULL;
+		uint32_t aux_len = 0, unit_khz = 0;
+		uint32_t addr = annibale_cmd_db_lookup("IP0", &aux, &aux_len);
+		bool bcm = ((addr >> 16) & 7u) == 5u;
+		const char *quantization = "unavailable";
+		if (bcm && aux_len == 8 && aux != NULL) {
+			unit_khz = (uint32_t)aux[0] | ((uint32_t)aux[1] << 8) |
+			    ((uint32_t)aux[2] << 16) | ((uint32_t)aux[3] << 24);
+		}
+		if (unit_khz != 0 && unit_khz <= UINT32_MAX / 1000u) {
+			uint32_t steps = 120000u / unit_khz;
+			quantization = steps == 0 ? "minimum" : steps > 0x3fffu ? "saturated" : "valid";
+		}
+		printf("annibale-ipa: CMD_DB IP0 lookup=%s aux_len=%u bcm=%u unit_nonzero=%u quantize_120mhz=%s\n",
+		    addr != 0 ? "present" : "unresolved", aux_len, (unsigned)bcm,
+		    (unsigned)(unit_khz != 0), quantization);
+	}
 
 	error = ifnet_allocate_extended(&init, &ifp);
 	if (error != 0) {

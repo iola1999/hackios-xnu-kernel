@@ -167,13 +167,16 @@ rpmh_wait(uint32_t reg, uint32_t mask, uint32_t value, const char *what)
 static bool
 rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 {
-	uint32_t irq_enable = rd(TCS(TCS_IRQ_ENABLE));
+	uint32_t irq_enable;
 	bool done;
 
+	annibale_rpmh_tcs_lock();
+	irq_enable = rd(TCS(TCS_IRQ_ENABLE));
 	/* the slot set must be idle, and switched off the way the hardware wants it: trigger, then enable */
 	for (int i = 0; rd(TCS(TCS_STATUS)) == 0; i++) {
 		if (i > 2000) {
 			printf("goodix: RPMh: the command slots stay busy\n");
+			annibale_rpmh_tcs_unlock();
 			return false;
 		}
 		sleep_us(100);
@@ -199,6 +202,7 @@ rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 	wr(TCS(TCS_WAIT_FOR_COMPLETION), 0);
 	wr(TCS(TCS_IRQ_CLEAR), 1);
 	wr(TCS(TCS_IRQ_ENABLE), irq_enable);
+	annibale_rpmh_tcs_unlock();
 	return done;
 }
 

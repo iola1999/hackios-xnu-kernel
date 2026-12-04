@@ -28,6 +28,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/annibale_rpmh.h>
 #include <sys/annibale_input.h>
 #include <sys/systm.h>
 

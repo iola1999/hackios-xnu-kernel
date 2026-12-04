@@ -33,6 +33,7 @@
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
 #include <sys/annibale_audio.h>
+#include <sys/annibale_rpmh.h>
 #include <sys/systm.h>
 
 #include "mhi_pcie_private.h"
@@ -155,9 +156,11 @@ rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 	uint32_t mask = (1u << count) - 1;
 	bool done;
 
+	annibale_rpmh_tcs_lock();
 	if (rd(rsc + TCS_STATUS) == 0 || (rd(rsc + TCS_CONTROL) & TCS_CONTROL_TRIGGER) != 0) {
 		printf("pcie: power: RPMh slot set 2 is busy (status %#x, control %#x)\n", rd(rsc + TCS_STATUS),
 		    rd(rsc + TCS_CONTROL));
+		annibale_rpmh_tcs_unlock();
 		return false;
 	}
 	wr(rsc + TCS_CONTROL, 0);
@@ -178,6 +181,7 @@ rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 	wr(rsc + TCS_WAIT, 0);
 	wr(rsc + DRV_IRQ_CLEAR, TCS_BIT);
 	wr(rsc + DRV_IRQ_ENABLE, rd(rsc + DRV_IRQ_ENABLE) & ~TCS_BIT);
+	annibale_rpmh_tcs_unlock();
 	return done;
 }
 

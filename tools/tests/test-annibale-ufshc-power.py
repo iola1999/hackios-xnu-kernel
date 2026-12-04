@@ -14,6 +14,7 @@ ufshc_c = (ANNIBALE / "annibale_ufshc.c").read_text()
 rw_inc = (ANNIBALE / "annibale_ufshc_rw.inc").read_text()
 intr_inc = (ANNIBALE / "annibale_ufshc_intr.inc").read_text()
 power_inc = (ANNIBALE / "annibale_ufshc_power.inc").read_text()
+proxy_inc = (ANNIBALE / "annibale_modem_proxy.inc").read_text()
 
 
 def between(text, start, end):
@@ -31,6 +32,7 @@ assert watchdog.index("if (hc_dead || hc_closed) {") < watchdog.index("ufshc_pow
 assert len(rw_inc.splitlines()) <= 1200
 
 aggregate = rpmh_src[rpmh_src.index("/*\n * One APPS DRV2 request per resource"):]
+tcs_result = between(rpmh_src, "enum rpmh_tcs_result {", "static enum rpmh_tcs_result rpmh_tcs_send(")
 defines = "\n".join(l for l in rpmh_h.splitlines() if l.startswith("#define ANNIBALE_R"))
 
 harness = rf'''
@@ -55,13 +57,14 @@ static void lck_mtx_unlock(int *l) {{ assert(*l == 1); *l = 0; locks_held--; }}
 static const uint8_t arc_levels[] = {{ 0, 0, 16, 0, 64, 0, 128, 0, 192, 0, 0, 1, 64, 1, 128, 1 }};
 static const uint8_t bcm_aux[] = {{ 0xe8, 0x03, 0, 0, 1, 0, 0, 0 }};
 static const uint8_t mc0_aux[] = {{ 0xe8, 0x03, 0, 0, 4, 0, 0, 0 }};
-static const char *const names[] = {{ "cx.lvl", "mx.lvl", "SN2", "SN0", "SH0", "MC0", "SH1", "CN0", "CE0" }};
+static const char *const names[] = {{ "cx.lvl", "mx.lvl", "SN2", "SN0", "SH0", "MC0", "SH1", "CN0", "CE0", "mss.lvl" }};
 static uint32_t annibale_cmd_db_lookup(const char *name, const uint8_t **data, uint32_t *len) {{
     for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {{
         if (strcmp(names[i], name) == 0) {{
-            const uint8_t *d = i < 2 ? arc_levels : strcmp(name, "MC0") == 0 ? mc0_aux : bcm_aux;
+            bool arc = i < 2 || strcmp(name, "mss.lvl") == 0;
+            const uint8_t *d = arc ? arc_levels : strcmp(name, "MC0") == 0 ? mc0_aux : bcm_aux;
             if (data) *data = d;
-            if (len) *len = i < 2 ? sizeof(arc_levels) : sizeof(bcm_aux);
+            if (len) *len = arc ? sizeof(arc_levels) : sizeof(bcm_aux);
             return 0x30000u + i * 0x10u;
         }}
     }}
@@ -69,11 +72,25 @@ static uint32_t annibale_cmd_db_lookup(const char *name, const uint8_t **data, u
 }}
 static unsigned sends;
 static uint32_t last_val[16];
-static bool annibale_rpmh_tcs_send(const uint32_t *a, const uint32_t *v, unsigned n) {{
+static unsigned reject_before_trigger[16], timeout_after_trigger[16];
+{tcs_result}
+static enum rpmh_tcs_result rpmh_tcs_send(const uint32_t *a, const uint32_t *v, unsigned n) {{
     assert(n == 1 && locks_held >= 1);
-    last_val[(*a - 0x30000u) / 0x10u] = *v;
+    unsigned resource = (*a - 0x30000u) / 0x10u;
+    if (reject_before_trigger[resource] != 0) {{
+        reject_before_trigger[resource]--;
+        return RPMH_TCS_NOT_SUBMITTED;
+    }}
+    last_val[resource] = *v;
     sends++;
-    return true;
+    if (timeout_after_trigger[resource] != 0) {{
+        timeout_after_trigger[resource]--;
+        return RPMH_TCS_UNCONFIRMED;
+    }}
+    return RPMH_TCS_COMPLETED;
+}}
+static bool annibale_rpmh_tcs_send(const uint32_t *a, const uint32_t *v, unsigned n) {{
+    return rpmh_tcs_send(a, v, n) == RPMH_TCS_COMPLETED;
 }}
 #define CX  0
 #define MX  1
@@ -85,6 +102,8 @@ static bool annibale_rpmh_tcs_send(const uint32_t *a, const uint32_t *v, unsigne
 #define BCM(x, y) (0x60000000u | ((uint32_t)(x) << 14) | (uint32_t)(y))
 
 {aggregate}
+
+{proxy_inc}
 
 /* ---- the UFS host's votes ---- */
 static char said[512];
@@ -177,6 +196,38 @@ int main(void) {{
     ufshc_power_idle();
     assert(sends == before + 12);
     assert(ufshc_power_busy() == 51010 && sends == before + 18);
+
+    /* 6. MPSS does not hold a proxy vote that was rejected before submission. */
+    memset(rpmh_requests, 0, sizeof(rpmh_requests));
+    const uint32_t mc0_proxy = 1u << (MPSS_PROXY_VOTES - 1);
+    reject_before_trigger[MC0] = 1;
+    before = sends;
+    assert((mpss_take_proxy_votes() & mc0_proxy) == 0 && sends == before + 4);
+    assert(ufshc_power_bandwidth(true));
+    assert(last_val[MC0] == BCM(0, 0x3fff));
+    assert(mpss_drop_proxy_votes());
+
+    /* The existing vote remains part of other clients' aggregates if withdrawal never started. */
+    assert((mpss_take_proxy_votes() & mc0_proxy) != 0);
+    reject_before_trigger[MC0] = 1;
+    assert(!mpss_drop_proxy_votes() && mpss_proxy_held == mc0_proxy);
+    assert(ufshc_power_bandwidth(false) && last_val[MC0] == BCM(0x3fff, 0x3fff));
+    assert(mpss_drop_proxy_votes() && last_val[MC0] == BCM(1, 1));
+
+    /* An abandoned first request leaves neither a keepalive floor nor a slot reservation. */
+    memset(rpmh_requests, 0, sizeof(rpmh_requests));
+    reject_before_trigger[CE0] = 1;
+    assert(!annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_MODEM, "CE0", 42, 42, true));
+    assert(rpmh_requests[0].addr == 0);
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_UFS, "CE0", 0, 0, false));
+    assert(last_val[CE0] == 0x40000000u);
+
+    /* A timeout follows submission. The later aggregate still contains that intent. */
+    memset(rpmh_requests, 0, sizeof(rpmh_requests));
+    timeout_after_trigger[MC0] = 1;
+    before = sends;
+    assert((mpss_take_proxy_votes() & mc0_proxy) == 0 && sends == before + 5);
+    assert(ufshc_power_bandwidth(true) && last_val[MC0] == BCM(0x3fff, 0x3fff));
 
     printf("ok  test-annibale-ufshc-power (DRV2 aggregation, keepalive, bcm_aggregate, UFS corner, bandwidth idle)\n");
     return 0;
