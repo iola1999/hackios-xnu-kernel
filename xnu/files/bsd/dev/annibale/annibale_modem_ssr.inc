@@ -79,6 +79,7 @@ modem_ssr_forget_clients(void)
 	strlcpy(modem_status.rat, "None", sizeof(modem_status.rat));
 	modem_status.operator_name[0] = '\0';
 	modem_sync_sysctls();
+	rmtfs_diag_reset();
 	lck_mtx_unlock(&modem_lock);
 	bzero(rmtfs_callers, sizeof(rmtfs_callers));
 }

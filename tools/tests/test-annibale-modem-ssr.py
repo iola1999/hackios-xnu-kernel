@@ -184,6 +184,7 @@ static struct {{
 static unsigned sysctl_syncs;
 static void modem_sync_sysctls(void) {{ assert(modem_lock == 1); sysctl_syncs++; }}
 static struct {{ bool open; uint32_t part_idx, rd_ops, wr_ops; }} rmtfs_callers[RMTFS_MAX_CALLERS];
+static void rmtfs_diag_reset(void) {{}}
 
 #define ANNIBALE_RPMPD_LEVEL_NOM_L1     320u
 #define ANNIBALE_RPMPD_LEVEL_TURBO      384u

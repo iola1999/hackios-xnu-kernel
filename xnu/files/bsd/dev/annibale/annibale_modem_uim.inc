@@ -268,6 +268,58 @@ modem_uim_report_card_aux(uint16_t msg_id, bool indication, const uint8_t *tlvs,
 	return true;
 }
 
+/* Validate singleton status fields and an exact successful QMI result before observing a reply. */
+static bool
+modem_uim_status_tlvs(const uint8_t *tlvs, uint16_t len, bool response)
+{
+	unsigned seen = 0;
+	while (len >= 3u) {
+		unsigned tag = tlvs[0];
+		unsigned size = tlvs[1] | ((unsigned)tlvs[2] << 8);
+		if (size > len - 3u) {
+			return false;
+		}
+		unsigned bit = tag >= 0x10u && tag <= 0x15u ? 1u << (tag - 0x10u) : 0;
+		if (response && tag == 0x02u) {
+			bit = 1u << 6;
+			if (size != 4u || tlvs[3] || tlvs[4] || tlvs[5] || tlvs[6]) {
+				return false;
+			}
+		}
+		if (seen & bit) {
+			return false;
+		}
+		seen |= bit;
+		len -= 3u + size;
+		tlvs += 3u + size;
+	}
+	return len == 0 && (!response || (seen & (1u << 6)) != 0);
+}
+
+static inline bool
+modem_uim_valid_card_status(const uint8_t *tlvs, uint16_t len, bool indication)
+{
+	if (!modem_uim_status_tlvs(tlvs, len, !indication)) {
+		return false;
+	}
+	uint16_t legacy_len, extended_len;
+	const uint8_t *legacy_tlv = annibale_qmi_find_tlv(tlvs, len, 0x10u, &legacy_len);
+	const uint8_t *extended_tlv = annibale_qmi_find_tlv(tlvs, len, indication ? 0x12u : 0x13u, &extended_len);
+	struct uim_card_layout legacy, extended;
+	bool legacy_ok = modem_uim_card_layout(legacy_tlv, legacy_len, false, &legacy);
+	if (indication) {
+		/* Only a legacy indication can publish card state through modem_uim_handle_rx(). */
+		return legacy_ok && (extended_tlv == NULL || (modem_uim_extended_arg != 1 &&
+		       modem_uim_card_layout(extended_tlv, extended_len, true, &extended) &&
+		       modem_uim_layout_agrees(&legacy, &extended)));
+	}
+	if (extended_tlv == NULL) {
+		return legacy_ok;
+	}
+	return modem_uim_card_layout(extended_tlv, extended_len, true, &extended) &&
+	       (legacy_tlv == NULL || (legacy_ok && modem_uim_layout_agrees(&legacy, &extended)));
+}
+
 static enum modem_uim_rx_result
 modem_uim_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len,
     uint32_t *sim_state_out, uint16_t txn, bool current_endpoint)

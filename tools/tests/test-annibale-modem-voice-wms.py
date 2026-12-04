@@ -79,6 +79,7 @@ static uint32_t modem_tick, loc_stop_tick;
 static uint16_t dms_pending_txn, dms_pending_message;
 static bool uim_requeried_online;
 static uint8_t dms_retry_count, rmtfs_callers[1];
+static void rmtfs_diag_reset(void) {}
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
 static bool wds_data_wanted;
 static const uint8_t loc_start_tlvs[] = { 1 }, loc_stop_tlvs[] = { 1 };

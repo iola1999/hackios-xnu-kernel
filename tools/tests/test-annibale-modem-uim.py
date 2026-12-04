@@ -57,6 +57,9 @@ static struct { uint32_t node, port; bool queried, online; uint16_t next_txn; } 
 };
 static struct { uint32_t sim_state; } modem_status;
 static uint32_t modem_bb_arg, modem_wds_manual_arg, status_queries;
+static uint16_t rmtfs_diag_card_message;
+static bool rmtfs_diag_waiting_for_card(void) { return rmtfs_diag_card_message == 0; }
+static void rmtfs_diag_first_card(uint16_t message) { rmtfs_diag_card_message = message; }
 
 __QMI_ENCODER__
 static int modem_qmi_send(unsigned slot, uint16_t message, const void *tlvs, unsigned size)
@@ -113,7 +116,7 @@ static void modem_pin_receive(bool current, uint8_t flags, uint16_t txn, const u
 static void deliver_slot_event(uint32_t from_node, uint32_t from_port, uint8_t qmi_flags,
                                uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len)
 {
-    const uint16_t txn_id = modem_uim_status_txn;
+    const uint16_t txn_id = uim_events.card_txn;
     const size_t size = (size_t)7 + tlv_len;
     switch (SLOT_UIM) {
 __UIM_DISPATCH__
@@ -308,6 +311,30 @@ int main(void) {
     const unsigned before = status_queries;
     deliver_slot_event(0, 10, 4, 0x48, msg3 + 7, sizeof(msg3) - 7);
     assert(status_queries == before + 1 && modem_uim_status_txn != 0 && modem_uim_status_txn != txn);
+    /* The ordinary poll owns card_txn even when the WDS/extended matcher is unused. */
+    modem_uim_extended_arg = 0;
+    modem_wds_manual_arg = 0;
+    wds_refresh = WDS_REFRESH_NONE;
+    rmtfs_diag_card_message = 0;
+    assert(modem_uim_query_status() == 0 && modem_uim_status_txn == 0);
+    const uint8_t failed[] = {2, 4, 0, 1, 0, 1, 0};
+    deliver_slot_event(0, 10, 2, 0x2f, failed, sizeof(failed));
+    assert(rmtfs_diag_card_message == 0);
+    assert(modem_uim_query_status() == 0);
+    deliver_slot_event(0, 10, 2, 0x2f, msg1, sizeof(msg1) - 1u);
+    assert(rmtfs_diag_card_message == 0);
+    deliver_slot_event(0, 99, 2, 0x2f, msg1, sizeof(msg1));
+    assert(rmtfs_diag_card_message == 0);
+    deliver_slot_event(0, 10, 2, 0x2f, msg1, sizeof(msg1));
+    assert(rmtfs_diag_card_message == 0x2f);
+    rmtfs_diag_card_message = 0;
+    assert(modem_uim_query_status() == 0);
+    deliver_slot_event(0, 10, 4, 0x32, msg2, sizeof(msg2) - 1u);
+    assert(rmtfs_diag_card_message == 0);
+    deliver_slot_event(0, 10, 4, 0x32, msg2, sizeof(msg2));
+    assert(rmtfs_diag_card_message == 0x32);
+    deliver_slot_event(0, 10, 2, 0x2f, msg1, sizeof(msg1));
+    assert(rmtfs_diag_card_message == 0x32);
     printf("PASS: annibale_modem_uim multi-slot 0x002e/0x002f/0x0032/0x0047 (ASan+UBSan)\n");
     return 0;
 }

@@ -265,34 +265,6 @@ modem_nas_trace_card(const uint8_t *tlvs, uint16_t len, bool indication, bool ob
 	}
 }
 
-/* Validate singleton status fields and an exact successful QMI result before observing a reply. */
-static bool
-modem_nas_trace_uim_tlvs(const uint8_t *tlvs, uint16_t len, bool response)
-{
-	unsigned seen = 0;
-	while (len >= 3u) {
-		unsigned tag = tlvs[0];
-		unsigned size = tlvs[1] | ((unsigned)tlvs[2] << 8);
-		if (size > len - 3u) {
-			return false;
-		}
-		unsigned bit = tag >= 0x10u && tag <= 0x15u ? 1u << (tag - 0x10u) : 0;
-		if (response && tag == 0x02u) {
-			bit = 1u << 6;
-			if (size != 4u || tlvs[3] || tlvs[4] || tlvs[5] || tlvs[6]) {
-				return false;
-			}
-		}
-		if (seen & bit) {
-			return false;
-		}
-		seen |= bit;
-		len -= 3u + size;
-		tlvs += 3u + size;
-	}
-	return len == 0 && (!response || (seen & (1u << 6)) != 0);
-}
-
 static void
 modem_nas_trace_uim_rx(bool current, uint8_t flags, uint16_t message, uint16_t txn,
     const uint8_t *tlvs, uint16_t len)
@@ -314,7 +286,7 @@ modem_nas_trace_uim_rx(bool current, uint8_t flags, uint16_t message, uint16_t t
 		modem_pin_invalidate(false);
 		if ((modem_pin.refresh_on_notice || modem_pin.refresh_txn != 0 ||
 		    (modem_pin_wds_enabled() && nas_trace.ready != 0)) &&
-		    modem_nas_trace_uim_tlvs(tlvs, len, false)) {
+		    modem_uim_status_tlvs(tlvs, len, false)) {
 			modem_nas_trace_card(tlvs, len, true, false);
 		} else {
 			modem_nas_trace_invalidate("uim-card", false);
@@ -330,7 +302,7 @@ modem_nas_trace_uim_rx(bool current, uint8_t flags, uint16_t message, uint16_t t
 		modem_pin.refresh_txn = 0;
 	}
 	modem_pin_invalidate(indication && physical);
-	if (!modem_nas_trace_uim_tlvs(tlvs, len, !indication)) {
+	if (!modem_uim_status_tlvs(tlvs, len, !indication)) {
 		modem_pin_invalidate(physical);
 		modem_nas_trace_invalidate(physical ? "uim-slots" : "uim-card", physical);
 		return;

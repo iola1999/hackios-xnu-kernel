@@ -14,7 +14,7 @@ ipa_src = (ANNIBALE / "annibale_ipa.c").read_text().replace(
     '#include "annibale_ipa_mdt.inc"\n', (ANNIBALE / "annibale_ipa_mdt.inc").read_text())
 adsp_fw_src = (ANNIBALE / "annibale_adsp_fw.inc").read_text()
 boot_inc = (ANNIBALE / "annibale_modem_boot.inc").read_text()
-svc_inc = (ANNIBALE / "annibale_modem_svc.inc").read_text()
+svc_inc = (ANNIBALE / "annibale_modem_svc.inc").read_text().replace('#include "annibale_modem_rmtfs.inc"', (ANNIBALE / "annibale_modem_rmtfs.inc").read_text())
 voice_inc = (ANNIBALE / "annibale_modem_voice.inc").read_text()
 discovery_inc = (ANNIBALE / "annibale_modem_discovery.inc").read_text()
 modem_src = (ANNIBALE / "annibale_modem.c").read_text()
@@ -230,17 +230,17 @@ struct ipa_elf32_phdr {{ uint32_t type, offset, vaddr, paddr, filesz, memsz, fla
 #endif
 
 static int kernel_map;
-static int ipa_lock;
+static int ipa_lock, modem_lock;
 static int annibale_smem_alloc_lock;
 static int mpss_glink_lock;
 static void lck_mtx_lock(int *l) {{
-    if (l == &mpss_glink_lock) {{
+    if (l == &mpss_glink_lock || l == &modem_lock) {{
         assert(*l == 0); /* catch any self-deadlock on mpss_glink_lock */
         *l = 1;
     }}
 }}
 static void lck_mtx_unlock(int *l) {{
-    if (l == &mpss_glink_lock) {{
+    if (l == &mpss_glink_lock || l == &modem_lock) {{
         assert(*l == 1);
         *l = 0;
     }}
@@ -865,6 +865,7 @@ static void test_glink_mpss(void) {{
 }}
 
 /* ---- 6. APPS-side QMI servers (RMTFS 0x0e, MEMSHARE 0x34, SERVREG_LOCATOR 0x40) + QMI_LOC ---- */
+enum {{ QRTR_NODE_MPSS = 0u }};
 #define MPSS_VMID_MSA 15u
 static inline uint16_t get_16(const uint8_t *p) {{ return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }}
 static inline void put_16(uint8_t *p, uint16_t v) {{ p[0] = (uint8_t)(v & 0xffu); p[1] = (uint8_t)(v >> 8); }}
@@ -877,7 +878,7 @@ static struct annibale_qrtr_port svc_mock_ports[8];
 static unsigned svc_mock_port_n, svc_pub_n, ufs_rd_calls;
 static struct {{ uint32_t svc, ver, inst; }} svc_pubs[8];
 static uint8_t svc_last_resp[1024];
-static size_t svc_last_resp_len;
+static size_t svc_last_resp_len; static int svc_send_error;
 static uint32_t svc_last_node, svc_last_port;
 
 static struct annibale_qrtr_port *svc_qrtr_open(annibale_qrtr_receive_t r, annibale_qrtr_server_t s, void *c) {{
@@ -892,13 +893,12 @@ static int svc_qrtr_send(struct annibale_qrtr_port *p, uint32_t node, uint32_t t
     svc_last_port = to;
     svc_last_resp_len = l < sizeof(svc_last_resp) ? l : sizeof(svc_last_resp);
     memcpy(svc_last_resp, d, svc_last_resp_len);
-    return 0;
+    return svc_send_error;
 }}
 static const struct {{
     struct annibale_qrtr_port *(*open)(annibale_qrtr_receive_t, annibale_qrtr_server_t, void *);
     int (*send)(struct annibale_qrtr_port *, uint32_t, uint32_t, const void *, size_t);
 }} annibale_qrtr = {{ .open = svc_qrtr_open, .send = svc_qrtr_send }};
-
 static int annibale_qrtr_publish(struct annibale_qrtr_port *p, uint32_t svc, uint32_t ver, uint32_t inst) {{
     (void)p;
     svc_pubs[svc_pub_n].svc = svc;
@@ -1076,7 +1076,7 @@ static void test_modem_qmi_services(void) {{
     assert(mpss_discovery[MPSS_DISCOVERY_RMTFS_PRELOAD] == (rmtfs_parts[0].max_bytes + 65536u) / RMTFS_SECTOR_SIZE);
     assert(mpss_discovery[MPSS_DISCOVERY_RMTFS_PRELOAD_MISSING] == (rmtfs_parts[0].max_bytes - 65536u) / RMTFS_SECTOR_SIZE);
     assert(mpss_discovery[MPSS_DISCOVERY_RMTFS_SHADOW] == 2);
-
+{Path(__file__).with_name("annibale-modem-loader-rmtfs.fixture.c").read_text()}
     /* GET_DEV_ERROR + CLOSE + DMS/UIM/LOC decoder checks + clean free of shadow buffer for ASan/LSan. */
     tp = 0;
     svc_tlv_put_u32(tlvs, sizeof(tlvs), &tp, 0x01u, rmt_cid);

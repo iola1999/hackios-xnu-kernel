@@ -98,6 +98,8 @@ static void modem_nas_trace_service(unsigned slot, bool arrived, uint32_t node, 
     assert(modem_lock);
 }
 #define QRTR_NODE_MPSS 0u
+static bool rmtfs_diag_waiting_for_card(void) { return false; }
+static void rmtfs_diag_first_card(uint16_t message) { (void)message; }
 static void annibale_ipa_configure_v4(uint32_t ip, uint32_t gw, uint32_t mask,
     uint32_t dns1, uint32_t dns2, uint32_t mtu)
 {

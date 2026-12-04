@@ -96,6 +96,9 @@ static bool uim_requeried_online;
 static uint8_t dms_retry_count;
 static struct { uint8_t uim_card, uim_err, dms_mode, dms_err; } modem_loc_diag;
 static uint8_t rmtfs_callers[1];
+static void rmtfs_diag_reset(void) {}
+static bool rmtfs_diag_waiting_for_card(void) { return false; }
+static void rmtfs_diag_first_card(uint16_t message) { (void)message; }
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
 static uint64_t wds_pending_deadline;
 static void annibale_ipa_configure_v4(uint32_t ip, uint32_t gw, uint32_t mask,

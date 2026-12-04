@@ -734,7 +734,7 @@ modem_uim_config_receive(bool current, uint8_t flags, uint16_t txn, const uint8_
 		return;
 	}
 	modem_uim_config_txn = 0;
-	bool valid = modem_nas_trace_uim_tlvs(tlvs, len, true);
+	bool valid = modem_uim_status_tlvs(tlvs, len, true);
 	printf("annibale-modem: UIM config automatic=%s halt=%s\n",
 	    valid ? modem_uim_config_flag(tlvs, len, 0x10u) : "unknown",
 	    valid ? modem_uim_config_flag(tlvs, len, 0x12u) : "unknown");
@@ -782,6 +782,13 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		if (msg_id == QMI_UIM_VERIFY_PIN) {
 			modem_pin_receive(current, qmi_flags, txn_id, tlvs, tlv_len);
 			break;
+		}
+		bool indication = msg_id == 0x0032u && qmi_flags == 0x04u;
+		bool card_reply = msg_id == QMI_UIM_GET_CARD_STATUS && qmi_flags == 0x02u &&
+		    uim_events.card_txn != 0 && txn_id == uim_events.card_txn;
+		if (rmtfs_diag_waiting_for_card() && current && (card_reply || indication) &&
+		    modem_uim_valid_card_status(tlvs, tlv_len, indication)) {
+			rmtfs_diag_first_card(msg_id);
 		}
 		if (msg_id == QMI_UIM_GET_CARD_STATUS) {
 			modem_uim_events_card_reply(current, qmi_flags, txn_id);
@@ -1125,6 +1132,7 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 		}
 		if (tick % 400 == 0) {
 			modem_mpss_discovery_report(tick, mpss_restart_count);
+			rmtfs_diag_report(mpss_restart_count);
 			if (modem_bb_arg != 0) {
 				annibale_bb_report();
 			}
