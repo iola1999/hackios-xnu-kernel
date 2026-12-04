@@ -34,7 +34,10 @@ static int modem_uim_query_status(void);
 """
     + (ann / "annibale_modem_pin.inc").read_text()
     + '#include "annibale_modem_trace.inc"\n'
+    + 'static void modem_wds_diag_sent(unsigned slot, uint16_t msg) { (void)slot; (void)msg; }\n'
+    + 'static void modem_wds_diag_dms_mode(bool online) { (void)online; }\n'
     + (ann / "annibale_modem_send.inc").read_text()
+    + 'static void modem_wds_diag_nas(unsigned node, bool reply, uint8_t reg) { (void)node; (void)reply; (void)reg; }\n'
     + (ann / "annibale_modem_nas.inc").read_text()
     + section(poll, "static int\nmodem_uim_query_status(", "#define WDS_RESPONSE_SECONDS")
     + section(poll, "#define WDS_RESPONSE_SECONDS", "static void\nmodem_uim_change_endpoint(")
@@ -42,6 +45,7 @@ static int modem_uim_query_status(void);
     + section(poll, "static void\nmodem_wds_poll(", "#endif")
     + section(modem, "/* One standalone diagnostic query", "static void\nmodem_qmi_rx_cb(")
     + rx
+    + 'static void modem_wds_diag_cancel(const char *status) { (void)status; }\n'
     + section(modem, "static void\nmodem_qmi_server_cb(", "static void\nmodem_open_qmi_clients(")
     + section(ssr, "static void\nmodem_ssr_forget_clients(", "static void\nmodem_ssr_handle_crash(")
     + section(dev, "static int\nmodem_dev_ioctl(", "static const struct cdevsw")

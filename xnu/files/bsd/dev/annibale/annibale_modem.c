@@ -406,6 +406,7 @@ extern void annibale_tftp_poll(void (*rx_poll)(void));
 static bool modem_wds_route_clear(void);
 static void modem_wds_route_remove(void);
 
+#include "annibale_modem_wds_diag.inc"
 #include "annibale_modem_ssr.inc"
 
 /* ---- SMEM GLINK IPCRTR transport with MPSS (partition 0 <-> 1) ------------------------------------- */
@@ -702,7 +703,7 @@ static void
 modem_uim_config_poll(void)
 {
 	const struct qmi_svc_slot *uim = &qmi_slots[SLOT_UIM];
-	if (modem_uim_config_arg != 1 || modem_boot_arg != 3 || modem_bb_arg != 0 ||
+	if ((modem_uim_config_arg != 1 && modem_uim_config_arg != 2) || modem_boot_arg != 3 || modem_bb_arg != 0 ||
 	    (modem_no_wds_arg != 1 && modem_wds_manual_arg != 1) || modem_uim_config_attempted || !uim->online ||
 	    !uim->queried || uim->node != QRTR_NODE_MPSS) {
 		return;
@@ -794,6 +795,9 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 			break;
 		}
 		dms_pending_txn = 0;
+		if (modem_uim_config_arg == 2 && msg_id == QMI_DMS_GET_OPERATING_MODE) {
+			modem_wds_diag_dms_mode(from_node == QRTR_NODE_MPSS && mode == 0);
+		}
 		if (mode == 0 && from_node == QRTR_NODE_MPSS && modem_bb_arg == 0 &&
 		    !uim_requeried_online && qmi_slots[SLOT_UIM].online) {
 			uim_requeried_online = true;
@@ -820,6 +824,9 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		if (!qmi_slots[SLOT_WDS].online || from_node != qmi_slots[SLOT_WDS].node ||
 		    from_port != qmi_slots[SLOT_WDS].port) {
 			break;
+		}
+		if ((size_t)7 + tlv_len == size) {
+			modem_wds_diag_receive(qmi_flags, txn_id, msg_id, tlvs, tlv_len);
 		}
 		uint16_t reply = modem_wds_receive(qmi_flags, txn_id, msg_id, tlvs, tlv_len);
 		if (reply != 0) {
@@ -923,6 +930,7 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 		bool selected = qmi_slots[SLOT_DMS].online && qmi_slots[SLOT_DMS].node == node &&
 		    qmi_slots[SLOT_DMS].port == port;
 		if (arrived != selected) {
+			modem_wds_diag_dms_mode(false);
 			dms_pending_txn = 0;
 			dms_retry_count = 0;
 			dms_retry_at_tick = 0;
@@ -952,6 +960,7 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 				}
 				wds_data_wanted = false;
 			}
+			modem_wds_diag_cancel("endpoint-lost");
 			modem_wds_route_clear();
 			wds_pkt_handle = 0;
 			wds_pending_txn = 0;
@@ -1106,6 +1115,7 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 		if (is_open && (tick % 20 == 0)) {
 			modem_qmi_poll_services();
 			modem_uim_config_poll();
+			modem_wds_diag_poll();
 		}
 		if (is_open && loc_probe_started && !loc_probe_stopped && tick >= loc_stop_tick &&
 		    modem_qmi_send(SLOT_LOC, QMI_LOC_STOP, loc_stop_tlvs, sizeof(loc_stop_tlvs)) == 0) {

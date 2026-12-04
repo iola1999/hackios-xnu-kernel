@@ -14,12 +14,15 @@ nas_codec = QMI[QMI.index("bool\nannibale_qmi_nas_parse_serving("):QMI.index("/*
 modem = (ANN / "annibale_modem.c").read_text()
 state_enum = modem[modem.index("enum annibale_modem_state_enum {"):modem.index("struct annibale_modem_status {")]
 wds_constants = "\n".join(line for line in modem.splitlines() if line.startswith("#define QMI_WDS_"))
+dms_start = modem.index("\tcase SLOT_DMS: {")
+dms_case = modem[dms_start:modem.index("\tcase SLOT_NAS:", dms_start)]
 wds_start = modem.index("\tcase SLOT_WDS: {")
 wds_case = modem[wds_start:modem.index("\tcase SLOT_VOICE:", wds_start)]
 server_cb = modem[modem.index("static void\nmodem_qmi_server_cb("):modem.index("static void\nmodem_open_qmi_clients(")]
 find_tlv = QMI[QMI.index("const uint8_t *\nannibale_qmi_find_tlv("):QMI.index("bool\nannibale_qmi_check_result(")]
 SVC = (ANN / "annibale_modem_svc.inc").read_text()
 result_check = SVC[SVC.index("static bool\nsvc_qmi_read_result("):SVC.index("static bool\nmodem_dms_handle_rx(")]
+dms_decoder = SVC[SVC.index("static bool\nmodem_dms_handle_rx("):SVC.index('#include "annibale_modem_uim.inc"')]
 
 HARNESS = r'''
 #include <assert.h>
@@ -35,10 +38,12 @@ HARNESS = r'''
 enum { SLOT_UIM, SLOT_DMS, SLOT_NAS, SLOT_WDS, SLOT_VOICE, SLOT_WMS, SLOT_LOC, SLOT_COUNT };
 enum {
     QMI_UIM_EVENT_REG = 1, QMI_UIM_GET_SLOTS_STATUS, QMI_UIM_GET_CARD_STATUS,
-    QMI_DMS_GET_OPERATING_MODE, QMI_DMS_SET_OPERATING_MODE, QMI_NAS_GET_SERVING_SYSTEM, QMI_NAS_GET_SIG_INFO,
+    QMI_NAS_GET_SERVING_SYSTEM, QMI_NAS_GET_SIG_INFO,
     QMI_WMS_EVENT_REPORT, QMI_LOC_GET_SUPPORTED_MSGS, QMI_LOC_GET_SUPPORTED_FIELDS,
     QMI_LOC_INFORM_CLIENT_REV, QMI_LOC_START, QMI_NAS_SIG_INFO_IND, QMI_NAS_GET_SIGNAL_STRENGTH, QMI_NAS_GET_SYSTEM_INFO
 };
+#define QMI_DMS_GET_OPERATING_MODE 0x2du
+#define QMI_DMS_SET_OPERATING_MODE 0x2eu
 static struct qmi_svc_slot { bool online, queried; uint16_t next_txn; uint32_t node, port; } qmi_slots[SLOT_COUNT];
 static struct {
     uint32_t reg_state, ipv4_addr, ipv4_gw, ipv4_dns1, ipv4_dns2, mtu, state, sim_state, call_state, signal_bars;
@@ -47,7 +52,7 @@ static struct {
     char operator_name[32], rat[16];
 }
     modem_status = { .reg_state = 1, .state = MODEM_STATE_REGISTERED };
-static uint16_t dms_pending_txn;
+static uint16_t dms_pending_txn, dms_pending_message;
 static uint8_t dms_retry_count;
 static bool uim_requeried_online;
 static unsigned sync_count, ipa_count, modem_lock;
@@ -63,7 +68,8 @@ static struct {
     uint16_t system_info_txn;
     bool system_info_attempted;
 } nas_trace;
-static bool modem_nas_trace_enabled(void) { return false; }
+static bool nas_trace_enabled;
+static bool modem_nas_trace_enabled(void) { return nas_trace_enabled; }
 static void modem_nas_trace_log(const char *event, unsigned port, unsigned txn, unsigned value)
 {
     (void)event; (void)port; (void)txn; (void)value;
@@ -92,8 +98,8 @@ static void annibale_ipa_configure_v4(uint32_t ip, uint32_t gw, uint32_t mask,
     ipa_ip = ip;
     ipa_mask = mask;
 }
-static struct { uint8_t uim_card, uim_err; } modem_loc_diag;
-static uint32_t modem_no_wds_arg, modem_wds_manual_arg;
+static struct { uint8_t uim_card, uim_err, dms_mode, dms_err; } modem_loc_diag;
+static uint32_t modem_no_wds_arg, modem_wds_manual_arg, modem_uim_config_arg, modem_boot_arg;
 static uint32_t modem_bb_arg, wds_pkt_handle, modem_tick, dms_retry_at_tick, loc_stop_tick;
 static uint16_t wds_pending_txn, wds_pending_message, nas_serving_txn;
 static uint64_t wds_pending_deadline, now;
@@ -109,12 +115,18 @@ static void clock_interval_to_deadline(unsigned interval, unsigned scale, uint64
     *deadline = now + (uint64_t)interval * scale;
 }
 
+static void modem_wds_diag_sent(unsigned, uint16_t);
 static int modem_qmi_send(unsigned slot, uint16_t message, const void *tlvs, uint16_t len)
 {
     if (message == QMI_WDS_START_NET_IF) {
         static const uint8_t expected[] = { 0x19, 1, 0, 4 };
         assert(len == sizeof(expected) && memcmp(tlvs, expected, len) == 0);
-    } else if (message == QMI_WDS_GET_RUNTIME_SETTINGS) {
+    } else if (message == 0x00b0u) {
+        assert(tlvs == NULL && len == 0);
+    } else if (message == 0x0049u) {
+        static const uint8_t expected[] = { 1, 2, 0, 0, 0 };
+        assert(len == sizeof(expected) && memcmp(tlvs, expected, len) == 0);
+    } else if (slot == SLOT_WDS && message == QMI_WDS_GET_RUNTIME_SETTINGS) {
         /* DNS, IPv4 address, gateway and MTU: QmiWdsRequestedSettings bits 4, 8, 9, 13. */
         static const uint8_t expected[] = { 0x10, 4, 0, 0x10, 0x23, 0, 0 };
         assert(len == sizeof(expected) && memcmp(tlvs, expected, len) == 0);
@@ -129,6 +141,12 @@ static int modem_qmi_send(unsigned slot, uint16_t message, const void *tlvs, uin
         if (message == QMI_NAS_GET_SERVING_SYSTEM) nas_serving_txn = qmi_slots[slot].next_txn;
         return 0;
     }
+    if (slot == SLOT_DMS) {
+        assert(message == QMI_DMS_GET_OPERATING_MODE);
+        dms_pending_txn = ++qmi_slots[slot].next_txn;
+        dms_pending_message = message;
+        return 0;
+    }
     if (slot == SLOT_UIM) {
         qmi_slots[slot].next_txn++;
         return 0;
@@ -136,24 +154,44 @@ static int modem_qmi_send(unsigned slot, uint16_t message, const void *tlvs, uin
     assert(slot == SLOT_WDS && sent_count < sizeof(sent) / sizeof(sent[0]));
     qmi_slots[slot].next_txn++;
     sent[sent_count++] = message;
+    modem_wds_diag_sent(slot, message);
     return 0;
 }
 
-''' + get16 + get32 + find_tlv + result_check + nas_codec + runtime + r'''
+''' + get16 + get32 + find_tlv + result_check + dms_decoder + nas_codec + runtime + r'''
 #include "annibale_modem_uim.inc"
+#include "annibale_modem_wds_diag.inc"
 #include "annibale_modem_nas.inc"
 #include "annibale_modem_wds_route.inc"
 #include "annibale_modem_poll.inc"
 
-static void receive_wds(uint32_t from_node, uint32_t from_port, uint16_t txn_id,
-    uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len)
+static void receive_dms(uint32_t from_node, uint32_t from_port, uint8_t qmi_flags, uint16_t txn_id,
+    const uint8_t *tlvs, uint16_t tlv_len)
 {
-    uint8_t qmi_flags = 0x02;
+    const uint16_t msg_id = QMI_DMS_GET_OPERATING_MODE;
+    const size_t size = 7u + tlv_len;
+    lck_mtx_lock(&modem_lock);
+    switch (SLOT_DMS) {
+''' + dms_case + r'''
+    }
+    lck_mtx_unlock(&modem_lock);
+}
+
+static void receive_wds_frame(uint32_t from_node, uint32_t from_port, uint8_t qmi_flags, uint16_t txn_id,
+    uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len, bool trailing)
+{
+    size_t size = 7u + tlv_len + trailing;
     modem_lock = 1;
     switch (SLOT_WDS) {
 ''' + wds_case + r'''
     }
     lck_mtx_unlock(&modem_lock);
+}
+
+static void receive_wds(uint32_t node, uint32_t port, uint16_t txn, uint16_t message,
+    const uint8_t *tlvs, uint16_t len)
+{
+    receive_wds_frame(node, port, 2, txn, message, tlvs, len, false);
 }
 
 ''' + server_cb + r'''
@@ -634,6 +672,174 @@ static void check_route_lifecycle(void)
     puts("PASS: explicit WDS route, runtime update, Stop, rollback and stale endpoint");
 }
 
+static void check_read_only_wds(void)
+{
+    const uint8_t registered[] = { 2,4,0,0,0,0,0, 1,6,0,1,0,0,0,1,8 };
+    const uint8_t searching[] = { 1,6,0,2,0,0,0,1,8 };
+    const uint8_t sub[] = { 2,4,0,0,0,0,0, 0x10,4,0,1,0,0,0 };
+    const uint8_t missing[] = { 2,4,0,0,0,0,0 };
+    const uint8_t present[] = { 2,4,0,0,0,0,0, 1,1,0,173 };
+    const uint8_t bad[] = { 2,4,0,0,0,0,0, 0x10,1,0,1 };
+    const uint8_t reject[] = { 2,4,0,1,0,70,0 };
+    uint16_t error = 0;
+    const uint8_t dont_care[] = {2,4,0,0,0,0,0, 0x10,4,0,0xff,0,0,0};
+    const uint8_t unknown[] = {2,4,0,0,0,0,0, 0x10,4,0,0xff,1,0,0};
+    assert(!strcmp(modem_wds_diag_result(WDS_DIAG_SUBSCRIPTION,dont_care,sizeof(dont_care),&error),"dont-care"));
+    assert(!strcmp(modem_wds_diag_result(WDS_DIAG_SUBSCRIPTION,unknown,sizeof(unknown),&error),"unknown"));
+    assert(!strcmp(modem_wds_diag_result(WDS_DIAG_PROFILE,present,sizeof(present),&error),"present"));
+    assert(!strcmp(modem_wds_diag_result(WDS_DIAG_SUBSCRIPTION,bad,sizeof(bad),&error),"malformed"));
+    assert(!strcmp(modem_wds_diag_result(WDS_DIAG_PROFILE,reject,sizeof(reject),&error),"rejected") && error == 70);
+
+    for (unsigned i = 0; i < 5; i++) {
+        sent_count = 0;
+        wds_data_wanted = false;
+        wds_pending_txn = wds_pkt_handle = 0;
+        modem_bb_arg = modem_no_wds_arg = 0;
+        modem_boot_arg = 3;
+        modem_wds_manual_arg = 1;
+        nas_trace_enabled = true;
+        memset(&modem_wds_diag,0,sizeof(modem_wds_diag));
+        qmi_slots[SLOT_NAS] = (struct qmi_svc_slot){ .online=true, .port=81 };
+        qmi_slots[SLOT_WDS] = (struct qmi_svc_slot){ .online=true, .port=96 };
+        nas_trace.role = 1;
+        nas_trace.ready = 18 + i;
+        nas_trace.serving_ready = 0;
+        nas_serving_txn = 1;
+        modem_uim_config_arg = 2;
+        modem_nas_receive(0,81,2,1,QMI_NAS_GET_SERVING_SYSTEM,registered,sizeof(registered));
+        modem_wds_diag_poll();
+        assert(!sent_count);
+
+        nas_trace.serving_ready = nas_trace.ready;
+        nas_serving_txn = 2;
+        modem_uim_config_arg = 1;
+        modem_nas_receive(0,81,2,2,QMI_NAS_GET_SERVING_SYSTEM,registered,sizeof(registered));
+        modem_wds_diag_poll();
+        assert(!sent_count);
+        modem_uim_config_arg = 2;
+        nas_serving_txn = 3;
+        modem_nas_receive(0,81,2,3,QMI_NAS_GET_SERVING_SYSTEM,registered,sizeof(registered));
+        modem_wds_diag_poll();
+        assert(sent_count == 2 && sent[0] == 0x00b0u && sent[1] == 0x0049u);
+        assert(!wds_pending_txn && !wds_pkt_handle && !wds_data_wanted);
+        uint16_t sub_txn = modem_wds_diag.txn[0], profile_txn = modem_wds_diag.txn[1];
+
+        receive_wds(1,96,sub_txn,0x00b0,sub,sizeof(sub));
+        receive_wds(0,97,sub_txn,0x00b0,sub,sizeof(sub));
+        receive_wds(0,96,profile_txn,0x00b0,sub,sizeof(sub));
+        receive_wds_frame(0,96,4,sub_txn,0x00b0,sub,sizeof(sub),false);
+        receive_wds_frame(0,96,2,sub_txn,0x00b0,sub,sizeof(sub),true);
+        assert(modem_wds_diag.txn[0] == sub_txn && modem_wds_diag.txn[1] == profile_txn);
+        if (i == 0) {
+            receive_wds(0,96,profile_txn,0x0049,missing,sizeof(missing));
+            receive_wds(0,96,sub_txn,0x00b0,sub,sizeof(sub));
+        } else if (i == 1) {
+            modem_qmi_server_cb((void*)(uintptr_t)SLOT_WDS,false,1,1,0,0,96);
+            modem_qmi_server_cb((void*)(uintptr_t)SLOT_WDS,true,1,1,0,0,96);
+        } else if (i == 2) {
+            now = modem_wds_diag.deadline;
+        } else if (i == 3) {
+            nas_trace.ready += 100u;
+            nas_trace.serving_ready = nas_trace.ready;
+            nas_serving_txn = 4;
+            modem_nas_receive(0,81,2,4,QMI_NAS_GET_SERVING_SYSTEM,registered,sizeof(registered));
+        } else {
+            modem_nas_receive(0,81,4,0,QMI_NAS_GET_SERVING_SYSTEM,searching,sizeof(searching));
+        }
+        receive_wds(0,96,sub_txn,0x00b0,sub,sizeof(sub));
+        receive_wds(0,96,profile_txn,0x0049,present,sizeof(present));
+        assert(!modem_wds_diag.txn[0] && !modem_wds_diag.txn[1]);
+        modem_wds_diag_poll();
+        assert(sent_count == 2 && !wds_pending_txn && !wds_pkt_handle);
+    }
+    puts("PASS: WDS read-only endpoint, READY, matching and timeout");
+}
+
+static void check_wds_registration_phases(void)
+{
+    const uint8_t dms_online[] = {2,4,0,0,0,0,0, 1,1,0,0};
+    const uint8_t dms_failed[] = {2,4,0,1,0,70,0, 1,1,0,0};
+    const uint8_t registered[] = {2,4,0,0,0,0,0, 1,6,0,1,0,0,0,1,8};
+    const uint8_t sub[] = {2,4,0,0,0,0,0, 0x10,4,0,1,0,0,0};
+    memset(&modem_wds_diag,0,sizeof(modem_wds_diag));
+    nas_trace.ready = nas_trace.serving_ready = 0;
+    nas_trace.role = 0;
+    modem_status.reg_state = 2;
+    modem_wds_manual_arg = 1;
+    modem_uim_config_arg = 2;
+    modem_boot_arg = 3;
+    modem_bb_arg = modem_no_wds_arg = 0;
+    wds_data_wanted = false;
+    wds_pkt_handle = wds_pending_txn = 0;
+    sent_count = 0;
+    qmi_slots[SLOT_DMS] = (struct qmi_svc_slot){.online=true,.port=106};
+    qmi_slots[SLOT_NAS] = (struct qmi_svc_slot){.online=true,.port=81};
+    qmi_slots[SLOT_WDS] = (struct qmi_svc_slot){.online=true,.port=96};
+    modem_wds_diag_poll();
+    assert(!sent_count);
+
+    modem_qmi_send(SLOT_DMS,QMI_DMS_GET_OPERATING_MODE,NULL,0);
+    uint16_t dms_txn = qmi_slots[SLOT_DMS].next_txn;
+    receive_dms(0,107,2,dms_txn,dms_online,sizeof(dms_online));
+    receive_dms(0,106,2,dms_txn+1,dms_online,sizeof(dms_online));
+    modem_wds_diag_poll();
+    assert(!sent_count);
+    receive_dms(0,106,2,dms_txn,dms_failed,sizeof(dms_failed));
+    receive_dms(0,106,2,dms_txn,dms_online,sizeof(dms_online));
+    modem_wds_diag_poll();
+    assert(!sent_count);
+
+    modem_qmi_send(SLOT_DMS,QMI_DMS_GET_OPERATING_MODE,NULL,0);
+    dms_txn = qmi_slots[SLOT_DMS].next_txn;
+    receive_dms(0,106,2,dms_txn,dms_online,sizeof(dms_online));
+    modem_wds_diag_poll();
+    assert(sent_count == 2 && modem_wds_diag.phase == WDS_DIAG_PRE_REGISTRATION && !nas_trace.ready);
+    uint16_t early = modem_wds_diag.txn[0];
+    receive_wds(0,96,early,0x00b0,sub,sizeof(sub));
+    modem_wds_diag_poll();
+    assert(sent_count == 2 && !modem_wds_diag.txn[0]);
+    early = modem_wds_diag.txn[1];
+    nas_trace.role = 1;
+    nas_trace.ready = nas_trace.serving_ready = 18;
+    nas_serving_txn = 3;
+    modem_nas_receive(0,81,2,3,QMI_NAS_GET_SERVING_SYSTEM,registered,sizeof(registered));
+    modem_wds_diag_poll();
+    assert(sent_count == 4 && modem_wds_diag.phase == WDS_DIAG_POST_REGISTRATION);
+    uint16_t post = modem_wds_diag.txn[1];
+    assert(post != early);
+    receive_wds(0,96,early,0x0049,sub,sizeof(sub));
+    assert(modem_wds_diag.txn[1] == post);
+    modem_wds_diag_sent(SLOT_WDS,QMI_WDS_START_NET_IF);
+    assert(!modem_wds_diag.txn[0] && !modem_wds_diag.txn[1] && modem_wds_diag.data_started);
+    modem_wds_diag_poll();
+    assert(sent_count == 4 && !wds_pending_txn && !wds_pkt_handle);
+
+    memset(&modem_wds_diag,0,sizeof(modem_wds_diag));
+    nas_trace.ready = 0;
+    modem_qmi_send(SLOT_DMS,QMI_DMS_GET_OPERATING_MODE,NULL,0);
+    dms_txn = qmi_slots[SLOT_DMS].next_txn;
+    receive_dms(0,106,2,dms_txn,dms_online,sizeof(dms_online));
+    modem_qmi_server_cb((void*)(uintptr_t)SLOT_DMS,false,2,1,0,0,106);
+    modem_qmi_server_cb((void*)(uintptr_t)SLOT_DMS,true,2,1,0,0,106);
+    modem_wds_diag_poll();
+    assert(!modem_wds_diag.dms_online && sent_count == 4);
+
+    nas_trace.role = 1;
+    nas_trace.ready = nas_trace.serving_ready = 24;
+    nas_serving_txn = 4;
+    modem_nas_receive(0,81,2,4,QMI_NAS_GET_SERVING_SYSTEM,registered,sizeof(registered));
+    modem_wds_diag_poll();
+    assert(sent_count == 6 && modem_wds_diag.phase == WDS_DIAG_POST_REGISTRATION);
+    const uint8_t searching[] = {1,6,0,2,0,0,0,1,8};
+    modem_nas_receive(0,81,4,0,QMI_NAS_GET_SERVING_SYSTEM,searching,sizeof(searching));
+    modem_qmi_send(SLOT_DMS,QMI_DMS_GET_OPERATING_MODE,NULL,0);
+    receive_dms(0,106,2,qmi_slots[SLOT_DMS].next_txn,dms_online,sizeof(dms_online));
+    modem_wds_diag_poll();
+    assert(sent_count == 6 && modem_wds_diag.phase == WDS_DIAG_IDLE);
+
+    puts("PASS: WDS before and after registration with current DMS and no data call");
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "route") == 0) {
@@ -759,6 +965,8 @@ int main(int argc, char **argv)
     assert(nas_count == 4 && sent_count == 7); /* Stop. */
     check_runtime();
     puts("PASS: standalone WDS lifecycle, IPv4 publication and boot suppression");
+    check_read_only_wds();
+    check_wds_registration_phases();
     return 0;
 }
 '''

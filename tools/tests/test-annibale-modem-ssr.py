@@ -155,6 +155,8 @@ static bool uim_requeried_online;
 static uint8_t dms_retry_count;
 static uint32_t dms_retry_at_tick, wds_pkt_handle, modem_wds_manual_arg, modem_no_wds_arg, modem_bb_arg;
 static bool wds_data_wanted;
+static void modem_wds_diag_dms_mode(bool online) {{ assert(!online && modem_lock); }}
+static void modem_wds_diag_cancel(const char *status) {{ (void)status; assert(modem_lock); }}
 static bool modem_wds_route_clear(void) {{ assert(modem_lock); return false; }}
 static void modem_wds_route_remove(void) {{ assert(!modem_lock); }}
 

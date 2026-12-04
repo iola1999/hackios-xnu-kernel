@@ -46,6 +46,8 @@ modem_ssr_forget_clients(void)
 	if (modem_nas_trace_enabled()) {
 		modem_nas_trace_invalidate("mpss-ssr", true);
 	}
+	modem_wds_diag_cancel("mpss-ssr");
+	modem_wds_diag_dms_mode(false);
 	modem_uim_config_txn = 0;
 	modem_pin_invalidate(true);
 	modem_uim_status_txn = 0;

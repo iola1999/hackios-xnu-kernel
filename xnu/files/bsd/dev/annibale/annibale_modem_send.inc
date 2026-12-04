@@ -28,6 +28,7 @@ modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tl
 	}
 	modem_nas_trace_sent(slot_idx, msg_id, txn, error);
 	if (error == 0) {
+		modem_wds_diag_sent(slot_idx, msg_id);
 		if (slot_idx == SLOT_NAS && msg_id == QMI_NAS_GET_SERVING_SYSTEM) {
 			nas_serving_txn = txn;
 		} else if (slot_idx == SLOT_DMS &&

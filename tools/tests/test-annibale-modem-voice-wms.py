@@ -77,6 +77,9 @@ static void modem_nas_forget_endpoint(void) { assert(0); }
 static void modem_wds_refresh_uim(void) { assert(0); }
 static bool modem_pin_wds_ready(void) { assert(0); return false; }
 static void modem_uim_change_endpoint(bool was_online) { (void)was_online; assert(0); }
+static void modem_wds_diag_cancel(const char *status) { (void)status; assert(modem_lock); }
+static void modem_wds_diag_dms_mode(bool online) { assert(!online); }
+static void modem_wds_diag_sent(unsigned slot, uint16_t message) { (void)slot; (void)message; }
 static void modem_nas_trace_service(unsigned slot, bool arrived, uint32_t node, uint32_t port)
 {
     (void)slot; (void)arrived; (void)node; (void)port;
