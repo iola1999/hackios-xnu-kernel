@@ -167,13 +167,29 @@ smem_find_item_in_partition(uint16_t host_a, uint16_t host_b, uint32_t item_id, 
 	return 0;
 }
 
-extern int64_t annibale_tz_pas_shutdown(uint32_t pas_id, uint64_t *res1_out);
+extern int64_t annibale_tz_pas_auth_reset_detail(uint32_t pas_id, uint64_t *res1_out, bool *terminal);
+extern int64_t annibale_tz_pas_shutdown(uint32_t pas_id, uint64_t *res1_out, bool *terminal);
 
 static volatile bool mpss_pas_dtb_authed, mpss_pas_fw_authed, mpss_stopping;
 /* Lifecycle (annibale_modem_ssr.inc): running from READY until a crash is handled; crashed when err-fatal rose;
  * offline when the crash handler left MPSS stopped; ssr_ack mirrors the remote's last RESTART_DONE. */
 static volatile bool mpss_running, mpss_crashed, mpss_offline;
 static bool mpss_smp2p_ssr_ack;
+
+enum modem_pas_metadata_state { MODEM_PAS_IDLE, MODEM_PAS_BUSY, MODEM_PAS_HELD };
+static enum modem_pas_metadata_state modem_pas_metadata;
+
+static bool
+modem_pas_claim(void)
+{
+	return os_atomic_cmpxchg(&modem_pas_metadata, MODEM_PAS_IDLE, MODEM_PAS_BUSY, seq_cst);
+}
+
+static void
+modem_pas_finish(bool settled)
+{
+	os_atomic_store(&modem_pas_metadata, settled ? MODEM_PAS_IDLE : MODEM_PAS_HELD, seq_cst);
+}
 
 static uint32_t
 smem_find_mpss_item(uint32_t item_id, uint32_t *size_out)
@@ -741,6 +757,54 @@ mpss_glink_log_stall_diag(unsigned tick)
 	modem_log_crash_reason();
 }
 
+/* Retain the loader's window while an image is being staged or its release is unconfirmed. */
+static void
+modem_pas_discard(uint32_t pas)
+{
+	if (pas == UINT32_MAX) {
+		modem_pas_finish(false);
+		return;
+	}
+	uint64_t res1 = 0;
+	int64_t rc = 0;
+	bool terminal = true;
+	if (pas != 0) {
+		/* INIT completed without a call to AUTH_AND_RESET. */
+		rc = annibale_tz_pas_shutdown(pas, &res1, &terminal);
+		printf("annibale-modem: PAS_SHUTDOWN(unauthed, pas=%u) -> rc=%lld res1=%#llx\n", pas, rc, res1);
+	}
+	modem_pas_finish(terminal && rc == 0 && res1 == 0);
+}
+
+static bool
+modem_pas_stage(const char *prefix, uint32_t pas, uint32_t alt, uint64_t phys, uint64_t size, uint32_t *initialized)
+{
+	if (!modem_pas_claim()) {
+		return false;
+	}
+	*initialized = 0;
+	if (!os_atomic_load(&mpss_stopping, seq_cst) && annibale_load_mdt_image(prefix, pas, alt, phys, size, initialized)) {
+		return true;
+	}
+	modem_pas_discard(*initialized);
+	return false;
+}
+
+static int64_t
+modem_pas_auth(uint32_t pas, volatile bool *authed, uint64_t *res1)
+{
+	if (os_atomic_load(&mpss_stopping, seq_cst)) {
+		modem_pas_discard(pas);
+		*res1 = 0;
+		return ECANCELED;
+	}
+	bool terminal;
+	int64_t rc = annibale_tz_pas_auth_reset_detail(pas, res1, &terminal);
+	*authed = terminal && rc == 0 && *res1 == 0;
+	modem_pas_finish(*authed);
+	return rc;
+}
+
 static void
 modem_bringup_sequence(void)
 {
@@ -775,6 +839,9 @@ modem_bringup_sequence(void)
 	for (unsigned wait = 0; wait < 80u && !annibale_adsp_is_hw_up(); wait++) {
 		modem_sleep_ms(100);
 	}
+	if (os_atomic_load(&mpss_stopping, seq_cst)) {
+		return;
+	}
 
 	lck_mtx_lock(&modem_lock);
 	modem_status.state = MODEM_STATE_BOOTING;
@@ -784,16 +851,14 @@ modem_bringup_sequence(void)
 	/* ipa_fws belongs to ipa_hw@3e00000 (ipa_gsi_mem 0x9b090000) after IPA clocks are up, not modem_pas. */
 	mpss_pas_dtb_authed = false;
 	mpss_pas_fw_authed = false;
-	mpss_stopping = false;
 	mpss_running = false;
 	if (modem_boot_arg == 2) {
-		if (annibale_load_mdt_image("modem_dtb", MPSS_DTB_PAS_ID, MPSS_DTB_PAS_ID_ALT,
+		if (modem_pas_stage("modem_dtb", MPSS_DTB_PAS_ID, MPSS_DTB_PAS_ID_ALT,
 		    MPSS_DTB_MEM_PHYS, MPSS_DTB_MEM_SIZE, &dtb_pas)) {
-			int64_t rc = annibale_tz_pas_auth_reset(dtb_pas);
-			if (rc == 0) {
-				mpss_pas_dtb_authed = true;
-			}
-			printf("annibale-modem: modem=2 PAS_AUTH_AND_RESET(modem_dtb, pas=%u) -> %lld\n", dtb_pas, rc);
+			uint64_t res1 = 0;
+			int64_t rc = modem_pas_auth(dtb_pas, &mpss_pas_dtb_authed, &res1);
+			printf("annibale-modem: modem=2 PAS_AUTH_AND_RESET(modem_dtb, pas=%u) -> %lld\n", dtb_pas,
+			    rc != 0 ? rc : (int64_t)res1);
 		}
 		return;
 	}
@@ -831,20 +896,17 @@ modem_bringup_sequence(void)
 		mpss_dsm_assigned = true;
 	}
 
-	if (!annibale_load_mdt_image("modem_dtb", MPSS_DTB_PAS_ID, MPSS_DTB_PAS_ID_ALT,
+	if (!modem_pas_stage("modem_dtb", MPSS_DTB_PAS_ID, MPSS_DTB_PAS_ID_ALT,
 	    MPSS_DTB_MEM_PHYS, MPSS_DTB_MEM_SIZE, &dtb_pas)) {
 		printf("annibale-modem: stage failed (dtb_ok=0)\n");
 		return;
 	}
 	uint64_t dtb_res1 = 0;
-	int64_t dtb_rc = annibale_tz_pas_auth_reset_detail(dtb_pas, &dtb_res1);
-	if (dtb_rc == 0 && dtb_res1 == 0) {
-		mpss_pas_dtb_authed = true;
-	}
+	int64_t dtb_rc = modem_pas_auth(dtb_pas, &mpss_pas_dtb_authed, &dtb_res1);
 	printf("annibale-modem: PAS_AUTH_AND_RESET(modem_dtb, pas=%u) -> rc=%lld (%#llx) res1=%#llx\n",
 	    dtb_pas, dtb_rc, (uint64_t)dtb_rc, dtb_res1);
 
-	if (!annibale_load_mdt_image("modem", MPSS_FW_PAS_ID, 0,
+	if (!modem_pas_stage("modem", MPSS_FW_PAS_ID, 0,
 	    MPSS_FW_MEM_PHYS, MPSS_FW_MEM_SIZE, &fw_pas)) {
 		printf("annibale-modem: stage failed (dtb_ok=1 fw_ok=0)\n");
 		return;
@@ -854,10 +916,7 @@ modem_bringup_sequence(void)
 	uint32_t smp2p_prev = 0;
 	(void)smp2p_mpss_read_slave(&smp2p_prev, NULL);
 	uint64_t fw_res1 = 0;
-	int64_t fw_rc = annibale_tz_pas_auth_reset_detail(fw_pas, &fw_res1);
-	if (fw_rc == 0 && fw_res1 == 0) {
-		mpss_pas_fw_authed = true;
-	}
+	int64_t fw_rc = modem_pas_auth(fw_pas, &mpss_pas_fw_authed, &fw_res1);
 	printf("annibale-modem: PAS_AUTH_AND_RESET(modem, pas=%u) -> rc=%lld (%#llx) res1=%#llx\n",
 	    fw_pas, fw_rc, (uint64_t)fw_rc, fw_res1);
 
@@ -980,37 +1039,42 @@ modem_worker_glink_tick(unsigned tick, bool *smp2p_seen, uint32_t *smp2p_val, ui
 static bool
 modem_pas_shutdown_active(bool send_aoss_off)
 {
-	bool ok = true;
+	bool terminal = true, ok = true;
 
+	if (!modem_pas_claim()) {
+		return false;
+	}
 	if (!mpss_pas_fw_authed && !mpss_pas_dtb_authed) {
+		modem_pas_finish(true);
 		return true;
 	}
 	smp2p_mpss_set_stop();
 	if (mpss_pas_fw_authed) {
 		uint64_t res1 = 0;
-		int64_t rc = annibale_tz_pas_shutdown(MPSS_FW_PAS_ID, &res1);
+		int64_t rc = annibale_tz_pas_shutdown(MPSS_FW_PAS_ID, &res1, &terminal);
 		printf("annibale-modem: PAS_SHUTDOWN(modem, pas=%u) -> rc=%lld res1=%#llx\n",
 		    MPSS_FW_PAS_ID, rc, res1);
-		if (rc == 0 && res1 == 0) {
+		if (terminal && rc == 0 && res1 == 0) {
 			mpss_pas_fw_authed = false;
 		} else {
 			ok = false;
 		}
 	}
-	if (mpss_pas_dtb_authed) {
+	if (terminal && mpss_pas_dtb_authed) {
 		uint64_t res1 = 0;
-		int64_t rc = annibale_tz_pas_shutdown(MPSS_DTB_PAS_ID, &res1);
+		int64_t rc = annibale_tz_pas_shutdown(MPSS_DTB_PAS_ID, &res1, &terminal);
 		printf("annibale-modem: PAS_SHUTDOWN(modem_dtb, pas=%u) -> rc=%lld res1=%#llx\n",
 		    MPSS_DTB_PAS_ID, rc, res1);
-		if (rc == 0 && res1 == 0) {
+		if (terminal && rc == 0 && res1 == 0) {
 			mpss_pas_dtb_authed = false;
 		} else {
 			ok = false;
 		}
 	}
-	if (send_aoss_off) {
+	if (terminal && send_aoss_off) {
 		(void)annibale_aoss_send_msg("{class: image, res: load_state, name: modem, val: off}");
 	}
+	modem_pas_finish(terminal);
 	return ok;
 }
 
@@ -1020,11 +1084,11 @@ bool annibale_modem_return_quiesce(void);
 void
 annibale_modem_stop(void)
 {
-	if (modem_boot_arg == 0 || mpss_stopping) {
+	if (modem_boot_arg == 0 || os_atomic_xchg(&mpss_stopping, true, seq_cst)) {
 		return;
 	}
-	mpss_stopping = true;
-	if (!mpss_pas_fw_authed && !mpss_pas_dtb_authed) {
+	if (os_atomic_load(&modem_pas_metadata, seq_cst) != MODEM_PAS_IDLE ||
+	    (!mpss_pas_fw_authed && !mpss_pas_dtb_authed)) {
 		return;
 	}
 	smp2p_mpss_set_stop();
@@ -1035,8 +1099,8 @@ annibale_modem_stop(void)
 bool
 annibale_modem_return_quiesce(void)
 {
-	mpss_stopping = true;
-	if (modem_boot_arg == 0 || (!mpss_pas_fw_authed && !mpss_pas_dtb_authed)) {
+	os_atomic_store(&mpss_stopping, true, seq_cst);
+	if (modem_boot_arg == 0) {
 		return true;
 	}
 	return modem_pas_shutdown_active(false);

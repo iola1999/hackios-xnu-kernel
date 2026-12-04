@@ -179,6 +179,7 @@ static void voice_wms_rx(unsigned slot, unsigned port, uint8_t flags, uint16_t m
 
 static void test_voice_wms_lifecycle(void) {
     static const uint8_t active[] = {1, 8, 0, 1, 1, 3, 0, 0, 0, 0, 0};
+    static const uint8_t ended[] = {1, 8, 0, 1, 1, 9, 0, 0, 0, 0, 0};
     static const uint8_t result[] = {2, 4, 0, 0, 0, 0, 0};
     static const uint8_t etws[] = {0x13, 4, 0, 0, 1, 0, 0};
     static const uint8_t stored[] = {0x10, 5, 0, 1, 2, 0, 0, 0};
@@ -189,6 +190,15 @@ static void test_voice_wms_lifecycle(void) {
     modem_qmi_server_cb(voice, true, 9, 1, 0, 0, 50);
     voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, active, sizeof(active));
     assert(modem_status.call_state == 3);
+    uint8_t padded_voice[7 + sizeof(ended) + 1] = {0};
+    size_t voice_len = annibale_qmi_encode_msg(padded_voice, sizeof(padded_voice), 4, 1,
+        QMI_VOICE_ALL_CALL_STATUS_IND, ended, sizeof(ended));
+    assert(voice_len + 1 == sizeof(padded_voice));
+    modem_qmi_rx_cb(voice, 0, 50, padded_voice, sizeof(padded_voice));
+    assert(modem_status.call_state == 3);
+    modem_qmi_rx_cb(voice, 0, 50, padded_voice, voice_len);
+    assert(modem_status.call_state == 0);
+    voice_wms_rx(SLOT_VOICE, 50, 4, QMI_VOICE_ALL_CALL_STATUS_IND, active, sizeof(active));
     modem_qmi_server_cb(voice, true, 9, 1, 0, 0, 50);
     modem_qmi_server_cb(voice, false, 9, 1, 0, 0, 49);
     assert(modem_status.call_state == 3);

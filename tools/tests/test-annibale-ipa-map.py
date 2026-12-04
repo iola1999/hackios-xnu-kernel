@@ -41,6 +41,7 @@ helpers_src = "\n\n".join([
     extract_c_function(ipa_src, "ipa_carveout_copy("),
     extract_c_function(ipa_src, "ipa_carveout_zero("),
     extract_c_function(ipa_src, "ipa_carveout_read32("),
+    extract_c_function(ipa_src, "annibale_read_fw_file("),
     extract_c_function(ipa_src, "annibale_load_mdt_image("),
 ])
 
@@ -59,6 +60,7 @@ typedef size_t vm_size_t;
 #define PAGE_SIZE (1u << PAGE_SHIFT)
 #define PAGE_MASK (PAGE_SIZE - 1u)
 #define VM_WIMG_WCOMB 2u
+#define Z_WAITOK 0
 #define SCM_PAS_MEM_SETUP 0x0202u
 #define IPA_TZ_HDR_SLOTS 3u
 #define IPA_TZ_HDR_SLOT_SZ 0x10000u
@@ -89,6 +91,9 @@ struct mock_file {{
 }};
 static struct mock_file mock_files[8];
 static unsigned mock_file_count;
+static uint32_t mock_mdt_probe_size;
+static void *fat_buffer;
+static uint64_t fat_capacity;
 
 static uint64_t active_map_pa, max_map_sz, total_mapped_bytes;
 static size_t active_map_sz;
@@ -102,14 +107,16 @@ static bool ipa_ensure_tz_hdr_pages(void) {{
     }}
     return true;
 }}
-static int64_t pas_init_try(uint32_t pas, uint64_t hdr_pa, uint64_t *res1) {{
+static int64_t pas_init_try(uint32_t pas, uint64_t hdr_pa, uint64_t *res1, bool *terminal) {{
     (void)pas; (void)hdr_pa;
     pas_init_calls++;
     *res1 = 0;
+    *terminal = true;
     return 0;
 }}
 static int64_t annibale_tz_smc(uint64_t fn, uint64_t ai, uint64_t a0, uint64_t a1,
-    uint64_t a2, uint64_t a3, uint64_t *res1_out) {{
+    uint64_t a2, uint64_t a3, uint64_t *res1_out, bool *terminal) {{
+    if (terminal != NULL) *terminal = true;
     assert(fn == SCM_PAS_MEM_SETUP && ai == 3 && a3 == 0 && map_calls == 0);
     mock_setup.pas = a0;
     mock_setup.phys = a1;
@@ -145,21 +152,9 @@ static void ml_io_unmap(vm_offset_t va, vm_size_t sz) {{
     unmap_calls++;
 }}
 
-static uint8_t *annibale_read_fw_file(const char *name, uint64_t *sz, bool *need_free) {{
-    for (unsigned i = 0; i < mock_file_count; i++) {{
-        if (strcmp(mock_files[i].name, name) == 0) {{
-            uint8_t *cp = malloc(mock_files[i].size);
-            assert(cp != NULL);
-            memcpy(cp, mock_files[i].data, mock_files[i].size);
-            *sz = mock_files[i].size;
-            *need_free = true;
-            return cp;
-        }}
-    }}
-    return NULL;
-}}
-
 static uint8_t *annibale_read_fw_override(const char *name, uint64_t *sz, bool *need_free) {{
+    *sz = 0;
+    *need_free = false;
     for (unsigned i = 0; i < mock_file_count; i++) {{
         if (mock_files[i].is_override && strcmp(mock_files[i].name, name) == 0) {{
             uint8_t *cp = malloc(mock_files[i].size);
@@ -176,18 +171,39 @@ static uint8_t *annibale_read_fw_override(const char *name, uint64_t *sz, bool *
 static bool annibale_ufs_fat16_fw_read(const char *name, uint64_t *sz, volatile void *dst, uint64_t cap) {{
     for (unsigned i = 0; i < mock_file_count; i++) {{
         if (!mock_files[i].is_override && strcmp(mock_files[i].name, name) == 0) {{
-            assert(mock_files[i].size <= cap);
+            *sz = mock_files[i].size;
+            if (dst == NULL) {{
+                if (mock_mdt_probe_size != 0 && strcmp(name, "ipa_fws.mdt") == 0) {{
+                    *sz = mock_mdt_probe_size;
+                }}
+                return true;
+            }}
+            if (*sz > cap) {{
+                return false;
+            }}
             for (uint32_t j = 0; j < mock_files[i].size; j++) {{
                 ((volatile uint8_t *)dst)[j] = mock_files[i].data[j];
             }}
-            *sz = mock_files[i].size;
             return true;
         }}
     }}
     return false;
 }}
 
-static void kfree_data(void *p, uint64_t sz) {{ (void)sz; free(p); }}
+static void *kalloc_data(uint64_t size, int flags) {{
+    assert(fat_buffer == NULL && flags == Z_WAITOK);
+    fat_buffer = malloc(size);
+    fat_capacity = size;
+    return fat_buffer;
+}}
+
+static void kfree_data(void *p, uint64_t sz) {{
+    if (p == fat_buffer) {{
+        assert(sz == fat_capacity);
+        fat_buffer = NULL;
+    }}
+    free(p);
+}}
 
 {helpers_src}
 
@@ -255,7 +271,14 @@ static void test_k90_gsi_image(void) {{
     phs[3].memsz = sizeof(b03);
     build_elf(mdt, 52, phs, 5);
 
+    mock_files[0].is_override = false;
+    mock_mdt_probe_size = sizeof(mdt) - 1;
+    assert(!annibale_load_mdt_image("ipa_fws", pas, 0, phys, size, NULL));
+    assert(fat_buffer == NULL && pas_init_calls == 0 && map_calls == 0);
+
+    mock_mdt_probe_size = sizeof(mdt) + 1024;
     assert(annibale_load_mdt_image("ipa_fws", pas, 0, phys, size, &used_pas));
+    assert(fat_buffer == NULL);
     assert(used_pas == pas && pas_init_calls == 1 && mock_setup.calls == 1 && mock_setup.pas == pas);
     assert(mock_setup.phys == phys && mock_setup.size == 0x9000);
     assert(!map_open && map_calls == unmap_calls);

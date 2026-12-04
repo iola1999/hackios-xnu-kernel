@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+loader_fixture = Path(__file__).with_name("annibale-modem-loader.fixture.c").read_text()
 ANNIBALE = ROOT / "xnu/files/bsd/dev/annibale"
 
 ipa_src = (ANNIBALE / "annibale_ipa.c").read_text()
@@ -62,7 +63,7 @@ assert '"modemfirmware_a"' in (ANNIBALE / "annibale_ufs_rw.inc").read_text()
 assert '"modemfirmware_b"' in (ANNIBALE / "annibale_ufs_rw.inc").read_text()
 assign1_pos = boot_inc.index('annibale_tz_assign_mem(MPSS_DSM1_MEM_PHYS')
 assign2_pos = boot_inc.index('annibale_tz_assign_mem(MPSS_DSM2_MEM_PHYS')
-dtb_load_pos = boot_inc.index('annibale_load_mdt_image("modem_dtb"', assign1_pos)
+dtb_load_pos = boot_inc.index('modem_pas_stage("modem_dtb"', assign1_pos)
 assert assign1_pos < assign2_pos < dtb_load_pos
 assert 'MPSS_VMID_MSA, false, &dsm1_res1' in boot_inc
 assert 'MPSS_VMID_MSA, false, &dsm2_res1' in boot_inc
@@ -81,15 +82,17 @@ assert 'msm/modem/root_pd' in svc_inc and 'msm/modem/oem_pd' in svc_inc
 assert 'annibale_ufs_part_read(' in svc_inc and 'annibale_ufs_var_io' not in svc_inc
 
 # Extract production functions for ASan+UBSan execution:
-# - annibale_tz_smc -> mocked
+# - The SMC instruction is mocked. Keep production retries and results.
 # - dc civac / dmb / dsb -> no-ops on host
 ipa_fn_start = ipa_src.index("static int64_t\nannibale_tz_smc(")
 ipa_loader_slice = ipa_src[ipa_fn_start:]
+ipa_loader_slice, n_registers = re.subn(
+    r'register uint64_t (rx[0-7]) __asm__\("x[0-7]"\)', r'uint64_t \1', ipa_loader_slice,
+)
+assert n_registers == 8
 ipa_loader_slice, n_smc = re.subn(
-    r"static int64_t\nannibale_tz_smc\(.*?\n\}\n",
-    "static int64_t\nannibale_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, "
-    "uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *res1_out)\n"
-    "{ return host_tz_smc(fn, arginfo, a0, a1, a2, a3, res1_out); }\n",
+    r'__asm__ volatile\("smc #0".*?"memory"\);',
+    '(void)rx7;\n\t\trx0 = host_tz_smc(rx0 & 0xffffu, rx1, rx2, rx3, rx4, rx5, &rx1);',
     ipa_loader_slice, count=1, flags=re.S,
 )
 assert n_smc == 1
@@ -164,6 +167,12 @@ harness = modem_src[modem_src.index("#define QMI_WMS_EVENT_REPORT"):modem_src.in
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define os_atomic_load(p, order) __atomic_load_n(p, __ATOMIC_SEQ_CST)
+#define os_atomic_store(p, value, order) __atomic_store_n(p, value, __ATOMIC_SEQ_CST)
+#define os_atomic_xchg(p, value, order) __atomic_exchange_n(p, value, __ATOMIC_SEQ_CST)
+#define os_atomic_cmpxchg(p, old, new, order) ({{ __typeof__(*(p)) expected = (old); \
+    __atomic_compare_exchange_n(p, &expected, (new), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }})
 
 typedef uintptr_t vm_offset_t;
 typedef size_t vm_size_t;
@@ -293,6 +302,15 @@ static unsigned cacheclean_addr_count;
 static uint64_t last_setup_size, last_init_hdr_pas[16];
 static unsigned last_init_count;
 static bool reject_init_0x82;
+static uint32_t resume_init_pas, unknown_init_pas, reject_init_pas;
+static unsigned resume_count;
+static struct {{
+    uint64_t command;
+    uint32_t pas;
+    int64_t first, next;
+    unsigned calls;
+}} scm_script;
+static uint64_t mock_setup_error, mock_auth_error, mock_shutdown_error;
 static int64_t mock_assign_rc;
 static uint64_t mock_assign_res1;
 static struct {{
@@ -357,13 +375,23 @@ static bool annibale_ufs_fat16_fw_read(const char *name, uint64_t *size_out, vol
 
 static int64_t host_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *res1_out) {{
     if (res1_out) *res1_out = 0;
+    if (fn == 1) {{
+        assert(a0 == resume_init_pas);
+        resume_count++;
+        return 1;
+    }}
     if (fn == SCM_PAS_INIT_IMAGE) {{
         assert(a3 == 0);
         snprintf(smc_seq[smc_count++], 32, "INIT:%llu:%#llx", a0, arginfo);
         last_init_hdr_pas[last_init_count++] = a1;
-        if (reject_init_0x82 && arginfo == (2u | (2u << 6))) {{
+        if (fn == scm_script.command && a0 == scm_script.pas) {{
+            return scm_script.calls++ == 0 ? scm_script.first : scm_script.next;
+        }}
+        if (a0 == resume_init_pas) return 1;
+        if (a0 == unknown_init_pas) return 3;
+        if (a0 == reject_init_pas || (reject_init_0x82 && arginfo == (2u | (2u << 6)))) {{
             if (res1_out) *res1_out = 1;
-            return -22;
+            return -1;
         }}
         return 0;
     }}
@@ -372,16 +400,28 @@ static int64_t host_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t 
         snprintf(smc_seq[smc_count++], 32, "SETUP:%llu:%#llx", a0, a2);
         if (!carveout_mapped && map_calls == 0) mem_setup_before_map++;
         last_setup_size = a2;
+        if (fn == scm_script.command && a0 == scm_script.pas) {{
+            return scm_script.calls++ == 0 ? scm_script.first : scm_script.next;
+        }}
+        *res1_out = mock_setup_error;
         return 0;
     }}
     if (fn == SCM_PAS_AUTH_AND_RESET) {{
         assert(a3 == 0);
         snprintf(smc_seq[smc_count++], 32, "AUTH:%llu", a0);
+        if (fn == scm_script.command && a0 == scm_script.pas) {{
+            return scm_script.calls++ == 0 ? scm_script.first : scm_script.next;
+        }}
+        *res1_out = mock_auth_error;
         return 0;
     }}
     if (fn == SCM_PAS_SHUTDOWN) {{
         assert(arginfo == 1u && a1 == 0 && a2 == 0 && a3 == 0);
         snprintf(smc_seq[smc_count++], 32, "SHUTDOWN:%llu", a0);
+        if (fn == scm_script.command && a0 == scm_script.pas) {{
+            return scm_script.calls++ == 0 ? scm_script.first : scm_script.next;
+        }}
+        *res1_out = mock_shutdown_error;
         return 0;
     }}
     if (fn == SCM_MP_ASSIGN) {{
@@ -1081,161 +1121,7 @@ static void test_modem_qmi_services(void) {{
     lowdma_enabled = false;
 }}
 
-static size_t build_elf(uint8_t *out, uint16_t phnum, const struct ipa_elf32_phdr *phs) {{
-    memset(out, 0, 52 + phnum * 32);
-    memcpy(out, "\177ELF\1", 5);
-    out[44] = (uint8_t)(phnum & 0xff);
-    out[45] = (uint8_t)(phnum >> 8);
-    memcpy(out + 52, phs, phnum * 32);
-    return 52 + phnum * 32;
-}}
-
-int main(void) {{
-    /* 1. Relocatable modem (min_paddr = 0, span = 0x5000), arginfo 0x82 succeeds cleanly. */
-    static uint8_t mdt[512], b02[128], b03[256];
-    for (size_t i = 0; i < sizeof(b02); i++) b02[i] = (uint8_t)(0x10 + i);
-    for (size_t i = 0; i < sizeof(b03); i++) b03[i] = (uint8_t)(0x80 ^ i);
-    struct ipa_elf32_phdr phs_reloc[4] = {{
-        {{ .type = 6, .paddr = 0, .filesz = 0, .memsz = 0, .flags = 0 }},
-        {{ .type = 1, .paddr = 0, .filesz = 32, .memsz = 32, .flags = (2u << 24) }}, /* HASH skip */
-        {{ .type = 1, .paddr = 0x0, .filesz = sizeof(b02), .memsz = 0x1000, .flags = (1u << 27) }},
-        {{ .type = 1, .paddr = 0x2000, .filesz = sizeof(b03), .memsz = 0x2100, .flags = (1u << 27) }},
-    }};
-    size_t mdt_sz = build_elf(mdt, 4, phs_reloc);
-    mock_files.count = 3;
-    strcpy(mock_files.names[0], "modem.mdt"); mock_files.data[0] = mdt; mock_files.sizes[0] = mdt_sz;
-    strcpy(mock_files.names[1], "modem.b02"); mock_files.data[1] = b02; mock_files.sizes[1] = sizeof(b02);
-    strcpy(mock_files.names[2], "modem.b03"); mock_files.data[2] = b03; mock_files.sizes[2] = sizeof(b03);
-
-    reject_init_0x82 = false;
-    memset(mock_carveout, 0xaa, sizeof(mock_carveout));
-    uint32_t used_pas = 0;
-    assert(annibale_load_mdt_image("modem", 4, 0, 0x9b080000ULL, 0x10000ULL, &used_pas));
-    assert(used_pas == 4);
-    assert(mem_setup_before_map == 1 && map_calls >= 1 && map_calls == unmap_calls);
-    assert(last_setup_size == 0x10000ULL);
-    assert(cacheclean_calls >= 64); /* 64B dc civac across whole page */
-    assert(smc_count == 2);
-    assert(strcmp(smc_seq[0], "INIT:4:0x82") == 0);
-    assert(strcmp(smc_seq[1], "SETUP:4:0x10000") == 0);
-    assert(memcmp(mock_carveout + 0, b02, sizeof(b02)) == 0);
-    for (size_t z = sizeof(b02); z < 0x1000; z++) assert(mock_carveout[z] == 0);
-    assert(memcmp(mock_carveout + 0x2000, b03, sizeof(b03)) == 0);
-    for (size_t z = 0x2000 + sizeof(b03); z < 0x4100; z++) assert(mock_carveout[z] == 0);
-
-    /* 1b. When 0x82 fails, do NOT fall back to bogus 0x22; fail cleanly without mapping carveout. */
-    reject_init_0x82 = true;
-    smc_count = 0;
-    map_calls = 0;
-    assert(!annibale_load_mdt_image("modem", 4, 0, 0x9b080000ULL, 0x10000ULL, NULL));
-    assert(smc_count == 1 && strcmp(smc_seq[0], "INIT:4:0x82") == 0);
-    assert(map_calls == 0);
-    reject_init_0x82 = false;
-
-    /* 1c. With lowdma enabled, three distinct < 4 GiB slots (pas=38 slot 0, pas=4 slot 1, assign slot 2) with VM_WIMG_DEFAULT. */
-    for (unsigned s = 0; s < IPA_TZ_HDR_SLOTS; s++) {{ ipa_tz_hdr_va[s] = 0; ipa_tz_hdr_pa[s] = 0; }}
-    lowdma_enabled = true; lowdma_map_calls = 0; smc_count = 0; last_init_count = 0; map_calls = 0; unmap_calls = 0;
-    assert(annibale_load_mdt_image("modem", 38, 0, 0x9b080000ULL, 0x10000ULL, &used_pas) && used_pas == 38);
-    assert(lowdma_map_calls == 1 && lowdma_map_fl == VM_WIMG_DEFAULT);
-    assert(annibale_load_mdt_image("modem", 4, 0, 0x9b080000ULL, 0x10000ULL, &used_pas) && used_pas == 4);
-    assert(lowdma_map_calls == 1 && last_init_count == 2);
-    assert(last_init_hdr_pas[0] == 0xcf6fc000ULL && last_init_hdr_pas[1] == 0xcf70c000ULL && ipa_tz_hdr_pa[2] == 0xcf71c000ULL);
-    assert(smc_count == 4 && strcmp(smc_seq[0], "INIT:38:0x82") == 0 && strcmp(smc_seq[2], "INIT:4:0x82") == 0);
-    assert(memcmp(mock_lowdma + 0, mdt, mdt_sz) == 0 && memcmp(mock_lowdma + IPA_TZ_HDR_SLOT_SZ, mdt, mdt_sz) == 0);
-
-    /* 1d. annibale_tz_assign_mem uses slot 2 for BOTH exclusive (DSM 1&2, dst_sz=24) and shared (memshare/rmtfs, dst_sz=48). */
-    const uint64_t slot2_pa = 0xcf71c000ULL;
-    const uint8_t *slot2 = mock_lowdma + 2u * IPA_TZ_HDR_SLOT_SZ;
-    struct {{ uint64_t pa, sz; bool shared; }} regions[3] = {{
-        {{ 0x84a00000ULL, 0x04900000ULL, false }},
-        {{ 0x89300000ULL, 0x00a80000ULL, false }},
-        {{ 0x82800000ULL, 0x00400000ULL, true }},
-    }};
-    for (unsigned r = 0; r < 3; r++) {{
-        uint64_t res1 = 0xdeadbeefULL;
-        smc_count = 0; cacheclean_calls = 0; cacheclean_addr_count = 0; host_dsb_count = 0;
-        mock_assign_rc = 0; mock_assign_res1 = 0;
-        assert(annibale_tz_assign_mem(regions[r].pa, regions[r].sz, 15u, regions[r].shared, &res1) == 0 && res1 == 0);
-        assert(smc_count == 1 && strcmp(smc_seq[0], "ASSIGN:0x1117") == 0);
-        assert(last_assign_smc.fn == SCM_MP_ASSIGN && last_assign_smc.arginfo == 0x1117ULL);
-        assert(last_assign_smc.a0 == slot2_pa + 0x040ULL && last_assign_smc.a1 == 16ULL);
-        assert(last_assign_smc.a2 == slot2_pa + 0x000ULL && last_assign_smc.a3 == slot2_pa + 0x100ULL);
-        assert(last_assign_smc.cacheclean_before_smc == 8u && last_assign_smc.dsb_before_smc == 1u);
-        for (unsigned c = 0; c < 8u; c++) assert(cacheclean_addrs[c] == (uintptr_t)(slot2 + c * 64u));
-        uint32_t src_v = 0; struct tz_assign_mem mem_v; struct tz_assign_perm dst_v[2]; uint64_t ext_v[7];
-        memcpy(&src_v, slot2 + 0x000u, sizeof(src_v)); memcpy(&mem_v, slot2 + 0x040u, sizeof(mem_v));
-        memcpy(dst_v, slot2 + 0x080u, sizeof(dst_v)); memcpy(ext_v, slot2 + 0x100u, sizeof(ext_v));
-        assert(src_v == 3u && mem_v.addr == regions[r].pa && mem_v.size == regions[r].sz);
-        if (regions[r].shared) {{
-            assert(dst_v[0].vmid == 3u && dst_v[0].perm == 6u && !dst_v[0].ctx && !dst_v[0].ctx_size && !dst_v[0].pad);
-            assert(dst_v[1].vmid == 15u && dst_v[1].perm == 6u && !dst_v[1].ctx && !dst_v[1].ctx_size && !dst_v[1].pad);
-            assert(ext_v[0] == 4ULL && ext_v[1] == slot2_pa + 0x080ULL && ext_v[2] == 48ULL);
-        }} else {{
-            assert(dst_v[0].vmid == 15u && dst_v[0].perm == 6u && !dst_v[0].ctx && !dst_v[0].ctx_size && !dst_v[0].pad);
-            assert(!dst_v[1].vmid && !dst_v[1].perm && !dst_v[1].ctx && !dst_v[1].ctx_size && !dst_v[1].pad);
-            assert(ext_v[0] == 4ULL && ext_v[1] == slot2_pa + 0x080ULL && ext_v[2] == 24ULL);
-        }}
-        assert(!ext_v[3] && !ext_v[4] && !ext_v[5] && !ext_v[6]);
-        for (unsigned z = 0x138u; z < 0x200u; z++) assert(slot2[z] == 0);
-    }}
-    /* Slot 0 & slot 1 headers remain untouched after slot 2 assign calls. */
-    assert(memcmp(mock_lowdma + 0, mdt, mdt_sz) == 0);
-    assert(memcmp(mock_lowdma + IPA_TZ_HDR_SLOT_SZ, mdt, mdt_sz) == 0);
-    /* Error propagation & zero-size guard. */
-    {{
-        uint64_t res1 = 0;
-        mock_assign_rc = -2; mock_assign_res1 = 0x1234ULL;
-        assert(annibale_tz_assign_mem(0x84a00000ULL, 0x1000ULL, 15u, false, &res1) == -2);
-        assert(res1 == 0x1234ULL);
-        mock_assign_rc = 0; mock_assign_res1 = 0; res1 = 0x5555ULL;
-        assert(annibale_tz_assign_mem(0x84a00000ULL, 0ULL, 15u, false, &res1) == -1 && res1 == 0);
-        const uint32_t av[2] = {{ 0x16u, 0x25u }}, ap[2] = {{ 7u, 7u }}; struct tz_assign_perm dv[2]; uint64_t ev[7];
-        assert(annibale_tz_assign_mem_perms(0xcdc00000ULL, 0x00c00000ULL, av, ap, 2u, &res1) == 0 && res1 == 0);
-        memcpy(dv, slot2 + 0x080u, sizeof(dv)); memcpy(ev, slot2 + 0x100u, sizeof(ev));
-        assert(dv[0].vmid == 0x16u && dv[0].perm == 7u && dv[1].vmid == 0x25u && dv[1].perm == 7u && ev[2] == 48ULL);
-    }}
-    lowdma_enabled = false;
-
-    /* 2. Non-relocatable ELF with out-of-range paddr must fail cleanly without touching carveout. */
-    struct ipa_elf32_phdr phs_bad[2] = {{
-        {{ .type = 6, .paddr = 0, .filesz = 0, .memsz = 0, .flags = 0 }},
-        {{ .type = 1, .paddr = 0x10000000u, .filesz = 0, .memsz = 0x1000, .flags = 0 }},
-    }};
-    mock_files.sizes[0] = build_elf(mdt, 2, phs_bad);
-    map_calls = 0;
-    assert(!annibale_load_mdt_image("modem", 4, 0, 0x9b080000ULL, 0x10000ULL, NULL));
-    assert(map_calls == 0);
-
-    /* 3. modem=0 does NOT launch modem_worker_thread. */
-    annibale_modem_init();
-    assert(modem_inited && !worker_started && modem_no_wds_arg == 1);
-    assert(wds_data_wanted && wds_refresh == WDS_REFRESH_NONE);
-    modem_inited = false;
-    boot_manual = 1;
-    annibale_modem_init();
-    assert(modem_wds_manual_arg == 1 && wds_data_wanted && wds_refresh == WDS_REFRESH_NONE);
-    modem_inited = false;
-    boot_no_wds = 0;
-    annibale_modem_init();
-    assert(modem_wds_manual_arg == 1 && !wds_data_wanted && wds_refresh == WDS_REFRESH_UIM);
-
-    /* 4. SMEM 421 crash reason sanitizes any >=5-digit identifier runs while preserving short error codes. */
-    char sanitized[128];
-    const char *raw = "err_fatal file.c:412 imei=123456789012345 sub=987654 line=42";
-    modem_sanitize_crash_str(raw, (uint32_t)strlen(raw), sanitized, sizeof(sanitized));
-    assert(strcmp(sanitized, "err_fatal file.c:412 imei=*** sub=*** line=42") == 0);
-
-    /* 5. SMEM GLINK handshake, desc offsets, intents, reassembly & lock ordering. */
-    test_glink_mpss();
-
-    /* 6. APPS-side QMI servers (RMTFS 0x0e, MEMSHARE 0x34, SERVREG_LOCATOR 0x40) & QMI_LOC. */
-    test_modem_qmi_services();
-    modem_mpss_discovery_report(400, 0);
-    modem_mpss_discovery_report(800, 0);
-
-    printf("ok  test-annibale-modem-loader (relocatable ELF, PAS order, HYP_ASSIGN, modem=0 gate, SMEM 421, GLINK IPCRTR, RMTFS/MEMSHARE/SERVREG/LOC)\n");
-    return 0;
-}}
+{loader_fixture}
 '''
 
 with tempfile.TemporaryDirectory() as tmp:

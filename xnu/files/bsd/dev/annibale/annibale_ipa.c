@@ -497,7 +497,8 @@ struct ipa_elf32_phdr {
 };
 
 static int64_t
-annibale_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *res1_out)
+annibale_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+    uint64_t *res1_out, bool *terminal)
 {
 	uint64_t x0 = fn | SCM_SIP | SCM_64;
 	uint64_t x1 = arginfo, x2 = a0, x3 = a1, x4 = a2, x5 = a3, x6 = 0;
@@ -528,7 +529,14 @@ annibale_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_
 			delay_for_interval(1, NSEC_PER_MSEC);
 			continue;
 		}
-		if (rx0 == 2 || rx0 == 6 || (int64_t)rx0 == -6 || (int64_t)rx0 == -13) {
+		/* WAITQ_SLEEP needs a wake and resume. Tracked PAS calls retain ownership on unknown replies. */
+		bool retry_legacy = terminal == NULL &&
+		    (rx0 == 2 || rx0 == 6 || (int64_t)rx0 == -6 || (int64_t)rx0 == -13);
+		bool retry_busy = (int64_t)rx0 == -12 && ebusy_tries < 120u;
+		if (retry_legacy || retry_busy) {
+			if (retry_busy) {
+				ebusy_tries++;
+			}
 			x0 = fn | SCM_SIP | SCM_64;
 			x1 = arginfo;
 			x2 = a0;
@@ -536,28 +544,23 @@ annibale_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_
 			x4 = a2;
 			x5 = a3;
 			x6 = 0;
-			delay_for_interval(1, NSEC_PER_MSEC);
-			continue;
-		}
-		if ((int64_t)rx0 == -12 && ebusy_tries < 120u) {
-			ebusy_tries++;
-			x0 = fn | SCM_SIP | SCM_64;
-			x1 = arginfo;
-			x2 = a0;
-			x3 = a1;
-			x4 = a2;
-			x5 = a3;
-			x6 = 0;
-			delay_for_interval(30, NSEC_PER_MSEC);
+			delay_for_interval(retry_busy ? 30 : 1, NSEC_PER_MSEC);
 			continue;
 		}
 		if (res1_out != NULL) {
 			*res1_out = rx1;
 		}
+		if (terminal != NULL) {
+			/* Qualcomm SCM success and its documented terminal errors (-1 through -5). */
+			*terminal = (int64_t)rx0 <= 0 && (int64_t)rx0 >= -5;
+		}
 		return (int64_t)rx0;
 	}
 	if (res1_out != NULL) {
 		*res1_out = 0;
+	}
+	if (terminal != NULL) {
+		*terminal = false;
 	}
 	return -1;
 }
@@ -565,30 +568,21 @@ annibale_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_
 extern bool annibale_ufs_fat16_fw_read(const char *name, uint64_t *size_out, volatile void *dst_buf, uint64_t dst_cap);
 
 int64_t
-annibale_tz_pas_auth_reset(uint32_t pas_id)
-{
-	uint64_t res1 = 0;
-	int64_t rc = annibale_tz_smc(SCM_PAS_AUTH_AND_RESET, 1u, pas_id, 0, 0, 0, &res1);
-
-	return rc != 0 ? rc : (int64_t)res1;
-}
-
-int64_t
 annibale_tz_pas_is_supported(uint32_t pas_id, uint64_t *res1_out)
 {
-	return annibale_tz_smc(SCM_CALL(2, 7), 1u, pas_id, 0, 0, 0, res1_out);
+	return annibale_tz_smc(SCM_CALL(2, 7), 1u, pas_id, 0, 0, 0, res1_out, NULL);
 }
 
 int64_t
-annibale_tz_pas_auth_reset_detail(uint32_t pas_id, uint64_t *res1_out)
+annibale_tz_pas_auth_reset_detail(uint32_t pas_id, uint64_t *res1_out, bool *terminal)
 {
-	return annibale_tz_smc(SCM_PAS_AUTH_AND_RESET, 1u, pas_id, 0, 0, 0, res1_out);
+	return annibale_tz_smc(SCM_PAS_AUTH_AND_RESET, 1u, pas_id, 0, 0, 0, res1_out, terminal);
 }
 
 int64_t
-annibale_tz_pas_shutdown(uint32_t pas_id, uint64_t *res1_out)
+annibale_tz_pas_shutdown(uint32_t pas_id, uint64_t *res1_out, bool *terminal)
 {
-	return annibale_tz_smc(SCM_PAS_SHUTDOWN, 1u, pas_id, 0, 0, 0, res1_out);
+	return annibale_tz_smc(SCM_PAS_SHUTDOWN, 1u, pas_id, 0, 0, 0, res1_out, terminal);
 }
 
 static uint8_t *
@@ -643,23 +637,25 @@ annibale_read_fw_override(const char *name, uint64_t *size_out, bool *needs_free
 }
 
 static uint8_t *
-annibale_read_fw_file(const char *name, uint64_t *size_out, bool *needs_free_out)
+annibale_read_fw_file(const char *name, uint64_t *size_out, uint64_t *alloc_sz_out)
 {
-	uint8_t *buf = annibale_read_fw_override(name, size_out, needs_free_out);
-	uint64_t fat_sz = 0;
+	bool needs_free;
+	uint8_t *buf = annibale_read_fw_override(name, size_out, &needs_free);
+	uint64_t capacity = 0;
 
+	*alloc_sz_out = needs_free ? *size_out : 0;
 	if (buf != NULL) {
 		return buf;
 	}
-	if (annibale_ufs_fat16_fw_read(name, &fat_sz, NULL, 0) && fat_sz > 0 && fat_sz <= 0x400000ULL) {
-		buf = kalloc_data(fat_sz, Z_WAITOK);
+	if (annibale_ufs_fat16_fw_read(name, &capacity, NULL, 0) && capacity > 0 && capacity <= 0x400000ULL) {
+		buf = kalloc_data(capacity, Z_WAITOK);
 		if (buf != NULL) {
-			if (annibale_ufs_fat16_fw_read(name, &fat_sz, buf, fat_sz)) {
-				*size_out = fat_sz;
-				*needs_free_out = true;
+			/* The FAT read can fall back to another partition and report a different size. */
+			if (annibale_ufs_fat16_fw_read(name, size_out, buf, capacity)) {
+				*alloc_sz_out = capacity;
 				return buf;
 			}
-			kfree_data(buf, fat_sz);
+			kfree_data(buf, capacity);
 		}
 	}
 	return NULL;
@@ -794,9 +790,9 @@ ipa_carveout_read32(uint64_t phys, uint32_t *val_out)
 }
 
 static int64_t
-pas_init_try(uint32_t pas, uint64_t hdr_pa, uint64_t *res1)
+pas_init_try(uint32_t pas, uint64_t hdr_pa, uint64_t *res1, bool *terminal)
 {
-	return annibale_tz_smc(SCM_PAS_INIT_IMAGE, 2u | (2u << 6), pas, hdr_pa, 0, 0, res1);
+	return annibale_tz_smc(SCM_PAS_INIT_IMAGE, 2u | (2u << 6), pas, hdr_pa, 0, 0, res1, terminal);
 }
 
 bool
@@ -976,7 +972,7 @@ annibale_tz_assign_mem_perms(uint64_t region_pa, uint64_t region_sz,
 	}
 	__builtin_arm_dsb(0xf);
 
-	int64_t rc = annibale_tz_smc(SCM_MP_ASSIGN, SCM_MP_ASSIGN_ARGINFO, mem_pa, 16ULL, src_pa, ext_pa, res1_out);
+	int64_t rc = annibale_tz_smc(SCM_MP_ASSIGN, SCM_MP_ASSIGN_ARGINFO, mem_pa, 16ULL, src_pa, ext_pa, res1_out, NULL);
 	lck_mtx_unlock(&ipa_lock);
 	return rc;
 }
@@ -990,13 +986,14 @@ annibale_tz_assign_mem(uint64_t region_pa, uint64_t region_sz, uint32_t peer_vmi
 	return annibale_tz_assign_mem_perms(region_pa, region_sz, vmids, perms, shared ? 2u : 1u, res1_out);
 }
 
+/* INIT_IMAGE reports the accepted PAS ID, or UINT32_MAX if ownership is unconfirmed. */
 bool
 annibale_load_mdt_image(const char *prefix, uint32_t pas_id, uint32_t alt_pas_id,
-    uint64_t mem_phys, uint64_t region_size, uint32_t *used_pas_out)
+    uint64_t mem_phys, uint64_t region_size, uint32_t *initialized_pas_out)
 {
 	char mdt_name[32];
-	uint64_t mdt_sz = 0, res1 = 0, setup_size;
-	bool mdt_free = false, ok = false, reloc = false;
+	uint64_t mdt_sz = 0, mdt_alloc_sz, res1 = 0, setup_size;
+	bool ok = false, reloc = false, terminal;
 	bool ipa_gsi = pas_id == IPA_PAS_ID;
 	uint8_t *mdt_buf;
 	uint32_t phnum, lowest = ~0u, highest_off = 0, base_paddr, span, active_pas = pas_id;
@@ -1007,13 +1004,10 @@ annibale_load_mdt_image(const char *prefix, uint32_t pas_id, uint32_t alt_pas_id
 		return false;
 	}
 	snprintf(mdt_name, sizeof(mdt_name), "%s.mdt", prefix);
-	mdt_buf = annibale_read_fw_file(mdt_name, &mdt_sz, &mdt_free);
+	mdt_buf = annibale_read_fw_file(mdt_name, &mdt_sz, &mdt_alloc_sz);
 	if (mdt_buf == NULL || mdt_sz < 52 || mdt_sz > IPA_TZ_HDR_SLOT_SZ) {
 		printf("annibale-ipa: %s invalid mdt (buf=%p sz=%llu)\n", mdt_name, (const void *)mdt_buf, mdt_sz);
-		if (mdt_buf != NULL && mdt_free) {
-			kfree_data(mdt_buf, mdt_sz);
-		}
-		return false;
+		goto out;
 	}
 	phnum = mdt_buf[44] | ((uint32_t)mdt_buf[45] << 8);
 	if (memcmp(mdt_buf, "\177ELF\1", 5) != 0 || phnum < 2 || phnum > 128 || 52 + phnum * 32 > mdt_sz) {
@@ -1084,24 +1078,32 @@ annibale_load_mdt_image(const char *prefix, uint32_t pas_id, uint32_t alt_pas_id
 
 	uint32_t hdr0 = 0;
 	memcpy(&hdr0, mdt_buf, sizeof(hdr0));
-	rc = pas_init_try(active_pas, hdr_pa, &res1);
-	if ((rc != 0 || res1 != 0) && alt_pas_id != 0) {
+	rc = pas_init_try(active_pas, hdr_pa, &res1, &terminal);
+	if (terminal && (rc != 0 || res1 != 0) && alt_pas_id != 0) {
 		printf("annibale-ipa: PAS_INIT_IMAGE(%s, pas=%u) returned %lld (%#llx)/%#llx hdr_pa=%#llx mdt_sz=%llu hdr0=%#x; retrying alt pas=%u\n",
 		    prefix, active_pas, rc, (uint64_t)rc, res1, hdr_pa, mdt_sz, hdr0, alt_pas_id);
 		active_pas = alt_pas_id;
-		rc = pas_init_try(active_pas, hdr_pa, &res1);
+		rc = pas_init_try(active_pas, hdr_pa, &res1, &terminal);
+	}
+	if (initialized_pas_out != NULL && !terminal) {
+		*initialized_pas_out = UINT32_MAX;
 	}
 	if (rc != 0 || res1 != 0) {
 		printf("annibale-ipa: PAS_INIT_IMAGE(%s, pas=%u) returned %lld (%#llx)/%#llx hdr_pa=%#llx mdt_sz=%llu hdr0=%#x\n",
 		    prefix, active_pas, rc, (uint64_t)rc, res1, hdr_pa, mdt_sz, hdr0);
 		goto out;
 	}
+	if (initialized_pas_out != NULL) {
+		*initialized_pas_out = active_pas;
+	}
 	printf("annibale-ipa: PAS_INIT_IMAGE(%s, pas=%u) ok hdr_pa=%#llx mdt_sz=%llu\n",
 	    prefix, active_pas, hdr_pa, mdt_sz);
-	/* The GSI firmware relocation length is the 4 KiB-rounded ELF span. */
 	setup_size = ipa_gsi ? span : region_size;
-	rc = annibale_tz_smc(SCM_PAS_MEM_SETUP, 3u, active_pas, mem_phys, setup_size, 0, &res1);
+	rc = annibale_tz_smc(SCM_PAS_MEM_SETUP, 3u, active_pas, mem_phys, setup_size, 0, &res1, ipa_gsi ? NULL : &terminal);
 	if (rc != 0 || res1 != 0) {
+		if (initialized_pas_out != NULL && !terminal) {
+			*initialized_pas_out = UINT32_MAX;
+		}
 		printf("annibale-ipa: PAS_MEM_SETUP(%s, pas=%u) returned %lld (%#llx)/%#llx\n",
 		    prefix, active_pas, rc, (uint64_t)rc, res1);
 		goto out;
@@ -1187,13 +1189,10 @@ annibale_load_mdt_image(const char *prefix, uint32_t pas_id, uint32_t alt_pas_id
 	}
 	printf("annibale-ipa: staged %s phys=%#llx span=%#x highest=%#x w0=%#x wlast=%#x\n",
 	    prefix, mem_phys, span, highest_off, w0, wlast);
-	if (used_pas_out != NULL) {
-		*used_pas_out = active_pas;
-	}
 	ok = true;
 out:
-	if (mdt_buf != NULL && mdt_free) {
-		kfree_data(mdt_buf, mdt_sz);
+	if (mdt_alloc_sz != 0) {
+		kfree_data(mdt_buf, mdt_alloc_sz);
 	}
 	return ok;
 }

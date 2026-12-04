@@ -30,7 +30,7 @@ bringup = between(boot_inc, "static void\nmodem_bringup_sequence(", "static void
 assert "uint32_t proxies = mpss_take_proxy_votes();" in bringup
 assert 'annibale_rpmh_arc_vote(' not in bringup and 'annibale_rpmh_bcm_vote(' not in bringup
 assert bringup.index("if (!mpss_dsm_assigned) {") < bringup.index("annibale_tz_assign_mem(MPSS_DSM1_MEM_PHYS")
-assert bringup.index("smp2p_mpss_read_slave(&smp2p_prev, NULL);") < bringup.index("annibale_tz_pas_auth_reset_detail(fw_pas")
+assert bringup.index("smp2p_mpss_read_slave(&smp2p_prev, NULL);") < bringup.index("modem_pas_auth(fw_pas")
 assert "uint32_t rose = val & ~smp2p_prev;" in bringup and "(rose & SMP2P_MPSS_READY) != 0" in bringup
 assert "mpss_crashed = true;" in bringup and "mpss_running = true;" in bringup
 
@@ -55,6 +55,11 @@ harness = rf'''
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+
+#define os_atomic_load(p, order) __atomic_load_n(p, __ATOMIC_SEQ_CST)
+#define os_atomic_store(p, value, order) __atomic_store_n(p, value, __ATOMIC_SEQ_CST)
+#define os_atomic_cmpxchg(p, old, new, order) ({{ __typeof__(*(p)) expected = (old); \
+    __atomic_compare_exchange_n(p, &expected, (new), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }})
 
 typedef uintptr_t vm_offset_t;
 #define SMEM_HOST_MPSS                  1u
@@ -206,8 +211,11 @@ static void annibale_qrtr_attach_node(uint32_t node, int (*send)(const void *, u
     ev("attach %u %s", node, send == NULL ? "none" : "send");
 }}
 static unsigned pas_fail_left;
-static int64_t annibale_tz_pas_shutdown(uint32_t pas, uint64_t *res1) {{
+static bool pas_pending;
+static int64_t annibale_tz_pas_shutdown(uint32_t pas, uint64_t *res1, bool *terminal) {{
     ev("PAS_SHUTDOWN %u", pas);
+    *terminal = !pas_pending;
+    if (pas_pending) {{ *res1 = 0; return 2; }}
     if (pas == MPSS_FW_PAS_ID && pas_fail_left != 0) {{ pas_fail_left--; *res1 = 0; return -22; }}
     *res1 = 0;
     return 0;
@@ -241,6 +249,7 @@ static void set_theirs(uint32_t features, uint32_t flags, uint32_t val) {{
 }}
 
 static void running_state(void) {{
+    modem_pas_metadata = MODEM_PAS_IDLE;
     mpss_pas_fw_authed = mpss_pas_dtb_authed = true;
     mpss_running = true;
     mpss_crashed = mpss_offline = mpss_stopping = false;
@@ -396,6 +405,18 @@ int main(void) {{
     for (unsigned i = 0; i < n_events; i++) sleeps += strcmp(events[i], "sleep 100") == 0;
     assert(sleeps == 49);
     pas_fail_left = 0;
+
+    running_state();
+    pas_pending = true;
+    mpss_crashed = true;
+    modem_ssr_tick(&sv);
+    unsigned shutdown_calls = 0;
+    for (unsigned i = 0; i < n_events; i++) shutdown_calls += strcmp(events[i], "PAS_SHUTDOWN 4") == 0;
+    assert(shutdown_calls == 1 && find_ev("PAS_SHUTDOWN 38") < 0 && find_ev("bringup") < 0);
+    assert(find_ev("aoss off") < 0 && mpss_pas_fw_authed && mpss_pas_dtb_authed);
+    assert(mpss_offline && modem_pas_metadata == MODEM_PAS_HELD);
+    pas_pending = false;
+
     running_state();
     mpss_stopping = true;
     mpss_crashed = true;

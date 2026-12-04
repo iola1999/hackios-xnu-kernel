@@ -16,6 +16,7 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <miscfs/devfs/devfs.h>
+#include <os/atomic.h>
 #include <pexpert/pexpert.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
@@ -66,10 +67,8 @@ extern void annibale_ipa_configure_v4(uint32_t ipv4_addr, uint32_t ipv4_gw, uint
     uint32_t dns1, uint32_t dns2, uint32_t mtu);
 extern bool annibale_fw_exists(const char *name);
 extern bool annibale_load_mdt_image(const char *prefix, uint32_t pas_id, uint32_t alt_pas_id,
-    uint64_t mem_phys, uint64_t region_size, uint32_t *used_pas_out);
-extern int64_t annibale_tz_pas_auth_reset(uint32_t pas_id);
+    uint64_t mem_phys, uint64_t region_size, uint32_t *initialized_pas_out);
 extern int64_t annibale_tz_pas_is_supported(uint32_t pas_id, uint64_t *res1_out);
-extern int64_t annibale_tz_pas_auth_reset_detail(uint32_t pas_id, uint64_t *res1_out);
 extern int64_t annibale_tz_assign_mem(uint64_t region_pa, uint64_t region_sz,
     uint32_t peer_vmid, bool shared, uint64_t *res1_out);
 extern bool annibale_aoss_send_msg(const char *msg);
@@ -854,7 +853,8 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		break;
 	}
 	case SLOT_VOICE:
-		if (qmi_slots[SLOT_VOICE].online && from_node == qmi_slots[SLOT_VOICE].node && from_port == qmi_slots[SLOT_VOICE].port) {
+		if (qmi_slots[SLOT_VOICE].online && from_node == qmi_slots[SLOT_VOICE].node &&
+		    from_port == qmi_slots[SLOT_VOICE].port && (size_t)7 + tlv_len == size) {
 			modem_voice_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &modem_status.call_state);
 		}
 		break;

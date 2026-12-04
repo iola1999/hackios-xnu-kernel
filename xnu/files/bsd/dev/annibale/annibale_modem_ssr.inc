@@ -88,7 +88,7 @@ modem_ssr_handle_crash(void)
 	uint64_t fw_res1 = 0, dtb_res1 = 0;
 	unsigned fw_tries = 0;
 	uint32_t lock_owner = 0, glink_rx, glink_tx;
-	bool was_running = mpss_running, restart, load_state_off, votes_dropped;
+	bool was_running = mpss_running, restart, load_state_off = false, votes_dropped = false;
 	const char *outcome;
 
 	mpss_crashed = false;
@@ -111,33 +111,42 @@ modem_ssr_handle_crash(void)
 
 	/* qcom_pas_stop(): a crashed MPSS gets no stop request (qcom_q6v5_request_stop() returns when it is not running);
 	 * PAS_SHUTDOWN of the image is retried while TrustZone may still be decrypting it. */
-	while (mpss_pas_fw_authed) {
+	bool claimed = modem_pas_claim();
+	bool terminal = claimed;
+	while (terminal && mpss_pas_fw_authed) {
 		fw_res1 = 0;
-		fw_rc = annibale_tz_pas_shutdown(MPSS_FW_PAS_ID, &fw_res1);
-		mpss_pas_fw_authed = (fw_rc != 0 || fw_res1 != 0);
-		if (++fw_tries == MPSS_PAS_SHUTDOWN_TRIES || !mpss_pas_fw_authed) {
+		fw_rc = annibale_tz_pas_shutdown(MPSS_FW_PAS_ID, &fw_res1, &terminal);
+		mpss_pas_fw_authed = (!terminal || fw_rc != 0 || fw_res1 != 0);
+		if (++fw_tries == MPSS_PAS_SHUTDOWN_TRIES || !terminal || !mpss_pas_fw_authed) {
 			break;
 		}
 		modem_sleep_ms(MPSS_PAS_SHUTDOWN_RETRY_MS);
 	}
-	if (mpss_pas_dtb_authed) {
-		dtb_rc = annibale_tz_pas_shutdown(MPSS_DTB_PAS_ID, &dtb_res1);
-		mpss_pas_dtb_authed = (dtb_rc != 0 || dtb_res1 != 0);
+	if (terminal && mpss_pas_dtb_authed) {
+		dtb_rc = annibale_tz_pas_shutdown(MPSS_DTB_PAS_ID, &dtb_res1, &terminal);
+		mpss_pas_dtb_authed = (!terminal || dtb_rc != 0 || dtb_res1 != 0);
 	}
 	/* qcom_q6v5_unprepare(): load state off, and the proxy votes if handover never came. */
-	load_state_off = annibale_aoss_send_msg("{class: image, res: load_state, name: modem, val: off}");
-	votes_dropped = mpss_drop_proxy_votes();
+	if (terminal) {
+		load_state_off = annibale_aoss_send_msg("{class: image, res: load_state, name: modem, val: off}");
+		votes_dropped = mpss_drop_proxy_votes();
+	}
 	/* qcom_smem_bust_hwspin_lock_by_host(): the SMEM lock (TCSR mutex 3) is freed if the crashed MPSS held it. */
-	if (tcsr_lock_base != 0) {
+	if (terminal && tcsr_lock_base != 0) {
 		lock_owner = *(volatile uint32_t *)tcsr_lock_base;
 		if (lock_owner == MPSS_SMEM_HWLOCK_OWNER) {
 			mmio_wr(tcsr_lock_base, 0u);
 		}
 	}
+	if (claimed) {
+		modem_pas_finish(terminal);
+	}
 
 	/* rproc_crash_handler_work() recovers a processor that was running; a failed start is not retried. */
 	restart = false;
-	if (!was_running) {
+	if (!terminal) {
+		outcome = "left off: PAS transaction not settled";
+	} else if (!was_running) {
 		outcome = "left off: it had not reached READY";
 	} else if (mpss_pas_fw_authed || mpss_pas_dtb_authed) {
 		outcome = "left off: PAS_SHUTDOWN failed";
@@ -161,8 +170,10 @@ modem_ssr_handle_crash(void)
 	modem_bringup_sequence();
 	if (!mpss_pas_fw_authed) {
 		/* qcom_pas_start() unwinding: the votes of the failed start go back. */
-		(void)annibale_aoss_send_msg("{class: image, res: load_state, name: modem, val: off}");
-		(void)mpss_drop_proxy_votes();
+		if (os_atomic_load(&modem_pas_metadata, seq_cst) == MODEM_PAS_IDLE) {
+			(void)annibale_aoss_send_msg("{class: image, res: load_state, name: modem, val: off}");
+			(void)mpss_drop_proxy_votes();
+		}
 		mpss_offline = true;
 		printf("annibale-modem: MPSS restart %u did not start the image; left off\n", mpss_restart_count);
 	}
