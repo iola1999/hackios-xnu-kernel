@@ -822,13 +822,11 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		break;
 	case SLOT_WDS: {
 		if (!qmi_slots[SLOT_WDS].online || from_node != qmi_slots[SLOT_WDS].node ||
-		    from_port != qmi_slots[SLOT_WDS].port) {
+		    from_port != qmi_slots[SLOT_WDS].port || (size_t)7 + tlv_len != size) {
 			break;
 		}
-		if ((size_t)7 + tlv_len == size) {
-			modem_wds_diag_receive(qmi_flags, txn_id, msg_id, tlvs, tlv_len);
-		}
-		uint16_t reply = modem_wds_receive(qmi_flags, txn_id, msg_id, tlvs, tlv_len, (size_t)7 + tlv_len == size);
+		modem_wds_diag_receive(qmi_flags, txn_id, msg_id, tlvs, tlv_len);
+		uint16_t reply = modem_wds_receive(qmi_flags, txn_id, msg_id, tlvs, tlv_len);
 		if (reply != 0) {
 			uint32_t ip = 0, gw = 0, mask = 0, d1 = 0, d2 = 0, mtu = 1500;
 			bool stopped = reply == QMI_WDS_STOP_NET_IF;
@@ -1094,7 +1092,7 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 
 		modem_worker_glink_tick(tick, &smp2p_seen, &smp2p_last_val, &smp2p_last_flags,
 		    &newly_open, &retry_hello, &is_open, &rcid_snap, &intent_snap);
-		modem_ssr_tick();
+		modem_ssr_tick(&smp2p_last_val);
 
 		if (newly_open) {
 			lck_mtx_lock(&modem_lock);

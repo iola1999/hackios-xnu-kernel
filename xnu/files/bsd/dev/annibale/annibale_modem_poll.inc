@@ -78,11 +78,11 @@ modem_uim_apply_status(enum modem_uim_rx_result result)
 }
 
 static void
-modem_wds_log_start_failure(uint16_t txn, const uint8_t *tlvs, uint16_t len, bool complete)
+modem_wds_log_start_failure(uint16_t txn, const uint8_t *tlvs, uint16_t len)
 {
 	int call_end = -1, verbose_type = -1, verbose_reason = 0;
 	bool have_result = false;
-	while (complete && len >= 3u) {
+	while (len >= 3u) {
 		uint8_t tag = tlvs[0];
 		uint16_t size = tlvs[1] | ((uint16_t)tlvs[2] << 8);
 		const uint8_t *value = tlvs + 3;
@@ -124,8 +124,7 @@ modem_wds_log_start_failure(uint16_t txn, const uint8_t *tlvs, uint16_t len, boo
 }
 
 static uint16_t
-modem_wds_receive(uint8_t flags, uint16_t txn, uint16_t message, const uint8_t *tlvs, uint16_t size,
-    bool complete)
+modem_wds_receive(uint8_t flags, uint16_t txn, uint16_t message, const uint8_t *tlvs, uint16_t size)
 {
 	uint16_t result, error;
 	uint32_t handle = 0;
@@ -154,7 +153,7 @@ modem_wds_receive(uint8_t flags, uint16_t txn, uint16_t message, const uint8_t *
 	} else if (result != 0) {
 		printf("annibale-modem: WDS response error msg=%#x txn=%u error=%u\n", message, txn, error);
 		if (message == QMI_WDS_START_NET_IF) {
-			modem_wds_log_start_failure(txn, tlvs, size, complete);
+			modem_wds_log_start_failure(txn, tlvs, size);
 		}
 	}
 	if (result != 0) {

@@ -170,7 +170,7 @@ modem_ssr_handle_crash(void)
 
 /* Each worker tick: handover once MPSS is up, and the crash handler when err-fatal has risen. */
 static void
-modem_ssr_tick(void)
+modem_ssr_tick(uint32_t *smp2p_last_val)
 {
 	uint32_t val = 0;
 
@@ -188,6 +188,10 @@ modem_ssr_tick(void)
 	}
 	if (mpss_crashed) {
 		modem_ssr_handle_crash();
+		if (mpss_running && !mpss_crashed) {
+			/* Bringup saw READY with FATAL clear between worker samples. */
+			*smp2p_last_val &= ~SMP2P_MPSS_FATAL;
+		}
 	}
 }
 

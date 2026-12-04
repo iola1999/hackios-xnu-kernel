@@ -209,10 +209,18 @@ static void check_endpoint(void)
         unsigned previous = ipa_count;
         modem_wds_poll();
         assert(sent_count != 0 && sent[sent_count - 1] == QMI_WDS_START_NET_IF);
-        receive_wds(0, first, wds_pending_txn, QMI_WDS_START_NET_IF, start_ok, sizeof(start_ok));
+        uint16_t start_txn = wds_pending_txn;
+        uint64_t deadline = wds_pending_deadline;
+        receive_wds_frame(0, first, 2, start_txn, QMI_WDS_START_NET_IF, start_ok, sizeof(start_ok), true);
+        assert(wds_pending_txn == start_txn && wds_pending_deadline == deadline && !wds_pkt_handle);
+        receive_wds(0, first, start_txn, QMI_WDS_START_NET_IF, start_ok, sizeof(start_ok));
         modem_wds_poll();
         assert(sent[sent_count - 1] == QMI_WDS_GET_RUNTIME_SETTINGS);
-        receive_wds(0, first, wds_pending_txn, QMI_WDS_GET_RUNTIME_SETTINGS, settings, sizeof(settings));
+        uint16_t settings_txn = wds_pending_txn;
+        deadline = wds_pending_deadline;
+        receive_wds_frame(0, first, 2, settings_txn, QMI_WDS_GET_RUNTIME_SETTINGS, settings, sizeof(settings), true);
+        assert(wds_pending_txn == settings_txn && wds_pending_deadline == deadline && ipa_count == previous);
+        receive_wds(0, first, settings_txn, QMI_WDS_GET_RUNTIME_SETTINGS, settings, sizeof(settings));
         assert(ipa_count == previous + 1 && ipa_ip == 0xc0000208 && wds_pkt_handle == 42);
         modem_qmi_server_cb(ctx, true, 1, 1, 1, QRTR_NODE_MPSS, first);
         assert(ipa_count == previous + 1 && wds_pkt_handle == 42);
@@ -550,7 +558,10 @@ static void check_stop_log(void)
     receive_wds(0, 8, 1, QMI_WDS_STOP_NET_IF, success, sizeof(success));
     receive_wds(0, 7, 2, QMI_WDS_STOP_NET_IF, success, sizeof(success));
     assert(wds_pending_txn == 1 && wds_pkt_handle == 42);
-    now = wds_pending_deadline;
+    uint64_t deadline = wds_pending_deadline;
+    receive_wds_frame(0, 7, 2, 1, QMI_WDS_STOP_NET_IF, success, sizeof(success), true);
+    assert(wds_pending_txn == 1 && wds_pending_deadline == deadline && wds_pkt_handle == 42 && !ipa_count);
+    now = deadline;
     modem_wds_poll();
     receive_wds(0, 7, 1, QMI_WDS_STOP_NET_IF, success, sizeof(success));
     receive_wds(0, 7, 1, QMI_WDS_STOP_NET_IF, success, sizeof(success));
@@ -911,6 +922,7 @@ static void check_start_reasons(void)
     receive_wds(0,96,5,QMI_WDS_START_NET_IF,reasons,sizeof(reasons)-1);
     wds_pending_txn = 6;
     receive_wds_frame(0,96,2,6,QMI_WDS_START_NET_IF,reasons,sizeof(reasons),true);
+    assert(wds_pending_txn == 6 && !wds_pkt_handle);
     wds_pending_txn = 7;
     receive_wds(0,96,7,QMI_WDS_START_NET_IF,bad_result,sizeof(bad_result));
     assert(!sent_count && !wds_pkt_handle && !ipa_count && !wds_pending_txn);
@@ -967,20 +979,20 @@ int main(int argc, char **argv)
     modem_qmi_poll_services();
     assert(sent_count == 1 && sent[0] == QMI_WDS_START_NET_IF);
     assert(wds_pending_txn == 1 && wds_pkt_handle == 0);
-    modem_wds_receive(0x04, 1, QMI_WDS_START_NET_IF, start_success, sizeof(start_success), true);
-    modem_wds_receive(0x02, 2, QMI_WDS_START_NET_IF, start_success, sizeof(start_success), true);
-    modem_wds_receive(0x02, 1, QMI_WDS_START_NET_IF, settings_success, sizeof(settings_success), true);
-    assert(!modem_wds_receive(0x02, 1, QMI_WDS_GET_RUNTIME_SETTINGS, settings_success, sizeof(settings_success), true));
+    modem_wds_receive(0x04, 1, QMI_WDS_START_NET_IF, start_success, sizeof(start_success));
+    modem_wds_receive(0x02, 2, QMI_WDS_START_NET_IF, start_success, sizeof(start_success));
+    modem_wds_receive(0x02, 1, QMI_WDS_START_NET_IF, settings_success, sizeof(settings_success));
+    assert(!modem_wds_receive(0x02, 1, QMI_WDS_GET_RUNTIME_SETTINGS, settings_success, sizeof(settings_success)));
     qmi_slots[SLOT_WDS].queried = false;
     modem_qmi_poll_services();
     assert(sent_count == 1 && wds_pending_txn == 1 && wds_pkt_handle == 0);
 
-    modem_wds_receive(0x02, 1, QMI_WDS_START_NET_IF, start_failure, sizeof(start_failure), true);
+    modem_wds_receive(0x02, 1, QMI_WDS_START_NET_IF, start_failure, sizeof(start_failure));
     assert(wds_pending_txn == 0 && wds_pkt_handle == 0);
     modem_qmi_poll_services();
     assert(sent_count == 2 && sent[1] == QMI_WDS_START_NET_IF);
 
-    modem_wds_receive(0x02, 2, QMI_WDS_START_NET_IF, start_success, sizeof(start_success), true);
+    modem_wds_receive(0x02, 2, QMI_WDS_START_NET_IF, start_success, sizeof(start_success));
     assert(wds_pkt_handle == 42 && wds_pending_txn == 0);
     modem_qmi_poll_services();
     assert(sent_count == 3 && sent[2] == QMI_WDS_GET_RUNTIME_SETTINGS && wds_pending_txn == 3);
@@ -992,10 +1004,10 @@ int main(int argc, char **argv)
     qmi_slots[SLOT_WDS].queried = false;
     modem_qmi_poll_services();
     assert(sent_count == 4 && sent[3] == QMI_WDS_GET_RUNTIME_SETTINGS);
-    assert(!modem_wds_receive(0x02, 3, QMI_WDS_GET_RUNTIME_SETTINGS, settings_success, sizeof(settings_success), true));
-    assert(modem_wds_receive(0x02, 4, QMI_WDS_GET_RUNTIME_SETTINGS, settings_success, sizeof(settings_success), true) ==
+    assert(!modem_wds_receive(0x02, 3, QMI_WDS_GET_RUNTIME_SETTINGS, settings_success, sizeof(settings_success)));
+    assert(modem_wds_receive(0x02, 4, QMI_WDS_GET_RUNTIME_SETTINGS, settings_success, sizeof(settings_success)) ==
            QMI_WDS_GET_RUNTIME_SETTINGS);
-    assert(!modem_wds_receive(0x02, 4, QMI_WDS_GET_RUNTIME_SETTINGS, settings_success, sizeof(settings_success), true));
+    assert(!modem_wds_receive(0x02, 4, QMI_WDS_GET_RUNTIME_SETTINGS, settings_success, sizeof(settings_success)));
 
     wds_data_wanted = false;
     qmi_slots[SLOT_WDS].queried = false;
@@ -1008,7 +1020,7 @@ int main(int argc, char **argv)
     qmi_slots[SLOT_WDS].queried = false;
     modem_qmi_poll_services();
     assert(sent_count == 5);
-    assert(modem_wds_receive(0x02, 5, QMI_WDS_STOP_NET_IF, settings_success, sizeof(settings_success), true) ==
+    assert(modem_wds_receive(0x02, 5, QMI_WDS_STOP_NET_IF, settings_success, sizeof(settings_success)) ==
            QMI_WDS_STOP_NET_IF);
     assert(wds_pkt_handle == 0);
 
@@ -1021,10 +1033,10 @@ int main(int argc, char **argv)
     modem_qmi_poll_services();
     assert(wds_pending_txn == 6 && sent_count == 6);
     wds_data_wanted = false;
-    modem_wds_receive(0x02, 6, QMI_WDS_START_NET_IF, start_success, sizeof(start_success), true);
+    modem_wds_receive(0x02, 6, QMI_WDS_START_NET_IF, start_success, sizeof(start_success));
     modem_qmi_poll_services();
     assert(sent_count == 7 && sent[6] == QMI_WDS_STOP_NET_IF && wds_pkt_handle == 42);
-    assert(modem_wds_receive(0x02, 7, QMI_WDS_STOP_NET_IF, settings_success, sizeof(settings_success), true) ==
+    assert(modem_wds_receive(0x02, 7, QMI_WDS_STOP_NET_IF, settings_success, sizeof(settings_success)) ==
            QMI_WDS_STOP_NET_IF && wds_pkt_handle == 0);
 
     modem_bb_arg = 1;
@@ -1081,7 +1093,7 @@ with tempfile.TemporaryDirectory() as directory:
     expected = [
         "absent verbose=absent", "4660 verbose=6/-2", "malformed verbose=absent",
         "absent verbose=malformed", "malformed verbose=malformed",
-        "malformed verbose=malformed", "malformed verbose=malformed",
+        "malformed verbose=malformed",
     ]
     actual = [line.split("call_end=", 1)[1] for line in reasons.splitlines() if "WDS Start reason" in line]
     assert actual == expected, actual

@@ -885,7 +885,7 @@ modem_bringup_sequence(void)
 					modem_log_crash_reason();
 					break;
 				}
-				if ((rose & SMP2P_MPSS_READY) != 0) {
+				if ((rose & SMP2P_MPSS_READY) != 0 && (val & SMP2P_MPSS_FATAL) == 0) {
 					mpss_ready = true;
 					mpss_running = true;
 					printf("annibale-modem: MPSS SMP2P slave-kernel READY in %u ms\n", ms);

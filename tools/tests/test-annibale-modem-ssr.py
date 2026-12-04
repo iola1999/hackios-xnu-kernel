@@ -25,7 +25,7 @@ assert modem_src.index('#include "annibale_modem_svc.inc"') < modem_src.index('#
 assert 'static bool mpss_dsm_assigned;' in modem_src
 assert modem_src.index('#include "annibale_modem_proxy.inc"') < modem_src.index('#include "annibale_modem_boot.inc"')
 loop = between(modem_src, "modem_worker_thread(__unused void *arg", "/* ---- /dev/annibale-modem character device")
-assert loop.index("modem_worker_glink_tick(") < loop.index("modem_ssr_tick();")
+assert loop.index("modem_worker_glink_tick(") < loop.index("modem_ssr_tick(&smp2p_last_val);")
 bringup = between(boot_inc, "static void\nmodem_bringup_sequence(", "static void mpss_glink_poll_rx(void);")
 assert "uint32_t proxies = mpss_take_proxy_votes();" in bringup
 assert 'annibale_rpmh_arc_vote(' not in bringup and 'annibale_rpmh_bcm_vote(' not in bringup
@@ -304,19 +304,19 @@ int main(void) {{
     for (unsigned i = 0; i < 5; i++) assert(strcmp(events[i], taken[i]) == 0);
     running_state();
     set_theirs(SMP2P_SSR_ACK, 0u, 0x2u);
-    modem_ssr_tick();
+    modem_ssr_tick(&sv);
     assert(n_events == 0 && mpss_proxy_held == ALL_PROXIES);
     mpss_running = false;
     set_theirs(SMP2P_SSR_ACK, 0u, 0x6u);
-    modem_ssr_tick();
+    modem_ssr_tick(&sv);
     assert(n_events == 0);
     mpss_running = true;
-    modem_ssr_tick();
+    modem_ssr_tick(&sv);
     const char *dropped[] = {{ "arc cx.lvl 0", "arc mss.lvl 0", "bcm CE0 0 0", "bcm SH0 0 0 keepalive", "bcm MC0 0 0 keepalive" }};
     assert(n_events == 5);
     for (unsigned i = 0; i < 5; i++) assert(strcmp(events[i], dropped[i]) == 0);
     assert(mpss_proxy_held == 0 && strstr(last_log, "handover, proxy votes dropped: cx.lvl=1 mss.lvl=1 CE0=1 SH0=1 MC0=1"));
-    modem_ssr_tick();
+    modem_ssr_tick(&sv);
     assert(n_events == 5);
 
     /* 4. Crash of a running MPSS: Linux rproc_stop order, then a restart. */
@@ -333,7 +333,7 @@ int main(void) {{
     mock_tcsr_lock = MPSS_SMEM_HWLOCK_OWNER;
     pas_fail_left = 2;
     mpss_crashed = true;
-    modem_ssr_tick();
+    modem_ssr_tick(&sv);
     const char *order[] = {{
         "bb reset", "qrtr bye", "attach 0 none", "PAS_SHUTDOWN 4", "sleep 100", "PAS_SHUTDOWN 4", "sleep 100",
         "PAS_SHUTDOWN 4", "PAS_SHUTDOWN 38", "aoss off", "arc cx.lvl 0", "arc mss.lvl 0", "bcm CE0 0 0",
@@ -355,23 +355,29 @@ int main(void) {{
     assert(strstr(last_log, "MPSS crash #1 handled: GLINK rx=41 tx=17, PAS_SHUTDOWN modem=(0,0) tries=3 dtb=(0,0)") != NULL);
     assert(strstr(last_log, "load_state off=1, proxy votes dropped=1, SMEM lock owner=0x2; restarting (restart 1 of 3)") != NULL);
 
+    /* Bringup consumed READY before the worker could poll, then another FATAL arrived. */
+    assert(seen && sv == 0x106u && mpss_running);
+    set_theirs(SMP2P_SSR_ACK, sf, 0x107u);
+    modem_worker_glink_tick(20u, &seen, &sv, &sf, &n_open, &r_hello, &is_open, &rcid, &intents);
+    assert(mpss_crashed && crash_reason_logs == 2);
+
     /* 5. After handover the crash drops nothing more; an SMEM lock held by another host stays. */
     running_state();
     mpss_proxy_held = 0;
     mock_tcsr_lock = 1u;
     mpss_crashed = true;
-    modem_ssr_tick();
+    modem_ssr_tick(&sv);
     assert(find_ev("arc cx.lvl 0") < 0 && find_ev("bcm MC0 0 0 keepalive") < 0 && find_ev("lock<-0") < 0 && mock_tcsr_lock == 1u);
     assert(find_ev("aoss off") >= 0 && find_ev("bringup") >= 0 && mpss_restart_count == 2);
 
     /* 6. The restarts per boot are bounded; past them MPSS is left off and the worker stops polling it. */
     running_state();
     mpss_crashed = true;
-    modem_ssr_tick();
+    modem_ssr_tick(&sv);
     assert(mpss_restart_count == 3 && find_ev("bringup") >= 0);
     running_state();
     mpss_crashed = true;
-    modem_ssr_tick();
+    modem_ssr_tick(&sv);
     assert(find_ev("bringup") < 0 && mpss_offline && find_ev("PAS_SHUTDOWN 4") >= 0 && find_ev("aoss off") >= 0);
     assert(strstr(last_log, "MPSS crash #4 handled") != NULL && strstr(last_log, "left off: restart limit reached (restart 3 of 3)") != NULL);
     mpss_restart_count = 0;
@@ -380,12 +386,12 @@ int main(void) {{
     running_state();
     mpss_running = false;
     mpss_crashed = true;
-    modem_ssr_tick();
+    modem_ssr_tick(&sv);
     assert(find_ev("bringup") < 0 && mpss_offline && strstr(last_log, "left off: it had not reached READY"));
     running_state();
     pas_fail_left = 1000;
     mpss_crashed = true;
-    modem_ssr_tick();
+    modem_ssr_tick(&sv);
     assert(find_ev("bringup") < 0 && mpss_offline && mpss_pas_fw_authed && !mpss_pas_dtb_authed);
     assert(strstr(last_log, "tries=50") && strstr(last_log, "left off: PAS_SHUTDOWN failed"));
     unsigned sleeps = 0;
@@ -395,14 +401,16 @@ int main(void) {{
     running_state();
     mpss_stopping = true;
     mpss_crashed = true;
-    modem_ssr_tick();
+    modem_ssr_tick(&sv);
     assert(find_ev("bringup") < 0 && mpss_offline && strstr(last_log, "left off: stop requested"));
 
     /* 8. A restart whose image does not start gives the start's votes back and stays off. */
     running_state();
     bringup_starts = false;
+    sv = 0x107u;
     mpss_crashed = true;
-    modem_ssr_tick();
+    modem_ssr_tick(&sv);
+    assert(sv == 0x107u);
     int b = find_ev("bringup");
     assert(b >= 0 && (unsigned)b + 7u == n_events && strcmp(events[b + 1], "aoss off") == 0);
     assert(strcmp(events[b + 2], "arc cx.lvl 0") == 0 && strcmp(events[b + 6], "bcm MC0 0 0 keepalive") == 0);
