@@ -191,7 +191,7 @@ struct ipa_elf32_phdr {{ uint32_t type, offset, vaddr, paddr, filesz, memsz, fla
 #define PAGE_MASK (PAGE_SIZE - 1u)
 #define NULLVP NULL
 #define Z_WAITOK 0
-#define Z_NOWAIT 0
+#define Z_NOWAIT 2
 #define Z_ZERO 1
 #define KERN_SUCCESS 0
 #define KMA_KOBJECT 0
@@ -252,7 +252,16 @@ static int vn_rdwr(int rw, vnode_t vp, caddr_t buf, int len, off_t off, int seg,
     (void)rw;(void)vp;(void)buf;(void)len;(void)off;(void)seg;(void)io;(void)u;(void)r;(void)p; return -1;
 }}
 
-static void *kalloc_data(size_t s, int f) {{ return (f & Z_ZERO) ? calloc(1, s) : malloc(s); }}
+static unsigned rx_alloc_failures;
+static void *kalloc_data(size_t s, int f) {{
+    if (f == Z_NOWAIT && rx_alloc_failures != 0) {{
+        if (rx_alloc_failures != UINT32_MAX) {{
+            rx_alloc_failures--;
+        }}
+        return NULL;
+    }}
+    return (f & Z_ZERO) ? calloc(1, s) : malloc(s);
+}}
 static void kfree_data(void *p, size_t s) {{ (void)s; free(p); }}
 __attribute__((unused)) static kern_return_t kmem_alloc(int m, vm_offset_t *va, vm_size_t s, int f, int t) {{
     (void)m;(void)f;(void)t;
@@ -583,6 +592,7 @@ static void annibale_qrtr_input(const void *data, uint32_t length) {{
     if (qrtr_rx_echo_tx) {{
         static const uint8_t reply[32] = {{ 1, 2, 3, 4, 5, 6, 7, 8 }};
         qrtr_rx_echo_rc = mpss_qrtr_send(reply, sizeof(reply));
+        assert(!memcmp(data, qrtr_rx_buf, length));
     }}
 }}
 
@@ -786,6 +796,38 @@ static void test_glink_mpss(void) {{
     assert(qrtr_rx_count == 2 && mpss_discovery[MPSS_DISCOVERY_RX_REASSEMBLY] == 1);
     assert(mpss_pop_tx(&tx) && tx.cmd == GLINK_CMD_RX_DONE_REUSE && tx.p2 == 2u);
 
+    /* An unavailable RX allocator cannot consume a valid frame without delivery. */
+    rx_alloc_failures = 1;
+    mpss_push_rx(GLINK_CMD_TX_DATA, 7u, 6u, early_tx, sizeof(early_tx));
+    mpss_glink_poll_rx();
+    assert(qrtr_rx_count == 3 && qrtr_rx_len == 8u && !memcmp(qrtr_rx_buf, "HELLO!!!", 8));
+    assert(mpss_pop_tx(&tx) && tx.cmd == GLINK_CMD_RX_DONE_REUSE && tx.p2 == 6u);
+    mpss_glink_poll_rx();
+    assert(qrtr_rx_count == 3 && !mpss_pop_tx(&tx));
+
+    /* Persistent pressure: drain each frame and return each intent, including a fragmented frame. */
+    rx_alloc_failures = UINT32_MAX;
+    mpss_push_rx(GLINK_CMD_TX_DATA, 7u, 7u, frag1, sizeof(frag1));
+    mpss_push_rx(GLINK_CMD_TX_DATA_CONT, 7u, 7u, frag2, sizeof(frag2));
+    mpss_glink_poll_rx();
+    assert(qrtr_rx_count == 4 && qrtr_rx_len == 160u);
+    for (uint32_t i = 0; i < 160u; i++) assert(qrtr_rx_buf[i] == (uint8_t)(i + 1u));
+    assert(mpss_pop_tx(&tx) && tx.cmd == GLINK_CMD_RX_DONE_REUSE && tx.p2 == 7u);
+
+    mpss_glink.our_features &= ~GLINK_FEATURE_INTENT_REUSE;
+    mpss_push_rx(GLINK_CMD_TX_DATA, 7u, 8u, early_tx, sizeof(early_tx));
+    mpss_glink_poll_rx();
+    assert(qrtr_rx_count == 5 && qrtr_rx_len == 8u && !memcmp(qrtr_rx_buf, "HELLO!!!", 8));
+    assert(mpss_pop_tx(&tx) && tx.cmd == GLINK_CMD_RX_DONE && tx.p2 == 8u);
+    assert(mpss_pop_tx(&tx) && tx.cmd == GLINK_CMD_INTENT && tx.p2 == 1u);
+    mpss_glink.our_features |= GLINK_FEATURE_INTENT_REUSE;
+    mpss_glink_poll_rx();
+    assert(qrtr_rx_count == 5 && !mpss_pop_tx(&tx));
+    assert(smem_rd(mpss_glink.desc_off + 8u) == smem_rd(mpss_glink.desc_off + 12u));
+    assert(mpss_discovery[MPSS_DISCOVERY_RX_NOMEM] == 0);
+    assert(mpss_discovery[MPSS_DISCOVERY_RX_FRAMES] == 4);
+    puts("GLINK RX under temporary and sustained allocation pressure: PASS");
+
     /* 5e. Queue-full guard without unsigned underflow when tail == head + 4; stall diag exercises SMEM+IPCC reads. */
     smem_wr(mpss_glink.desc_off + 4u, 100u); smem_wr(mpss_glink.desc_off + 0u, 104u);
     assert(!mpss_glink_write_raw(GLINK_CMD_SIGNALS, GLINK_OUR_CID, 0u, NULL, 0));
@@ -807,6 +849,8 @@ static void test_glink_mpss(void) {{
     assert(smc_count == 2 && strcmp(smc_seq[0], "SHUTDOWN:4") == 0 && strcmp(smc_seq[1], "SHUTDOWN:38") == 0);
     assert((smem_rd(smp_at + 36u) & 1u) != 0 && ipcc_rings >= 1);
     assert(annibale_modem_return_quiesce() && smc_count == 2); /* no-op once already stopped */
+    assert(rx_alloc_failures == UINT32_MAX);
+    rx_alloc_failures = 0;
 
     mpss_pas_fw_authed = true; mpss_pas_dtb_authed = true; mpss_stopping = false; smc_count = 0;
     assert(annibale_modem_return_quiesce() && !mpss_pas_fw_authed && !mpss_pas_dtb_authed);

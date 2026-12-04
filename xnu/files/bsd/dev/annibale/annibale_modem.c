@@ -446,6 +446,7 @@ mpss_qrtr_send(const void *data, uint32_t length)
 	return sent ? 0 : EIO;
 }
 
+/* The modem worker alone polls and resets RX. QRTR borrows the reassembly buffer until it returns. */
 static void
 mpss_glink_poll_rx(void)
 {
@@ -640,15 +641,12 @@ mpss_glink_poll_rx(void)
 				if (left_sz == 0) {
 					uint32_t pkt_len = (!mpss_glink.reasm_drop && mpss_glink.reasm_active &&
 					    mpss_glink.reasm_len == mpss_glink.reasm_total) ? mpss_glink.reasm_len : 0u;
-					uint8_t *pkt = (pkt_len > 0) ? kalloc_data(pkt_len, Z_NOWAIT) : NULL;
 
-					if (pkt != NULL) {
-						memcpy(pkt, mpss_glink.reasm_buf, pkt_len);
+					if (pkt_len != 0) {
 						annibale_mpss_discovery_add(MPSS_DISCOVERY_RX_FRAMES, 1);
 						annibale_mpss_discovery_add(MPSS_DISCOVERY_RX_BYTES, pkt_len);
 					} else {
-						annibale_mpss_discovery_add(pkt_len == 0 ? MPSS_DISCOVERY_RX_REASSEMBLY :
-						    MPSS_DISCOVERY_RX_NOMEM, 1);
+						annibale_mpss_discovery_add(MPSS_DISCOVERY_RX_REASSEMBLY, 1);
 					}
 					mpss_glink.reasm_active = false;
 					if ((mpss_glink.our_features & GLINK_FEATURE_INTENT_REUSE) != 0) {
@@ -658,10 +656,9 @@ mpss_glink_poll_rx(void)
 						mpss_glink_write_raw(GLINK_CMD_RX_DONE, GLINK_OUR_CID, p2, NULL, 0);
 						mpss_glink_write_raw(GLINK_CMD_INTENT, GLINK_OUR_CID, 1u, pair, sizeof(pair));
 					}
-					if (pkt != NULL) {
+					if (pkt_len != 0) {
 						lck_mtx_unlock(&mpss_glink_lock);
-						annibale_qrtr_input(pkt, pkt_len);
-						kfree_data(pkt, pkt_len);
+						annibale_qrtr_input(mpss_glink.reasm_buf, pkt_len);
 						lck_mtx_lock(&mpss_glink_lock);
 					}
 				}
