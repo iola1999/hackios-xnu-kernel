@@ -13,6 +13,7 @@ def part(start, end):
 HARNESS = r'''
 #include <assert.h>
 #include <arpa/inet.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -98,30 +99,82 @@ static void ifnet_input(ifnet_t ifp, mbuf_t p, struct ifnet_stat_increment_param
     }
 }
 ''' + part('#define IPA_DEFAULT_MTU', 'static LCK_GRP_DECLARE') + part('static ifnet_t ipa_ifp;', 'SYSCTL_DECL') + r'''
-#define IF_MINMTU 72u
+#define IF_MINMTU 72
 #define IFF_UP 1
 #define IFF_RUNNING 2
+#define IFM_ETHER 0x20
+#define IFM_AUTO 0
+#define IFM_AVALID 1
+#define IFM_ACTIVE 2
+#define SIOCSIFADDR 1
+#define SIOCSIFFLAGS 2
+#define SIOCGIFMEDIA32 3
+#define SIOCGIFMEDIA64 4
+#define SIOCGIFDEVMTU 5
+#define SIOCSIFMTU 6
+#define SIOCADDMULTI 7
+#define SIOCDELMULTI 8
+#ifndef USER_ADDR_NULL
+typedef uintptr_t user_addr_t;
+#define USER_ADDR_NULL 0
+#define CAST_USER_ADDR_T(v) ((user_addr_t)(v))
+#endif
+struct ifmediareq {
+    int ifm_active, ifm_current, ifm_mask, ifm_status, ifm_count;
+};
+struct ifmediareq32 { struct ifmediareq request; uint32_t ifmu_ulist; };
+struct ifmediareq64 { struct ifmediareq request; uint64_t ifmu_ulist; };
+struct ifreq {
+    int ifr_mtu;
+    struct { unsigned ifdm_current, ifdm_max, ifdm_min; } ifr_devmtu;
+};
+static errno_t copyout(const void *data, user_addr_t result, size_t length)
+{
+    memcpy((void *)result, data, length);
+    return 0;
+}
 #ifndef KEV_DL_LINK_ON
 #define KEV_DL_LINK_ON 1
 #define KEV_DL_LINK_OFF 2
 #endif
-static unsigned mtu_now, links_on, links_off;
-static void (*after_set_mtu)(void);
-static void ifnet_set_mtu(ifnet_t ifp, unsigned mtu)
+static unsigned mtu_now = IPA_DEFAULT_MTU, flags_now, links_on, links_off;
+static void (*before_set_mtu)(void), (*during_link_event)(void);
+static unsigned mtu_writes, last_link_on_mtu;
+static errno_t mtu_error;
+static bool event_in_progress;
+static errno_t ifnet_set_mtu(ifnet_t ifp, unsigned mtu)
 {
     assert(ifp && !ipa_lock);
+    mtu_writes++;
+    if (mtu_error) return mtu_error;
+    if (before_set_mtu) before_set_mtu();
     mtu_now = mtu;
-    if (after_set_mtu) after_set_mtu();
+    return 0;
 }
+static unsigned ifnet_mtu(ifnet_t ifp) { assert(ifp && !ipa_lock); return mtu_now; }
+static unsigned ifnet_flags(ifnet_t ifp) { assert(ifp); return flags_now; }
 static void ifnet_set_flags(ifnet_t ifp, unsigned flags, unsigned mask)
-{ assert(ifp && !ipa_lock && (flags & ~mask) == 0); }
+{
+    assert(ifp && !ipa_lock && (flags & ~mask) == 0);
+    flags_now = (flags_now & ~mask) | flags;
+}
+static bool active_media(void);
 static void ipa_link_event(ifnet_t ifp, unsigned code)
 {
-    assert(ifp && !ipa_lock);
-    if (code == KEV_DL_LINK_ON) links_on++;
-    else { assert(code == KEV_DL_LINK_OFF); links_off++; }
+    assert(ifp && !ipa_lock && !event_in_progress);
+    event_in_progress = true;
+    if (code == KEV_DL_LINK_ON) {
+        assert(active_media() && !!(flags_now & IFF_RUNNING) == !!(flags_now & IFF_UP));
+        last_link_on_mtu = mtu_now;
+        links_on++;
+    } else {
+        assert(code == KEV_DL_LINK_OFF && !(flags_now & IFF_RUNNING) && !active_media());
+        links_off++;
+    }
+    if (during_link_event) during_link_event();
+    event_in_progress = false;
 }
-''' + "\n".join(line for line in src.splitlines() if line.startswith("static char sysctl_cellular_")) + "\n" + part('static void\nipa_format_ip(', 'static void\nipa_link_event(') + part('/* Inject an Ethernet-framed', 'static errno_t\nipa_ioctl(') + part('void\nannibale_ipa_set_tx_handler(', 'void\nannibale_ipa_init(') + r'''
+''' + "\n".join(line for line in src.splitlines() if line.startswith("static char sysctl_cellular_")) + "\n" + part('static void\nipa_format_ip(', 'static void\nipa_link_event(') + part('/* Inject an Ethernet-framed', 'void\nannibale_ipa_init(') + r'''
 static uint8_t wire[36];
 static unsigned transmitted;
 static int capture(const uint8_t *frame, size_t size)
@@ -162,10 +215,31 @@ static void output_arp(const uint8_t target[4])
     memcpy(packet->data + 38, target, 4);
     assert(ipa_output(ipa_ifp, packet) == 0);
 }
-static void withdraw_during_mtu_update(void)
+static bool active_media(void)
 {
-    after_set_mtu = NULL;
-    annibale_ipa_configure_v4(0, 0, 0, 0, 0, IPA_DEFAULT_MTU);
+    struct ifmediareq32 media32 = {0};
+    struct ifmediareq64 media64 = {0};
+    assert(ipa_ioctl(ipa_ifp, SIOCGIFMEDIA32, &media32) == 0);
+    assert(ipa_ioctl(ipa_ifp, SIOCGIFMEDIA64, &media64) == 0);
+    assert(media32.request.ifm_status == media64.request.ifm_status);
+    assert(media64.request.ifm_status & IFM_AVALID);
+    return (media64.request.ifm_status & IFM_ACTIVE) != 0;
+}
+static void assert_offline(void)
+{
+    assert(!active_media() && !(flags_now & IFF_RUNNING));
+}
+static void register_before_runtime_mtu_commit(void)
+{
+    before_set_mtu = NULL;
+    annibale_ipa_set_tx_handler(capture, 8);
+    assert_offline();
+    assert(!strcmp(sysctl_cellular_ipv4, "0.0.0.0") && mtu_now == 1500 && links_on == 1);
+}
+static void withdraw_provider_during_link_event(void)
+{
+    during_link_event = NULL;
+    annibale_ipa_set_tx_handler(NULL, 0);
 }
 int main(void)
 {
@@ -173,11 +247,25 @@ int main(void)
     ipa_ifp = &ipa_lock;
     (void)ipa_inited;
     annibale_ipa_configure_v4(0xc0000201, 0xc0000202, 0xffffff00, 0xc6336403, 0xcb007104, 1400);
-    assert(ipa_link_up && mtu_now == 1400 && links_on == 1);
+    assert_offline();
+    assert((flags_now & IFF_UP) && mtu_now == 1400 && !links_on && !links_off);
+    flags_now &= ~IFF_UP;
+    assert(ipa_ioctl(ipa_ifp, SIOCSIFADDR, NULL) == 0);
+    assert(flags_now & IFF_UP);
+    assert_offline();
+    assert(ipa_ioctl(ipa_ifp, SIOCSIFFLAGS, NULL) == 0);
+    assert_offline();
     assert(!strcmp(sysctl_cellular_ipv4, "192.0.2.1"));
     assert(!strcmp(sysctl_cellular_gw, "192.0.2.2"));
     assert(!strcmp(sysctl_cellular_dns, "198.51.100.3,203.0.113.4"));
     annibale_ipa_set_tx_handler(capture, 7);
+    assert(active_media() && (flags_now & IFF_RUNNING) && last_link_on_mtu == 1400 && links_on == 1);
+    flags_now &= ~IFF_UP; /* The BSD ioctl changes administrative flags before calling ipa_ioctl. */
+    assert(ipa_ioctl(ipa_ifp, SIOCSIFFLAGS, NULL) == 0);
+    assert(active_media() && !(flags_now & IFF_RUNNING) && links_on == 1 && !links_off);
+    flags_now |= IFF_UP;
+    assert(ipa_ioctl(ipa_ifp, SIOCSIFFLAGS, NULL) == 0);
+    assert((flags_now & IFF_RUNNING) && links_on == 1 && !links_off);
     assert(output_ip() == 0 && transmitted == 1);
     assert(wire[0] == 3 && wire[1] == 7 && wire[2] == 0 && wire[3] == 32);
     assert(!memcmp(wire + 4, ip, sizeof(ip)) && !wire[33] && !wire[34] && !wire[35]);
@@ -204,16 +292,54 @@ int main(void)
     assert(output_ip() == 0 && transmitted == 3);
     assert(!memcmp(wire + 4, ip, sizeof(ip)));
     annibale_ipa_set_tx_handler(NULL, 0);
+    assert_offline();
+    assert(links_off == 1 && links_on == 1 && (flags_now & IFF_UP));
+    assert(!strcmp(sysctl_cellular_ipv4, "192.0.2.1") && mtu_now == 1400);
+    assert(ipa_ioctl(ipa_ifp, SIOCSIFADDR, NULL) == 0);
+    assert(ipa_ioctl(ipa_ifp, SIOCSIFFLAGS, NULL) == 0);
+    assert_offline();
     assert(output_ip() == 0 && transmitted == 3 && ipa_state.tx_drops == 1);
     annibale_ipa_configure_v4(0, 0, 0, 0, 0, IPA_DEFAULT_MTU);
     assert(!ipa_link_up && mtu_now == 1500 && links_off == 1);
     assert(!strcmp(sysctl_cellular_ipv4, "0.0.0.0"));
     assert(!strcmp(sysctl_cellular_gw, "0.0.0.0"));
     assert(!strcmp(sysctl_cellular_dns, "0.0.0.0"));
-    /* Force an interleaving after the outer configuration drops ipa_lock. */
-    after_set_mtu = withdraw_during_mtu_update;
+    before_set_mtu = register_before_runtime_mtu_commit;
     annibale_ipa_configure_v4(0xc0000201, 0xc0000202, 0xffffff00, 0xc6336403, 0xcb007104, 1300);
-    assert(!ipa_link_up && mtu_now == 1500);
+    assert(active_media() && last_link_on_mtu == 1300 && links_on == 2 && links_off == 1);
+
+    flags_now &= ~IFF_UP;
+    assert(ipa_ioctl(ipa_ifp, SIOCSIFFLAGS, NULL) == 0);
+    annibale_ipa_set_tx_handler(capture, 8);
+    assert(active_media() && !(flags_now & (IFF_UP | IFF_RUNNING)) && links_on == 2);
+    annibale_ipa_configure_v4(0xc0000201, 0xc0000202, 0xffffff00, 0xc6336403, 0xcb007104, 1250);
+    assert(active_media() && (flags_now & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING));
+    assert(mtu_now == 1250 && links_on == 2);
+    annibale_ipa_set_tx_handler(NULL, 0);
+    assert_offline();
+    assert((flags_now & IFF_UP) && links_off == 2);
+
+    assert(ipa_ioctl(ipa_ifp, SIOCSIFFLAGS, NULL) == 0);
+    during_link_event = withdraw_provider_during_link_event;
+    annibale_ipa_set_tx_handler(capture, 8);
+    assert_offline();
+    assert(last_link_on_mtu == 1250 && links_on == 3 && links_off == 3);
+
+    struct ifreq set_mtu = { .ifr_mtu = 1320 };
+    unsigned writes_before = mtu_writes;
+    mtu_error = EIO;
+    assert(ipa_ioctl(ipa_ifp, SIOCSIFMTU, &set_mtu) == EIO);
+    assert(mtu_writes == writes_before + 1 && mtu_now == 1250 && ipa_state.mtu == 1250);
+    mtu_error = 0;
+    assert(ipa_ioctl(ipa_ifp, SIOCSIFMTU, &set_mtu) == 0 && mtu_now == 1320);
+    assert(mtu_writes == writes_before + 2 && ipa_state.mtu == 1250);
+    set_mtu.ifr_mtu = 1501;
+    assert(ipa_ioctl(ipa_ifp, SIOCSIFMTU, &set_mtu) == EINVAL && mtu_writes == writes_before + 2);
+    assert(ipa_ioctl(ipa_ifp, SIOCSIFFLAGS, NULL) == 0 && mtu_now == 1320);
+    assert_offline();
+    annibale_ipa_configure_v4(0, 0, 0, 0, 0, IPA_DEFAULT_MTU);
+    assert_offline();
+    assert((flags_now & IFF_UP) && mtu_now == 1500 && links_on == 3 && links_off == 3);
     return 0;
 }
 '''
@@ -224,11 +350,16 @@ with tempfile.TemporaryDirectory() as tmp:
     source.write_text(HARNESS)
     subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
                     "-fno-sanitize-recover=all", "-I", str(source_dir), str(source), "-o", str(exe)], check=True)
-    output = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
+    result = subprocess.run([str(exe)], capture_output=True, text=True)
+    if result.returncode:
+        print(result.stderr, end="")
+        result.check_returncode()
+    output = result.stdout
     assert output.splitlines() == [
-        "annibale-ipa: pdp_ip0 runtime configured=yes mtu=1400 link=up",
-        "annibale-ipa: pdp_ip0 runtime configured=no mtu=1500 link=down",
+        "annibale-ipa: pdp_ip0 runtime configured=yes mtu=1400 link=down",
         "annibale-ipa: pdp_ip0 runtime configured=no mtu=1500 link=down",
         "annibale-ipa: pdp_ip0 runtime configured=yes mtu=1300 link=up",
+        "annibale-ipa: pdp_ip0 runtime configured=yes mtu=1250 link=up",
+        "annibale-ipa: pdp_ip0 runtime configured=no mtu=1500 link=down",
     ], output
-    print("PASS: pdp_ip0 QMAP and IPv4 configuration without address logging")
+    print("PASS: pdp_ip0 carrier ordering, administrative flags and original MTU ioctl")

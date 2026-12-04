@@ -70,7 +70,7 @@ static LCK_MTX_DECLARE(ipa_lock, &ipa_lck_grp);
 
 static ifnet_t ipa_ifp;
 static bool ipa_inited;
-static bool ipa_link_up;
+static bool ipa_link_up, ipa_link_publishing;
 static uint8_t ipa_mux_id = QMAP_DEFAULT_MUX_ID;
 static const uint8_t ipa_lladdr[ETHER_ADDR_LEN] = { 0x02, 0x50, 0x44, 0x50, 0x00, 0x00 };
 static const uint8_t ipa_gw_mac[ETHER_ADDR_LEN] = { 0x02, 0x50, 0x44, 0x50, 0x00, 0x01 };
@@ -81,6 +81,12 @@ static struct {
 } ipa_state = { .mtu = IPA_DEFAULT_MTU };
 
 static int (*ipa_modem_tx_fn)(const uint8_t *qmap_frame, size_t len);
+
+static bool
+ipa_link_ready(void)
+{
+	return ipa_state.ipv4_addr != 0 && ipa_modem_tx_fn != NULL;
+}
 
 SYSCTL_DECL(_kern_annibale);
 static char sysctl_cellular_ipv4[32] = "0.0.0.0";
@@ -272,9 +278,9 @@ ipa_output(ifnet_t ifp, mbuf_t packet)
 
 		lck_mtx_lock(&ipa_lock);
 		qmap_pkt[1] = ipa_mux_id;
-		tx_fn = ipa_modem_tx_fn;
+		tx_fn = ipa_link_up && ipa_link_ready() ? ipa_modem_tx_fn : NULL;
 		lck_mtx_unlock(&ipa_lock);
-		if (ipa_link_up && tx_fn != NULL && tx_fn(qmap_pkt, qmap_total) == 0) {
+		if (tx_fn != NULL && tx_fn(qmap_pkt, qmap_total) == 0) {
 			sent = true;
 		}
 	}
@@ -290,6 +296,36 @@ ipa_output(ifnet_t ifp, mbuf_t packet)
 	return 0;
 }
 
+/* Caller holds ipa_lock. Complete each notification before publishing another. */
+static void
+ipa_publish_link(void)
+{
+	ifnet_t ifp = ipa_ifp;
+	if (ifp == NULL || ipa_link_publishing) {
+		return;
+	}
+	ipa_link_publishing = true;
+	for (;;) {
+		bool ready = ipa_link_ready();
+		uint16_t flags = ifnet_flags(ifp);
+		uint16_t running = ready && (flags & IFF_UP) != 0 ? IFF_RUNNING : 0;
+		if ((flags & IFF_RUNNING) != running) {
+			lck_mtx_unlock(&ipa_lock);
+			ifnet_set_flags(ifp, running, IFF_RUNNING);
+			lck_mtx_lock(&ipa_lock);
+			continue;
+		}
+		if (ipa_link_up == ready) {
+			break;
+		}
+		ipa_link_up = ready;
+		lck_mtx_unlock(&ipa_lock);
+		ipa_link_event(ifp, ready ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
+		lck_mtx_lock(&ipa_lock);
+	}
+	ipa_link_publishing = false;
+}
+
 static errno_t
 ipa_ioctl(ifnet_t ifp, u_long command, void *data)
 {
@@ -301,10 +337,13 @@ ipa_ioctl(ifnet_t ifp, u_long command, void *data)
 
 	switch (command) {
 	case SIOCSIFADDR:
-		ifnet_set_flags(ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
-		break;
 	case SIOCSIFFLAGS:
-		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
+		if (command == SIOCSIFADDR) {
+			ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+		}
+		lck_mtx_lock(&ipa_lock);
+		ipa_publish_link();
+		lck_mtx_unlock(&ipa_lock);
 		break;
 	case SIOCGIFMEDIA32:
 	case SIOCGIFMEDIA64:
@@ -312,7 +351,9 @@ ipa_ioctl(ifnet_t ifp, u_long command, void *data)
 		    CAST_USER_ADDR_T(((struct ifmediareq32 *)ifmr)->ifmu_ulist);
 		ifmr->ifm_active = ifmr->ifm_current = media[0];
 		ifmr->ifm_mask = 0;
+		lck_mtx_lock(&ipa_lock);
 		ifmr->ifm_status = IFM_AVALID | (ipa_link_up ? IFM_ACTIVE : 0);
+		lck_mtx_unlock(&ipa_lock);
 		if (list != USER_ADDR_NULL && ifmr->ifm_count > 0) {
 			error = copyout(media, list, sizeof(media));
 		}
@@ -345,6 +386,7 @@ annibale_ipa_set_tx_handler(int (*tx_fn)(const uint8_t *qmap_frame, size_t len),
 	if (mux_id != 0) {
 		ipa_mux_id = mux_id;
 	}
+	ipa_publish_link();
 	lck_mtx_unlock(&ipa_lock);
 }
 
@@ -354,19 +396,28 @@ annibale_ipa_configure_v4(uint32_t ipv4_addr, uint32_t ipv4_gw, uint32_t ipv4_ma
 {
 	char dns1_str[24], dns2_str[24];
 	uint32_t log_mtu;
-	bool was_up, log_link_up;
+	bool log_link_up;
+	bool update_mtu = mtu >= IF_MINMTU && mtu <= IPA_DEFAULT_MTU;
 
+	/* QRTR serializes WDS runtime updates. Set MTU and administrative UP before publishing carrier. */
+	ifnet_t ifp = ipa_ifp;
+	if (ifp != NULL) {
+		if (update_mtu) {
+			ifnet_set_mtu(ifp, mtu);
+		}
+		if (ipv4_addr != 0 && (ifnet_flags(ifp) & IFF_UP) == 0) {
+			ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+		}
+	}
 	lck_mtx_lock(&ipa_lock);
-	was_up = ipa_link_up;
 	ipa_state.ipv4_addr = ipv4_addr;
 	ipa_state.ipv4_gw = ipv4_gw;
 	ipa_state.ipv4_mask = ipv4_mask ? ipv4_mask : 0xfffffffcU;
 	ipa_state.ipv4_dns1 = dns1;
 	ipa_state.ipv4_dns2 = dns2;
-	if (mtu >= IF_MINMTU && mtu <= IPA_DEFAULT_MTU) {
+	if (update_mtu) {
 		ipa_state.mtu = mtu;
 	}
-	ipa_link_up = (ipv4_addr != 0);
 	ipa_format_ip(ipv4_addr, sysctl_cellular_ipv4, sizeof(sysctl_cellular_ipv4));
 	ipa_format_ip(ipv4_gw, sysctl_cellular_gw, sizeof(sysctl_cellular_gw));
 	ipa_format_ip(dns1, dns1_str, sizeof(dns1_str));
@@ -376,24 +427,10 @@ annibale_ipa_configure_v4(uint32_t ipv4_addr, uint32_t ipv4_gw, uint32_t ipv4_ma
 	} else {
 		strlcpy(sysctl_cellular_dns, dns1_str, sizeof(sysctl_cellular_dns));
 	}
+	ipa_publish_link();
 	log_mtu = ipa_state.mtu;
 	log_link_up = ipa_link_up;
 	lck_mtx_unlock(&ipa_lock);
-
-	if (ipa_ifp != NULL) {
-		if (mtu >= IF_MINMTU && mtu <= IPA_DEFAULT_MTU) {
-			ifnet_set_mtu(ipa_ifp, mtu);
-		}
-		if (ipa_link_up) {
-			ifnet_set_flags(ipa_ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
-			if (!was_up) {
-				ipa_link_event(ipa_ifp, KEV_DL_LINK_ON);
-			}
-		} else if (was_up) {
-			ifnet_set_flags(ipa_ifp, 0, IFF_RUNNING);
-			ipa_link_event(ipa_ifp, KEV_DL_LINK_OFF);
-		}
-	}
 	printf("annibale-ipa: pdp_ip0 runtime configured=%s mtu=%u link=%s\n",
 	    ipv4_addr != 0 ? "yes" : "no", log_mtu, log_link_up ? "up" : "down");
 }
