@@ -969,6 +969,7 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 			modem_uim_events_reset();
 			uim_requeried_online = false;
 			modem_pin_invalidate(true);
+			modem_loc_diag.uim_card = modem_loc_diag.uim_err = UINT8_MAX;
 			modem_uim_change_endpoint(qmi_slots[slot_idx].online);
 		}
 	}

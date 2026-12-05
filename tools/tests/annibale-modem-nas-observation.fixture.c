@@ -33,6 +33,50 @@ static uint8_t card[] = {
 };
 static uint8_t physical[] = {2,4,0,0,0,0,0, 0x10,11,0,1, 2,0,0,0, 1,0,0,0, 1,0};
 
+static void test_uim_loc_status_lifecycle(void)
+{
+    modem_nas_trace_arg = modem_pin_verify_arg = modem_wds_manual_arg = 0;
+    modem_uim_extended_arg = modem_bb_arg = 0;
+    modem_no_wds_arg = 1;
+    qmi_slots[SLOT_UIM].qrtr_port = &uim_sends;
+    unsigned pin_before = pin_sends, wds_before = wds_sends;
+
+    const uint8_t present[] = {
+        2,4,0, 0,0,0,0,
+        0x10,29,0, 0,0, 0xff,0xff, 0xff,0xff, 0xff,0xff, 1,
+        1,0,0,0,0,1,
+        2,2,0,0,0,0,0,0,1,3,10,0,0,0,
+    };
+    uim_server(true, 73);
+    uim_rx(0, 73, 2, send_uim(0x2f), 0x2f, present, sizeof(present), false);
+    assert(strstr(published_loc, "uim_card=1 uim_err=0 "));
+    uim_server(true, 73);
+    uim_server(false, 74);
+    assert(strstr(published_loc, "uim_card=1 uim_err=0 "));
+    uim_server(false, 73);
+    assert(strstr(published_loc, "uim_card=255 uim_err=255 ") && "UIM withdrawal must forget the old card");
+
+    uim_server(true, 74);
+    uim_rx(0, 74, 2, send_uim(0x2f), 0x2f, present, sizeof(present), false);
+    uim_server(true, 75);
+    assert(strstr(published_loc, "uim_card=255 uim_err=255 ") && "UIM replacement must forget the old card");
+
+    uim_rx(0, 75, 2, send_uim(0x2f), 0x2f, present, sizeof(present), false);
+    modem_ssr_forget_clients();
+    assert(strstr(published_loc, "uim_card=255 uim_err=255 ") && "SSR must forget the old card");
+
+    const uint8_t absent[] = {
+        2,4,0, 0,0,0,0,
+        0x10,15,0, 0xff,0xff, 0xff,0xff, 0xff,0xff, 0xff,0xff, 1,
+        0,0,0,0,0,0,
+    };
+    uim_server(true, 76);
+    uim_rx(0, 76, 2, send_uim(0x2f), 0x2f, absent, sizeof(absent), false);
+    assert(strstr(published_loc, "uim_card=0 uim_err=0 ") && "New UIM result must replace the unknown state");
+    assert(pin_sends == pin_before && wds_sends == wds_before);
+    puts("PASS: UIM diagnostic status follows endpoint and MPSS session lifetimes");
+}
+
 static void report_card(void)
 {
     uim_rx(0, 43, 2, send_uim(0x2f), 0x2f, card, sizeof(card), false);

@@ -65,10 +65,10 @@ static void bpf_tap_out(ifnet_t i, int t, mbuf_t p, void *h, size_t n)
 { assert(i && t == DLT_EN10MB && p && !h && !n); }
 static void ifnet_stat_increment_out(ifnet_t i, int p, uint32_t n, int err)
 { assert(i && (err ? !p && !n : p == 1 && n)); }
-/* RFC 5737 addresses, UDP length 9, IPv4 header checksum 0x4e99, no UDP checksum. */
+/* RFC 5737 addresses, UDP length 9, IPv4 header checksum 0x4e99 and UDP checksum 0xa1a4. */
 static const uint8_t ip[] = {
     0x45, 0, 0, 29, 0, 0, 0x40, 0, 64, 17, 0x4e, 0x99, 192, 0, 2, 1, 198, 51, 100, 2,
-    0x10, 0, 0x20, 0, 0, 9, 0, 0, 0x42,
+    0x10, 0, 0x20, 0, 0, 9, 0xa1, 0xa4, 0x42,
 };
 static unsigned received, received_arp;
 static uint8_t resolved_mac[6];
@@ -215,6 +215,61 @@ static void output_arp(const uint8_t target[4])
     memcpy(packet->data + 38, target, 4);
     assert(ipa_output(ipa_ifp, packet) == 0);
 }
+static void test_rx_v5(void)
+{
+    enum { header = 8, pad = 3, padded_size = header + sizeof(ip) + pad };
+    uint8_t frames[padded_size + sizeof(wire)] = { 0x40, wire[1], 0, sizeof(ip), 0x04 };
+    memcpy(frames + header, ip, sizeof(ip));
+    const unsigned before = received;
+
+    /* One packet, with the checksum extension excluded from the length. */
+    annibale_ipa_rx_qmap(frames, header + sizeof(ip));
+    assert(received == before + 1 && "complete v5 checksum frame must deliver the IP packet");
+
+    for (size_t n = 1; n < header + sizeof(ip); n++) {
+        uint8_t *truncated = malloc(n);
+        assert(truncated);
+        memcpy(truncated, frames, n);
+        annibale_ipa_rx_qmap(truncated, n);
+        free(truncated);
+        assert(received == before + 1);
+    }
+
+    /* The hardware-valid flag does not change what reaches the BSD stack. */
+    frames[5] = 0x80;
+    frames[0] |= pad;
+    frames[3] += pad;
+    memset(frames + header + sizeof(ip), 0xff, pad);
+    memcpy(frames + padded_size, wire, sizeof(wire));
+    annibale_ipa_rx_qmap(frames, sizeof(frames));
+    assert(received == before + 3);
+    annibale_ipa_rx_qmap(frames, padded_size - 1);
+    assert(received == before + 3);
+
+    frames[1] ^= 1; /* Different MUX with a known frame boundary. */
+    annibale_ipa_rx_qmap(frames, sizeof(frames));
+    assert(received == before + 4);
+    frames[1] ^= 1;
+
+    /* Stop at any extension whose boundary is not supported. */
+    const uint8_t unsupported[] = { 0x02, 0x05, 0x06, 0xfe };
+    for (size_t i = 0; i < sizeof(unsupported); i++) {
+        frames[4] = unsupported[i];
+        annibale_ipa_rx_qmap(frames, sizeof(frames));
+        assert(received == before + 4);
+    }
+    frames[4] = 0x04;
+    frames[0] |= 0x80; /* The extension is defined for data, not control. */
+    annibale_ipa_rx_qmap(frames, sizeof(frames));
+    assert(received == before + 4);
+    frames[0] = 0x40 | 0x3f; /* Padding exceeds the declared extent. */
+    annibale_ipa_rx_qmap(frames, sizeof(frames));
+    assert(received == before + 4);
+    frames[0] = 0x40;
+    frames[3] = 0;
+    annibale_ipa_rx_qmap(frames, sizeof(frames));
+    assert(received == before + 4);
+}
 static bool active_media(void)
 {
     struct ifmediareq32 media32 = {0};
@@ -285,6 +340,7 @@ int main(void)
     assert(received == 2);
     annibale_ipa_rx_qmap(wire, sizeof(wire));
     assert(received == 3);
+    test_rx_v5();
     output_arp((const uint8_t[]){192, 0, 2, 1});
     assert(received_arp == 0 && transmitted == 2);
     output_arp((const uint8_t[]){198, 51, 100, 2});
@@ -363,3 +419,4 @@ with tempfile.TemporaryDirectory() as tmp:
         "annibale-ipa: pdp_ip0 runtime configured=no mtu=1500 link=down",
     ], output
     print("PASS: pdp_ip0 carrier ordering, administrative flags and original MTU ioctl")
+    print("PASS: MAP v5 ordinary checksum receive and safe rejection of unsupported frames")

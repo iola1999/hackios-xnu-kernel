@@ -185,6 +185,7 @@ static struct {{
     uint32_t ipv4_addr, ipv4_gw, ipv4_dns1, ipv4_dns2;
     char rat[16], operator_name[32];
 }} modem_status;
+static struct {{ uint8_t uim_card, uim_err; }} modem_loc_diag;
 static unsigned sysctl_syncs;
 static void modem_sync_sysctls(void) {{ assert(modem_lock == 1); sysctl_syncs++; }}
 static struct {{ bool open; uint32_t part_idx, rd_ops, wr_ops; }} rmtfs_callers[RMTFS_MAX_CALLERS];

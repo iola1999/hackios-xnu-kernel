@@ -27,7 +27,7 @@ production = (
     section(codec, "static inline void put_16(", "static inline uint32_t get_32(")
     + section(codec, "size_t\nannibale_qmi_encode_msg(", "\nbool\n")
     + section(codec, "bool\nannibale_qmi_nas_parse_serving(", "/* WDS")
-    + section(svc, "static bool\nsvc_qmi_read_result(", '#include "annibale_modem_uim.inc"')
+    + section(svc, "static struct {\n\tuint8_t  dms_mode, uim_card,", '#include "annibale_modem_uim.inc"')
     + section(voice, "static int modem_voice_call_id", "static void\nmodem_voice_handle_rx(")
     + '#include "annibale_modem_uim.inc"\n'
     + """static bool modem_nas_trace_enabled(void);
@@ -94,7 +94,7 @@ static const uint8_t loc_start_tlvs[] = {0};
 static uint16_t dms_pending_txn, dms_pending_message;
 static bool uim_requeried_online;
 static uint8_t dms_retry_count;
-static struct { uint8_t uim_card, uim_err, dms_mode, dms_err; } modem_loc_diag;
+static void modem_format_loc_status(char *out, size_t cap, bool loc_reg, bool loc_fb);
 static uint8_t rmtfs_callers[1];
 static void rmtfs_diag_reset(void) {}
 static bool rmtfs_diag_waiting_for_card(void) { return false; }
@@ -132,13 +132,14 @@ static uint64_t mach_absolute_time(void)
     return ++ticks;
 }
 static unsigned published_reg, published_sim;
-static char published_rat[8], published_operator[20];
+static char published_rat[8], published_operator[20], published_loc[128];
 static void modem_sync_sysctls(void) {
     assert(modem_lock);
     published_reg = modem_status.reg_state;
     published_sim = modem_status.sim_state;
     memcpy(published_rat, modem_status.rat, sizeof(published_rat));
     memcpy(published_operator, modem_status.operator_name, sizeof(published_operator));
+    modem_format_loc_status(published_loc, sizeof(published_loc), loc_reg_ok, loc_min_retried);
 }
 static unsigned dms_sends, dms_writes;
 static unsigned sends, uim_sends, pin_sends, config_sends, system_sends, wds_sends;
@@ -1117,6 +1118,7 @@ int main(void) {
     test_snapshot();
     test_uim_event_registration();
     test_mapping_order_worker();
+    test_uim_loc_status_lifecycle();
 }
 '''
 

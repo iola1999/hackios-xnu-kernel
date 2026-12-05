@@ -23,11 +23,13 @@ xnu26/build-macos.sh                          # 构建内核
 - loader：`EXTRA_CFLAGS=-DDIRECT_PHONE_PLAT xnuloader/build.sh`，产物是 `xnuloader/loader-phone.efi`。
 - loader 镜像：`xnuloader/mkpayload.py` 封装载荷，`mkxnuimg.py` 把 BootShim、UEFI、载荷和设备树装配成 Android boot 镜像。UEFI 源码在 [hackios-mu-silicium](https://github.com/iola1999/hackios-mu-silicium) 的 `k90-port`，克隆到 `Mu-Silicium/`。完整步骤见顶层 [annibale UEFI 与 loader 镜像构建](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/annibale-uefi-build.md)。
 - 系统盘、Mesa 与打包上机：见顶层 [README](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/README.md)。
-- 独立基带候选已在 K90 验证实体 USIM 的 PIN，并在同一 `READY` 区间确认 5G 注册和 WDS 注册后只读查询。90.01 秒无主动 USB 命令的对照结束后仍为 5G 已注册。默认关闭的 `modem_nas_trace=1` 用于记录 READY 区间和 NAS 事件。WDS Start 与数据收发、更长时间运行、重启后恢复及 Apple 用户态接管仍待验收。[内核宿主检查](docs/checks.md) · [顶层 P13 专题](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/2026-12-01-rca-p13-baseband-sahara-sbl.md)
+- 较早的 K90 独立基带候选验证了实体 USIM 的 PIN，并在同一 `READY` 区间确认 5G 注册和 WDS 注册后只读查询。90.01 秒无主动 USB 命令的对照结束后仍为 5G 已注册。默认关闭的 `modem_nas_trace=1` 用于记录 READY 区间和 NAS 事件。WDS Start 与数据收发、更长时间运行、重启后恢复及 Apple 用户态接管仍待验收。[内核宿主检查](docs/checks.md) · [顶层 P13 专题](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/2026-12-01-rca-p13-baseband-sahara-sbl.md)
 - WMS Raw Send 的宿主回归确认只有完整且自洽的匹配 Result 才结束事务。独立 WDS 的宿主回归确认 UIM 端点撤销或收到匹配的无卡应答时撤销旧 IPv4，原 WDS 端点仍可提交 Stop。实际短信交付、真机 WDS 会话和数据收发待验。[VOICE/WMS 回归](tools/tests/test-annibale-modem-voice-wms.py) · [WDS 回归](tools/tests/test-annibale-modem-wds.py)
 - UIM 事件注册与卡状态查询独立。单变量真机冷启动已确认首笔注册应答匹配成功，随后收到卡状态应答和通知。部分掩码、注册重试、恢复后的只读刷新，以及在途查询和发送失败的处理由宿主验证。[UIM 生产路径宿主回归](tools/tests/test-annibale-modem-nas.py)
 - RMTFS 的 RAM 副本预读失败由宿主验证。沿用 `mpss_diag=1` 的分类诊断已在单变量冷启动中记录首份有效卡状态前的 8 笔请求和 6 个向量，QMI Result 与 QRTR 本地发送均成功。首次主 GW 绑定来源仍待确认。[顶层 P13 真机对照](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/2026-12-01-rca-p13-baseband-sahara-sbl.md#95-mpss-服务公告与复位对照) · [RMTFS 宿主回归](tools/tests/test-annibale-modem-loader.py)
 - WMS 事件注册通过宿主回归，单变量真机收到匹配的成功应答。候选和回退基线均因 `Placement` 故障中止，正常留机和实际短信交付仍待验收。[VOICE/WMS 宿主回归](tools/tests/test-annibale-modem-voice-wms.py)
+- Placement 接收时限观测轮有一笔请求在 32 毫秒内返回，且同次通过 Wi-Fi 活态检查。WMS 候选和 GLINK 回退轮的超时原因仍待确认。[顶层 P13 启动对照](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/2026-12-01-rca-p13-baseband-sahara-sbl.md#94-12-月-4-日的实体卡与注册读数)
+- 同版原厂 radio 留存中，两笔 RILJ 应用启用查询均晚于首条已选 USIM 记录。留存起点晚于主 QCRILD 首次启动，窗口内未见 `ENABLE_UICC_APPLICATIONS` 或 QMI `0x0038`。首次主 GW 选择来源仍待确认。[顶层 P13 原厂采集](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/2026-12-01-rca-p13-baseband-sahara-sbl.md#93-原厂预配记录的采集条件)
 
 ## 2. 目录
 

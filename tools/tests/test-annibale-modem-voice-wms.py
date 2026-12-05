@@ -64,6 +64,7 @@ enum { SLOT_VOICE, SLOT_WMS, SLOT_UIM, SLOT_NAS, SLOT_WDS, SLOT_LOC, SLOT_DMS, S
 struct qmi_svc_slot { uint32_t node, port; bool online, queried; uint16_t next_txn; void *qrtr_port; };
 static struct qmi_svc_slot qmi_slots[SLOT_COUNT];
 static struct annibale_modem_status modem_status;
+static struct { uint8_t uim_card, uim_err; } modem_loc_diag;
 struct proc;
 static bool modem_lock;
 #define NSEC_PER_SEC 1000000000u

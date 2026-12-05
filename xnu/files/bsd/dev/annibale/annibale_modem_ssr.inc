@@ -74,6 +74,7 @@ modem_ssr_forget_clients(void)
 	}
 	modem_status.state = MODEM_STATE_OFF;
 	modem_status.sim_state = modem_status.reg_state = modem_status.signal_bars = modem_status.call_state = 0;
+	modem_loc_diag.uim_card = modem_loc_diag.uim_err = UINT8_MAX;
 	modem_status.mcc = modem_status.mnc = 0;
 	modem_status.rsrp_dbm = -140;
 	modem_status.ipv4_addr = modem_status.ipv4_gw = modem_status.ipv4_dns1 = modem_status.ipv4_dns2 = 0;

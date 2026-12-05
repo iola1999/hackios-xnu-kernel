@@ -57,10 +57,14 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 #define IPA_DEFAULT_MTU         1500u
 #define IPA_FRAME_MAX           2048u
 #define QMAP_HDR_LEN            4u
+#define QMAP_V5_CSUM_LEN        4u
+#define QMAP_V5_CSUM_TYPE       2u
+#define QMAP_NEXT_HEADER        0x40u
+#define QMAP_CONTROL            0x80u
 #define QMAP_DEFAULT_MUX_ID     1u
 
 struct qmap_hdr {
-	uint8_t pad_cd;         /* bit 7: control/data (0 = data), bits 5..0: pad bytes */
+	uint8_t pad_cd;         /* control bit 7, next-header bit 6, padding in bits 5..0 */
 	uint8_t mux_id;         /* PDN mux identifier (default 1) */
 	uint16_t pkt_len_be;    /* payload length including padding, big-endian */
 } __attribute__((packed));
@@ -204,16 +208,25 @@ annibale_ipa_rx_qmap(const uint8_t *data, size_t len)
 	lck_mtx_lock(&ipa_lock);
 	mux_id = ipa_mux_id;
 	lck_mtx_unlock(&ipa_lock);
-	while (off + QMAP_HDR_LEN <= len) {
+	while (len - off >= QMAP_HDR_LEN) {
 		const struct qmap_hdr *qh = (const struct qmap_hdr *)(data + off);
 		uint16_t pkt_len = (uint16_t)(qh->pkt_len_be >> 8 | qh->pkt_len_be << 8);
 		uint8_t pad = qh->pad_cd & 0x3f;
+		bool control = (qh->pad_cd & QMAP_CONTROL) != 0;
 
 		off += QMAP_HDR_LEN;
-		if (pkt_len == 0 || off + pkt_len > len) {
+		if ((qh->pad_cd & QMAP_NEXT_HEADER) != 0) {
+			/* pkt_len excludes the extension. An unsupported header has no known boundary here. */
+			if (control || len - off < QMAP_V5_CSUM_LEN || pkt_len <= pad ||
+			    data[off] != (QMAP_V5_CSUM_TYPE << 1)) {
+				break;
+			}
+			off += QMAP_V5_CSUM_LEN; /* Leave checksum verification to BSD. */
+		}
+		if (pkt_len == 0 || pkt_len > len - off) {
 			break;
 		}
-		if ((qh->pad_cd & 0x80) == 0 && qh->mux_id == mux_id && pkt_len > pad) {
+		if (!control && qh->mux_id == mux_id && pkt_len > pad) {
 			annibale_ipa_rx_ip(data + off, pkt_len - pad);
 		}
 		off += pkt_len;
