@@ -400,6 +400,47 @@ int main(void)
     assert(sets == 0 && !perf_domain[1].hot && perf_domain[1].hot_ticks == 0);
     assert(perf_domain[1].ticks == 4 && perf_domain[1].mask_changes == 3);
 
+    /* One missing sensor for 3 or 7 ticks: the old window fields match, but only the longer gap expires. */
+    char previous_window[512];
+    for (unsigned gap = 3; gap <= 7; gap += 4) {
+        reset(1);
+        annibale_cpufreq_init();
+        temp_now = 450;
+        script[0] = (temp_step){ 100, 450, 1u << 1 };
+        script[1] = (temp_step){ 100 + gap, 450, 0 };
+        nscript = 2;
+        run(600);
+        const char *window = last_of("cpufreq: domain 1 window");
+        assert(strstr(window, "600 ticks, sensor sets changed 2"));
+        if (gap == 3) {
+            snprintf(previous_window, sizeof(previous_window), "%s", window);
+        } else {
+            assert(strcmp(window, previous_window) == 0);
+        }
+        const char *sources = last_of("cpufreq: domain 1 TSENS window");
+        const char *expected = gap == 3 ? "raw 3597 cached 3 expired 0 unseen 0" :
+            "raw 3593 cached 4 expired 3 unseen 0";
+        assert(strstr(sources, expected));
+        assert(strstr(sources, "cached-only peak 0, no peak 0 of 600"));
+        puts(sources);
+    }
+
+    /* All six start without history. After one sample, only cached peaks remain for four ticks. */
+    reset(1);
+    set_temperature(1, -2000);
+    annibale_cpufreq_init();
+    temp_now = -2000;
+    script[0] = (temp_step){ 590, 450, 0 };
+    script[1] = (temp_step){ 591, -2000, 0 };
+    nscript = 2;
+    run(1200);
+    const char *sources = last_of("cpufreq: domain 1 TSENS window 1:");
+    assert(strstr(sources, "raw 6 cached 24 expired 36 unseen 3534"));
+    assert(strstr(sources, "cached-only peak 4, no peak 595 of 600"));
+    sources = last_of("cpufreq: domain 1 TSENS window 2:");
+    assert(strstr(sources, "raw 0 cached 0 expired 3600 unseen 0"));
+    assert(strstr(sources, "cached-only peak 0, no peak 600 of 600"));
+
     /* cpufreq=2: reports only, whatever the load and the touches */
     reset(2);
     annibale_cpufreq_init();

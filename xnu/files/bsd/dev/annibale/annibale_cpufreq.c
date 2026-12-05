@@ -141,6 +141,8 @@ static struct {
 	 * tick is a valid bit dropping out, not a cluster that cooled ten degrees and heated back.
 	 */
 	uint32_t ticks, hot_ticks, mask_changes, valid_mask;
+	uint32_t raw_samples, cached_samples, expired_samples;
+	uint32_t cached_peak_ticks, no_peak_ticks;
 	uint64_t hot_at[MAX_LEVELS];
 	/*
 	 * Per sensor, over the window: the spread of what it contributed, and which of them produced
@@ -251,14 +253,18 @@ scmi_call(uint32_t message, const uint32_t *in, uint32_t in_words, uint32_t *out
 	return (int32_t)scmi_shmem[SHMEM_PAYLOAD / 4];
 }
 
+struct tsens_masks {
+	uint32_t raw;
+	uint32_t expired;
+};
+
 /*
  * The hottest reading of a group, in tenths of a degree; false if the group has none to give.
  * per[], when not NULL, gets what every sensor of the group contributed on this call: its own
  * reading, the last reading of its own that is still young enough to stand in, or NO_READING.
- * own[], when not NULL, gets a bit per sensor whose valid bit was set on this call, which is what
- * says whether the group's readings are steady; per[] cannot, since a cached reading looks the same.
+ * masks distinguishes a raw hardware reading from a cached value, and expiry from missing history.
  */
-static bool tsens_hottest(unsigned group, int32_t *tenths, int32_t *per, uint32_t *own);
+static bool tsens_hottest(unsigned group, int32_t *tenths, int32_t *per, struct tsens_masks *masks);
 
 /* For adreno8_speed_tick(): the last touch, which boosts the GPU as it boosts the processors. */
 uint64_t
@@ -287,7 +293,7 @@ annibale_gpu_temperature(int32_t *tenths)
 static uint64_t tsens_seen[TSENS_GROUPS][TSENS_SENSORS];
 
 static bool
-tsens_hottest(unsigned group, int32_t *tenths, int32_t *per, uint32_t *own)
+tsens_hottest(unsigned group, int32_t *tenths, int32_t *per, struct tsens_masks *masks)
 {
 	uint64_t ns, now_ms;
 	bool any = false;
@@ -299,8 +305,11 @@ tsens_hottest(unsigned group, int32_t *tenths, int32_t *per, uint32_t *own)
 			per[s] = NO_READING;
 		}
 	}
-	if (own != NULL) {
-		*own = 0;
+	if (masks != NULL) {
+		*masks = (struct tsens_masks){ 0 };
+	}
+	if (tsens_base[group] == 0) {
+		return false;
 	}
 	for (uint32_t s = tsens_groups[group].first; s <= tsens_groups[group].last; s++) {
 		uint32_t status = *(volatile uint32_t *)(tsens_base[group] + TSENS_STATUS(s));
@@ -308,11 +317,14 @@ tsens_hottest(unsigned group, int32_t *tenths, int32_t *per, uint32_t *own)
 		int32_t t = (int32_t)(status << 20) >> 20;
 
 		if (status & TSENS_VALID) {
-			if (own != NULL) {
-				*own |= 1u << s;
+			if (masks != NULL) {
+				masks->raw |= 1u << s;
 			}
 			os_atomic_store(&tsens_seen[group][s], now_ms << 16 | (uint16_t)(int16_t)t, relaxed);
 		} else if (seen == 0 || now_ms - (seen >> 16) > TSENS_STALE_MS) {
+			if (masks != NULL && seen != 0) {
+				masks->expired |= 1u << s;
+			}
 			continue;           /* nothing of its own for a while: this sensor is out */
 		} else {
 			t = (int16_t)(uint16_t)seen;
@@ -678,6 +690,17 @@ report(uint64_t span)
 			printf("%s\n", line);
 		}
 
+		uint32_t sensor_ticks = pd->ticks * (tsens_groups[d].last - tsens_groups[d].first + 1);
+		uint32_t unseen = sensor_ticks - pd->raw_samples - pd->cached_samples - pd->expired_samples;
+		printf("cpufreq: domain %u TSENS window %u: sensor-ticks raw %u cached %u expired %u unseen %u; "
+		    "ticks with cached-only peak %u, no peak %u of %u\n", d, reports,
+		    pd->raw_samples, pd->cached_samples, pd->expired_samples, unseen,
+		    pd->cached_peak_ticks, pd->no_peak_ticks, pd->ticks);
+		pd->raw_samples = 0;
+		pd->cached_samples = 0;
+		pd->expired_samples = 0;
+		pd->cached_peak_ticks = 0;
+		pd->no_peak_ticks = 0;
 		pd->changes = 0;
 		pd->hot_entries = 0;
 		pd->hot_by_temp = 0;
@@ -753,8 +776,8 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 		for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
 			__typeof__(perf_domain[0]) *pd = &perf_domain[d];
 			int32_t t = 0, per[TSENS_SENSORS];
-			uint32_t mask = 0;
-			bool valid = tsens_hottest(d, &t, per, &mask), hot_tick;
+			struct tsens_masks masks;
+			bool valid = tsens_hottest(d, &t, per, &masks), hot_tick, raw_peak = false;
 			uint32_t want;
 
 			if (!pd->ours || !pd->known) {
@@ -765,14 +788,23 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 				if (per[s] == NO_READING) {
 					continue;
 				}
+				if (masks.raw & (1u << s)) {
+					raw_peak |= per[s] == t;
+				} else {
+					pd->cached_samples++;
+				}
 				pd->smin[s] = pd->smin[s] == NO_READING ? per[s] : MIN(pd->smin[s], per[s]);
 				pd->smax[s] = pd->smax[s] == NO_READING ? per[s] : MAX(pd->smax[s], per[s]);
 				if (hot_tick && per[s] == t) {
 					pd->hot_sensors |= 1u << s;
 				}
 			}
-			pd->mask_changes += pd->ticks != 0 && mask != pd->valid_mask;
-			pd->valid_mask = mask;
+			pd->raw_samples += __builtin_popcount(masks.raw);
+			pd->expired_samples += __builtin_popcount(masks.expired);
+			pd->cached_peak_ticks += valid && !raw_peak;
+			pd->no_peak_ticks += !valid;
+			pd->mask_changes += pd->ticks != 0 && masks.raw != pd->valid_mask;
+			pd->valid_mask = masks.raw;
 			pd->ticks++;
 			pd->hot_ticks += hot_tick;
 			/* the interval perf_go() below is about to close, charged to the level in force then */
