@@ -109,7 +109,7 @@ IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
 	}
 
 	uint64_t mapped_at = mach_absolute_time();
-	IOLockLock(gSurfaceLock);
+	lockSurfaceRefs();
 	ref = addRef(s, &ret);
 	if (ref != NULL) {
 		ret = returnSurface(ref, false, args);
@@ -165,7 +165,7 @@ IOSurfaceRootUserClient::methodLookup(IOExternalMethodArguments * args)
 		return kIOReturnBadArgument;
 	}
 	sid = (uint32_t) args->scalarInput[0];
-	IOLockLock(gSurfaceLock);
+	lockSurfaceRefs();
 	ref = findRef(sid, false);
 	bool known = ref != NULL;
 	if (ref == NULL && sid != 0 && sid < MINISURF_TABLE_SIZE && gSurfaceTable[sid] != NULL) {
@@ -209,7 +209,7 @@ IOSurfaceRootUserClient::methodLookupFromPort(IOExternalMethodArguments * args)
 		OSSafeReleaseNULL(obj);
 		return kIOReturnBadArgument;
 	}
-	IOLockLock(gSurfaceLock);
+	lockSurfaceRefs();
 	ref = findRef(right->surface->sid, false);
 	known = ref != NULL;
 	if (ref == NULL) {
@@ -321,6 +321,9 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		return methodLookupFromPort(args);
 	case kSurfaceMethodCreatePort:
 		return methodCreatePort(args);
+	case kSurfaceMethodSetNotify:
+	case kSurfaceMethodUnsetNotify:
+		return methodSurfaceNotify(args, selector == kSurfaceMethodSetNotify);
 	case kSurfaceMethodCreateSharedEvent:
 		return methodCreateSharedEvent(args);
 	case kSurfaceMethodOpenSharedEvent:
@@ -464,17 +467,20 @@ IOSurfaceRootUserClient::useCountCommon(uint32_t sid, uint32_t category, int del
 	if (category > 1) {
 		return kIOReturnBadArgument;
 	}
-	IOLockLock(gSurfaceLock);
+	lockSurfaceRefs();
 	ref = findRef(sid, false);
 	if (ref != NULL) {
-		MiniIOSurface * s = ref->surface;
-
-		if (delta > 0 || ref->use[category] != 0) {
-			ref->use[category] += delta;
-			s->useCount[category] += delta;
-			s->shared()->useCount = (uint64_t) s->useCount[1] << 32 | s->useCount[0];
-		}
+		uint32_t previous = ref->use[category];
 		ret = kIOReturnSuccess;
+		if (delta > 0 && previous == UINT32_MAX) {
+			ret = kIOReturnNoResources;
+		} else if (delta > 0 || previous != 0) {
+			ref->use[category] += delta;
+			if (previous == 0 || ref->use[category] == 0) {
+				changeSurfaceUse(ref->surface, category, delta);
+				deliverZeroUses();
+			}
+		}
 	}
 	IOLockUnlock(gSurfaceLock);
 	return ret;
@@ -567,7 +573,7 @@ IOSurfaceRootUserClient::trapDetach(void * p1, void * p2, void * p3, void * p4, 
 {
 	struct minisurf_client_ref * ref;
 
-	IOLockLock(gSurfaceLock);
+	lockSurfaceRefs();
 	ref = findRef((uint32_t) (uintptr_t) p1, false);
 	if (ref != NULL) {
 		ref->detached = true;
@@ -582,13 +588,14 @@ IOSurfaceRootUserClient::trapRelease(void * p1, void * p2, void * p3, void * p4,
 	struct minisurf_client_ref * ref;
 	uint32_t sid = (uint32_t) (uintptr_t) p1;
 
-	IOLockLock(gSurfaceLock);
+	lockSurfaceRefs();
 	ref = findRef(sid, true);
 	if (ref == NULL) {
 		ref = findRef(sid, false);
 	}
 	if (ref != NULL) {
 		dropRef(ref);
+		deliverZeroUses();
 	}
 	IOLockUnlock(gSurfaceLock);
 	return ref ? kIOReturnSuccess : kIOReturnNotFound;

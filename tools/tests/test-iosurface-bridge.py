@@ -99,7 +99,7 @@ struct IOSurfaceRootUserClient : IOUserClient {
     minisurf_client_ref *fRefs=nullptr, ref; unsigned fRefCount=0,fRefCapacity=0;
     explicit IOSurfaceRootUserClient(MiniIOSurface *surface) : ref{surface} {}
     minisurf_client_ref *findRef(uint32_t sid,bool) { assert(locked); return sid==17?&ref:nullptr; }
-    void dropRef(minisurf_client_ref *) { assert(false); }
+    void closeSurfaceRefs() { assert(fRefCount == 0); }
     void dropEventListeners(uint64_t, bool) { OSSafeReleaseNULL(fSharedEventMap); }
     void free();
     IOReturn methodSetCoreVideoBridgedKeys(const uint8_t *, size_t);

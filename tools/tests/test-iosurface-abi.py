@@ -192,7 +192,7 @@ MAP_PREFIX = r'''
 #include <new>
 #include "MiniIOSurfaceABI.h"
 typedef int IOReturn;
-enum {kIOReturnSuccess, kIOReturnUnsupported, kIOReturnNoMemory, kIOReturnBadArgument, kIOMapAnywhere};
+enum {kIOReturnSuccess, kIOReturnUnsupported, kIOReturnNoMemory, kIOReturnBadArgument, kIOReturnNotOpen, kIOMapAnywhere};
 enum {PAGE_MASK = 0x3fff, MINISURF_ROW_ALIGN = 64, MINISURF_MAX_DIMENSION = 16384};
 static int gSurfaceLock;
 static void IOLockLock(int) {}
@@ -227,6 +227,7 @@ struct IOSurfaceRootUserClient {
     int fTask;
     minisurf_client_ref *fRefs;
     unsigned fRefCount, fRefCapacity;
+    bool fClosing;
     minisurf_abi fABI;
     minisurf_client_ref *addRef(MiniIOSurface *, IOReturn *);
     void dropRef(minisurf_client_ref *);
@@ -236,6 +237,7 @@ struct IOSurfaceRootUserClient {
 #define IODelete(pointer, type, count) delete[] pointer
 #define IOLog(...) ((void)0)
 #define OSSafeReleaseNULL(pointer) do { if (pointer) { pointer->release(); pointer = NULL; } } while (0)
+static void changeSurfaceUse(MiniIOSurface *, uint32_t, int) { assert(false); }
 static void surfaceHold(MiniIOSurface *s) { ++s->holders; }
 static void surfaceUnhold(MiniIOSurface *s) { --s->holders; }
 '''
@@ -438,6 +440,7 @@ struct minisurf_shared {
 };
 
 struct MiniIOSurface : public OSObject {
+    MiniIOSurface *useParent = nullptr;
     struct minisurf_result info;
     struct minisurf_plane planes[MINISURF_MAX_PLANES];
     Memory *memory;

@@ -289,16 +289,16 @@ IOReturn
 IOSurfaceRootUserClient::methodAddEventListener(IOExternalMethodArguments * args)
 {
 	if (gSharedEventLock == NULL || args->asyncWakePort == MACH_PORT_NULL ||
-	    args->asyncReference == NULL || args->asyncReferenceCount < 3) {
+	    args->asyncReference == NULL || args->asyncReferenceCount < 3 ||
+	    args->asyncReferenceCount > kOSAsyncRef64Count) {
 		return kIOReturnBadArgument;
 	}
 	struct minisurf_event_listener * l = IONew(struct minisurf_event_listener, 1);
 	if (l == NULL) {
-		IOUserClient::releaseNotificationPort(args->asyncWakePort);
 		return kIOReturnNoMemory;
 	}
 	bzero(l, sizeof(*l));
-	bcopy(args->asyncReference, l->asyncRef, sizeof(OSAsyncReference64));
+	bcopy(args->asyncReference, l->asyncRef, args->asyncReferenceCount * sizeof(*l->asyncRef));
 	l->listenerID = l->asyncRef[kIOAsyncCalloutRefconIndex];
 	l->refs = 1;
 	l->removed = false;

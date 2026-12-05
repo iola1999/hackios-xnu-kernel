@@ -78,6 +78,8 @@ public:
 	struct minisurf_result          info;           /* addresses not filled in */
 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
 	OSDictionary *                  values;
+	MiniIOSurface *                 useParent;      /* held while a child can charge use to its parent */
+	MiniIOSurface *                 nextZero;       /* held for out-of-lock notification delivery */
 	uint32_t                        useCount[2];
 	uint32_t                        purgeable;
 	bool                            traced;         /* made by a program of boot-arg surftrace_of: its ports are said too */

@@ -42,6 +42,7 @@ constexpr IOReturn kIOReturnNotReady = -5;
 constexpr IOReturn kIOReturnTimeout = -6;
 
 constexpr mach_port_t MACH_PORT_NULL = 0;
+constexpr unsigned kOSAsyncRef64Count = 8;
 constexpr unsigned kIOAsyncCalloutFuncIndex = 1;
 constexpr unsigned kIOAsyncCalloutRefconIndex = 2;
 constexpr unsigned kIODirectionInOut = 1;
@@ -357,7 +358,7 @@ int main() {
 
     // 4. Listener registration (40), immediate & deferred notify (39), and removal (41).
     mach_port_t wakePort = allocWakePort();
-    OSAsyncReference64 asyncRef = {wakePort, 0x1111, 0x2222};
+    io_user_reference_t asyncRef[] = {wakePort, 0x1111, 0x2222};
     args = {};
     args.asyncWakePort = wakePort;
     args.asyncReference = asyncRef;
