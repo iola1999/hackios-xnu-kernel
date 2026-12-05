@@ -131,27 +131,34 @@ static uint32_t bo_held_count;
 /*
  * A refusal says how much of the range is free and how long its longest free run is: little free
  * means the space is used up, much free with every run too short means it is broken up. The walk
- * reads every leaf entry of the range (about 850 000), so the line comes at most once a second and
- * counts the refusals it stands for.
+ * visits all populated leaves. Throttle reservations and final reclaim failures separately so an
+ * initial refusal cannot suppress the post-reclaim measurement.
  */
 static void
-bo_say_no_range(uint64_t size)
+bo_say_no_range(uint64_t size, bool final, uint32_t pending_fence)
 {
-	static uint64_t said_at;
-	static uint32_t unsaid;
+	static uint64_t said_at[2];
+	static uint32_t unsaid[2];
 	uint64_t now = mach_absolute_time(), since, free_bytes = 0, run = 0, longest = 0;
 	uint32_t runs = 0;
 
-	absolutetime_to_nanoseconds(now - said_at, &since);
-	if (said_at != 0 && since < NSEC_PER_SEC) {
-		unsaid++;
+	absolutetime_to_nanoseconds(now - said_at[final], &since);
+	if (said_at[final] != 0 && since < NSEC_PER_SEC) {
+		unsaid[final]++;
 		return;
 	}
 	for (uint64_t leaf = ADRENO8_GPU_IOVA_START; leaf < ADRENO8_GPU_IOVA_END; leaf += 1ULL << 21) {
 		const uint64_t *pte = adreno8_space_entry(&adreno8_gpu_space, (uint32_t)leaf);
 
+		if (pte == NULL) {
+			runs += run == 0;
+			run += 512u * SMMU_GRANULE;
+			free_bytes += 512u * SMMU_GRANULE;
+			longest = run > longest ? run : longest;
+			continue;
+		}
 		for (unsigned i = 0; i < 512; i++) {
-			if (pte != NULL && pte[i] != 0) {
+			if (pte[i] != 0) {
 				run = 0;
 				continue;
 			}
@@ -162,10 +169,18 @@ bo_say_no_range(uint64_t size)
 		}
 	}
 	printf("adreno8: no GPU addresses for a buffer of %llu KB: %u buffers hold %llu MB, %llu MB free in %u runs, "
-	    "the longest %llu KB; %u more refused since the last line\n", size >> 10, bo_held_count, bo_held_bytes >> 20,
-	    free_bytes >> 20, runs, longest >> 10, unsaid);
-	said_at = now;
-	unsaid = 0;
+	    "the longest %llu KB; %u more refused since the last line; %s NO_RANGE span %llu KB reclaim fence %u\n",
+	    size >> 10, bo_held_count, bo_held_bytes >> 20, free_bytes >> 20, runs, longest >> 10, unsaid[final],
+	    final ? "after reclaim" : "reserve", (size + SMMU_GRANULE) >> 10, pending_fence);
+	said_at[final] = now;
+	unsaid[final] = 0;
+}
+
+/* Called with the client lock still held after the last allocation attempt. */
+void
+adreno8_bo_report_final_no_range(uint64_t size, uint32_t pending_fence)
+{
+	bo_say_no_range(size, true, pending_fence);
 }
 
 /*
@@ -294,7 +309,7 @@ adreno8_bo_reserve(uint64_t size, uint32_t *refusal)
 	    (!adreno8_space_find_range(&adreno8_gpu_space, from, ADRENO8_GPU_IOVA_END, (uint32_t)span, SMMU_GRANULE, &address) &&
 	    (from == ADRENO8_GPU_IOVA_START || !adreno8_space_find_range(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START,
 	    ADRENO8_GPU_IOVA_END, (uint32_t)span, SMMU_GRANULE, &address)))) {
-		bo_say_no_range(size);
+		bo_say_no_range(size, false, 0);
 		*refusal = ADRENO8_BO_REFUSE_NO_RANGE;
 		return 0;
 	}

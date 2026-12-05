@@ -187,6 +187,12 @@ static uint64_t annibale_gpu_address(uint64_t size, uint32_t *refusal) {
     space_used += size;
     uint64_t result = next_address; next_address += size; last_base = result; return result;
 }
+static uint64_t final_no_range_size;
+static uint32_t final_pending_fence;
+static void adreno8_bo_report_final_no_range(uint64_t size, uint32_t fence) {
+    final_no_range_size = size;
+    final_pending_fence = fence;
+}
 static void annibale_gpu_address_free(uint64_t, uint64_t size) { ++freed_addresses; space_used -= size; }
 static bool annibale_gpu_map(uint64_t address, uint64_t phys, bool) {
     /* every 4 KB of a buffer is entered at its own physical page */
@@ -814,6 +820,7 @@ static void reclaim_space() {
     assert(c.gemNew(&request, nullptr, &io) == kIOReturnNoSpace);
     assert(now >= GPU_RECLAIM_WAIT_MS * NSEC_PER_MSEC && !gGPUReported && d.fLeftCount == 1 && !pm->freed);
     assert(c.fBufferCount == 0 && freed_addresses == 0);
+    assert(final_no_range_size == GPU_KEEP_FROM && final_pending_fence == d.fLeft[0].fence);
     fence_done = true; c.clientClose(); c.free(); d.clientClose(); d.free();
 
     /* A long fence is first in the client list; the earlier fence becomes reclaimable

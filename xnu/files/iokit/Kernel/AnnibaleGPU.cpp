@@ -63,6 +63,7 @@ uint64_t annibale_gpu_address(uint64_t size, uint32_t * refusal);
 #define GPU_REFUSE_NOT_READY    1    /* the GPU is going or gone (its health check inside the reservation refused) */
 #define GPU_REFUSE_NO_RANGE     2    /* no free span in the GPU's address space */
 #define GPU_REFUSE_NO_TABLE     3    /* no page table for the span: the table slots or the memory for one */
+void adreno8_bo_report_final_no_range(uint64_t size, uint32_t pending_fence);
 void annibale_gpu_address_free(uint64_t address, uint64_t size);
 void annibale_gpu_space(uint64_t * used, uint32_t * live, uint64_t * largest, unsigned * holes, unsigned * most,
     uint64_t * lost, uint32_t * refused);

@@ -22,6 +22,7 @@ bool adreno8_bo_reset_for_recovery(void);
 #define ADRENO8_BO_REFUSE_NO_RANGE     2   /* no free span in the GPU's address space */
 #define ADRENO8_BO_REFUSE_NO_TABLE     3   /* no page table for the span: the table slots or the memory for one */
 uint64_t adreno8_bo_reserve(uint64_t size, uint32_t *refusal);
+void adreno8_bo_report_final_no_range(uint64_t size, uint32_t pending_fence);
 /* The existing GEM interface identifies only read-only versus writable BOs.
  * Mesa uses it for shader, IB and data pages; all retain READ/EXEC permission. */
 bool adreno8_bo_map(uint64_t address, uint64_t phys, bool read_only);

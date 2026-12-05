@@ -455,6 +455,9 @@ AnnibaleGPUUserClient::reclaimSpace(uint64_t size, uint32_t * refusal, struct gp
 		 * once more before returning no space, without waiting again after failure. */
 		finalRecheck = !gpuWait(pending, GPU_RECLAIM_WAIT_MS - elapsed / NSEC_PER_MSEC);
 	}
+	if (address == 0 && *refusal == GPU_REFUSE_NO_RANGE) {
+		adreno8_bo_report_final_no_range(size, pending);
+	}
 	/* one line a second at most, with what the reclaims since the last one came to */
 	uint64_t since;
 

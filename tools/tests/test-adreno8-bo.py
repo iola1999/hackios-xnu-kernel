@@ -191,6 +191,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
         dup2(fileno(said), 1);
         assert(!bo_reserve(range) && last_refusal == ADRENO8_BO_REFUSE_NO_RANGE);
+        adreno8_bo_report_final_no_range(range, 7);
         fflush(stdout);
         dup2(out, 1);
         rewind(said);
@@ -203,6 +204,13 @@ int main(int argc, char **argv) {
         assert(kb == range >> 10 && buffers == 2 && held == (2 * (mb + 4096)) >> 20 && runs == 2 && unsaid == 0);
         assert(free_mb == (range - PAGE_SIZE - 2 * (mb + 4096)) >> 20);
         assert(longest == (ADRENO8_GPU_IOVA_END - (c + mb + 4096)) >> 10);
+        assert(fgets(line, sizeof(line), said));
+        const char *summary = strstr(line, "after reclaim NO_RANGE span ");
+        unsigned fence;
+        assert(summary && sscanf(summary, "after reclaim NO_RANGE span %llu KB reclaim fence %u", &kb, &fence) == 2);
+        assert(kb == (range + SMMU_GRANULE) >> 10 && fence == 7);
+        fclose(said);
+        close(out);
         release_all(); return 0;
     }
     if (mode == FRAGMENTED_40M) {
@@ -416,7 +424,7 @@ MUTATIONS = (
      "*entry = phys | adreno8_bo_attributes(prot);"),
     ("tables for the first leaf only", "at = ((address + at) | ((1ULL << 21) - 1)) + 1 - address", "at = span"),
     ("a run goes on past an entry in use", "\t\t\t\trun = 0;\n\t\t\t\tcontinue;", "\t\t\t\tcontinue;"),
-    ("a leaf without a table counted in use", "if (pte != NULL && pte[i] != 0) {", "if (pte == NULL || pte[i] != 0) {"),
+    ("a leaf without a table counted in use", "free_bytes += 512u * SMMU_GRANULE;", "free_bytes += 0;"),
     ("a release keeps its bytes", "bo_held_bytes -= size + SMMU_GRANULE;", "bo_held_bytes -= size;"),
 )
 # adreno8_smmu.c's search, which the fixture compiles from the production source
