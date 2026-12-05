@@ -6,7 +6,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 source = (ROOT / "xnu/files/bsd/dev/annibale/annibale_bt_uart.c").read_text()
-registers = source[source.index("#define SE_GENI_STATUS"):source.index("static vm_offset_t", source.index("#define SE_GENI_STATUS"))]
+registers = source[source.index("#define SE_GENI_FORCE_DEFAULT"):source.index("static vm_offset_t", source.index("#define SE_GENI_FORCE_DEFAULT"))]
 def function(signature):
     start = source.index(signature)
     return source[start:source.index("\n}", start) + 2]
@@ -22,11 +22,17 @@ stub = r"""
 #include <string.h>
 """
 model = r"""
-static const uintptr_t se = 0x10000;
+typedef uintptr_t vm_offset_t;
+static const uintptr_t se = 0x10000, gcc = 0x80000;
+static uint32_t rcg[64], rcg_writes, clock_writes, live_clock_writes;
+static bool update_stuck;
 static uint32_t reg[1024], rx_len, rx_fifo_overruns, pops, starts, fifo_word;
 static uint8_t rx_buf[4096];
 #define NSEC_PER_MSEC 1000000u
-static uint32_t uart_oversampling = 16;
+#define BT_BAUD 115200u
+#define BT_BAUD_HIGH 3000000u
+static uint32_t uart_oversampling = 16, se_hz = 7372800, se_clock_select, current_baud;
+static uint32_t stuck_mask, config_writes, commands, aborts;
 static uint64_t ticks = 1;
 static bool emulate_timeout;
 static unsigned ios_reads, payload_writes, log_count;
@@ -43,6 +49,9 @@ static void bt_say(const char *format, ...) {
     va_end(ap);
 }
 static uint32_t rd(uintptr_t addr) {
+    if (addr >= gcc) {
+        return rcg[(addr - gcc - GCC_QUP2_S6_RCG) / 4];
+    }
     unsigned off = addr - se;
     if (off == SE_GENI_IOS) {
         ios_reads++;
@@ -54,8 +63,24 @@ static uint32_t rd(uintptr_t addr) {
     return reg[off / 4];
 }
 static void wr(uintptr_t addr, uint32_t value) {
+    if (addr >= gcc) {
+        unsigned i = (addr - gcc - GCC_QUP2_S6_RCG) / 4;
+        rcg_writes++;
+        live_clock_writes += !!(reg[SE_GENI_STATUS / 4] & (GENI_M_ACTIVE | GENI_S_ACTIVE));
+        rcg[i] = !i && !update_stuck ? value & ~1u : value;
+        return;
+    }
     unsigned off = addr - se;
+    if (off == SE_GENI_CLK_SEL || off == SE_GENI_M_CLK_CFG || off == SE_GENI_S_CLK_CFG) {
+        live_clock_writes += !!(reg[SE_GENI_STATUS / 4] & (GENI_M_ACTIVE | GENI_S_ACTIVE));
+        reg[off / 4] = value;
+        clock_writes++;
+    }
+    if (off == SE_GSI_EVENT_EN || off == SE_GENI_FORCE_DEFAULT) {
+        config_writes++;
+    }
     if (off == SE_GENI_M_CMD0) {
+        commands++;
         reg[SE_GENI_STATUS / 4] |= GENI_M_ACTIVE;
     } else if (off == SE_GENI_TX_FIFO) {
         payload_writes++;
@@ -67,8 +92,16 @@ static void wr(uintptr_t addr, uint32_t value) {
             reg[SE_GENI_M_IRQ_STATUS / 4] |= CMD_DONE;
         }
     } else if (off == SE_GENI_M_CMD_CTRL && value == CMD_CANCEL) {
-        reg[SE_GENI_STATUS / 4] &= ~GENI_M_ACTIVE;
+        if (!(stuck_mask & GENI_M_ACTIVE)) {
+            reg[SE_GENI_STATUS / 4] &= ~GENI_M_ACTIVE;
+        }
         reg[SE_GENI_S_IRQ_STATUS / 4] |= CMD_DONE | S_RX_FIFO_WR_ERR;
+    } else if (off == SE_GENI_S_CMD_CTRL && value == CMD_CANCEL) {
+        if (!(stuck_mask & GENI_S_ACTIVE)) {
+            reg[SE_GENI_STATUS / 4] &= ~GENI_S_ACTIVE;
+        }
+    } else if ((off == SE_GENI_M_CMD_CTRL || off == SE_GENI_S_CMD_CTRL) && value == CMD_ABORT) {
+        aborts++;
     } else if (off == SE_GENI_M_IRQ_CLEAR) {
         reg[SE_GENI_M_IRQ_STATUS / 4] &= ~value;
     } else if (off == SE_GENI_S_IRQ_CLEAR) {
@@ -80,14 +113,91 @@ static void wr(uintptr_t addr, uint32_t value) {
 }
 """
 cases = r"""
+enum baud_case { BAUD_SUCCESS, M_BUSY, S_BUSY, NO_PRESET, UPDATE_TIMEOUT, ALREADY_UPDATING };
+
+static void check_baud(uint32_t baud, bool dfs, enum baud_case status, unsigned oversampling) {
+    uint32_t old_rate = baud == 115200 ? 3000000 : 115200;
+    uint32_t old_hz = old_rate == 115200 ? 7372800 : (old_rate * oversampling);
+    uint32_t m = baud == 115200 ? 384 : oversampling / 4, n = baud == 115200 ? 15625 : 25;
+    uint32_t hz = baud == 115200 ? 7372800 : baud * oversampling;
+    memset(rcg, 0, sizeof(rcg));
+    memset(reg, 0, sizeof(reg));
+    starts = rcg_writes = clock_writes = live_clock_writes = log_count = 0;
+    current_baud = old_rate;
+    se_hz = old_hz;
+    se_clock_select = 2;
+    uart_oversampling = oversampling;
+    rx_len = 2;
+    rx_buf[0] = 4;
+    rx_buf[1] = 14;
+    rcg[RCG_DFSR / 4] = dfs;
+    if (dfs) {
+        for (unsigned i = 0; i < 8; i++) {
+            rcg[RCG_PERF_CFG(i) / 4] = 2u << 8;
+        }
+    }
+    if (status != NO_PRESET) {
+        rcg[RCG_PERF_CFG(5) / 4] = 1u | (6u << 8) | (2u << 12);
+        rcg[RCG_PERF_M(5) / 4] = m;
+        rcg[RCG_PERF_N(5) / 4] = ~(n - m) & 0xffffu;
+    }
+    reg[SE_GENI_STATUS / 4] = GENI_M_ACTIVE | GENI_S_ACTIVE;
+    stuck_mask = status == M_BUSY ? GENI_M_ACTIVE : status == S_BUSY ? GENI_S_ACTIVE : 0;
+    update_stuck = status == UPDATE_TIMEOUT;
+    if (status == ALREADY_UPDATING) {
+        rcg[0] = 1;
+    }
+    bool ok = annibale_bt_uart_set_baud(baud);
+    assert(live_clock_writes == 0);
+    assert(ok == (status == BAUD_SUCCESS));
+    assert(starts == (unsigned)ok && clock_writes == (ok ? 3u : 0u));
+    assert(rcg_writes == (!dfs && (ok || update_stuck) ? 5u : 0u));
+    assert(current_baud == (ok ? baud : old_rate));
+    assert(se_hz == (ok ? hz : old_hz));
+    assert(se_clock_select == (ok ? (dfs ? 5u : 0u) : 2u));
+    assert(rx_len == 2 && rx_buf[0] == 4 && rx_buf[1] == 14 && uart_oversampling == oversampling);
+    if (ok) {
+        uint32_t clock = ((hz / (baud * oversampling)) << 4) | 1u;
+        assert(reg[SE_GENI_M_CLK_CFG / 4] == clock && reg[SE_GENI_S_CLK_CFG / 4] == clock);
+        assert(reg[SE_GENI_CLK_SEL / 4] == se_clock_select);
+    }
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
-    if (strcmp(argv[1], "cancel") == 0) {
+    if (!strncmp(argv[1], "baud-", 5)) {
+        unsigned baud, dfs, status, oversampling;
+        assert(sscanf(argv[1], "baud-%u-%u-%u-%u", &baud, &dfs, &status, &oversampling) == 4);
+        check_baud(baud, dfs, status, oversampling);
+    } else if (strcmp(argv[1], "cancel") == 0) {
         reg[SE_GENI_STATUS / 4] = GENI_M_ACTIVE;
         stop_command(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
         assert(annibale_bt_uart_poll() == 0);
         assert(starts == 1 && rx_fifo_overruns == 1);
         assert(annibale_bt_uart_poll() == 0 && starts == 1 && rx_fifo_overruns == 1);
+    } else if (!strcmp(argv[1], "busy-tx")) {
+        const uint8_t version[] = {1, 0, 0xfc, 1, 0x19};
+        const uint8_t reset[] = {1, 3, 0x0c, 0};
+        emulate_timeout = true;
+        stuck_mask = GENI_M_ACTIVE;
+        assert(!annibale_bt_uart_write(version, sizeof(version)));
+        assert(reg[SE_GENI_STATUS / 4] & GENI_M_ACTIVE);
+        assert(commands == 1 && payload_writes == 2);
+        emulate_timeout = false;
+        assert(!annibale_bt_uart_write(reset, sizeof(reset)));
+        assert(commands == 1 && payload_writes == 2);
+        reg[SE_GENI_STATUS / 4] &= ~GENI_M_ACTIVE;
+        assert(annibale_bt_uart_write(reset, sizeof(reset)));
+        assert(commands == 2 && payload_writes == 3);
+    } else if (!strncmp(argv[1], "configure-", 10)) {
+        stuck_mask = !strcmp(argv[1], "configure-m") ? GENI_M_ACTIVE :
+            !strcmp(argv[1], "configure-s") ? GENI_S_ACTIVE : 0;
+        reg[SE_GENI_STATUS / 4] = GENI_M_ACTIVE | GENI_S_ACTIVE;
+        bool ok = annibale_bt_uart_config(16);
+        assert(ok == (stuck_mask == 0));
+        assert(config_writes == (ok ? 2u : 0) && starts == (ok ? 1u : 0));
+        assert(aborts == (stuck_mask ? 1u : 0));
+        assert(ticks == (stuck_mask ? 2000001u : 1u));
     } else if (!strcmp(argv[1], "trace")) {
         uint8_t command[] = {1, 0, 0xfc, 1, 0x19};
         trace_next_rom_tx = true;
@@ -135,9 +245,13 @@ int main(int argc, char **argv) {
 with tempfile.TemporaryDirectory() as tmp:
     unit = Path(tmp) / "uart.c"
     exe = unit.with_suffix("")
-    unit.write_text("\n".join([stub, registers, model,
+    unit.write_text("\n".join([stub, registers,
+                              source[source.index("#define GCC_QUP2_S6_RCG"):source.index("/* ---- pins")],
+                              model, function("static uint32_t\nrcg_hz("),
                               source[source.index("enum rom_tx_point {"):source.index("uint32_t\nannibale_bt_uart_get_baud(")],
-                              function("static void\nstop_command("),
+                              source[source.index("static bool tx_stop_pending;"):source.index("/* geni_se_config_packing")],
+                              function("static void\npacking("),
+                              function("bool\nannibale_bt_uart_config("), function("bool\nannibale_bt_uart_set_baud("),
                               function("void\nannibale_bt_uart_irq_clear("),
                               function("uint32_t\nannibale_bt_uart_poll("),
                               function("void\nannibale_bt_uart_status("),
@@ -146,10 +260,16 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
                     str(unit), "-o", str(exe)], check=True)
     failures = []
-    for case in ("cancel", "tail", "trace"):
+    checks = ["cancel", "tail", "trace", "busy-tx", "configure-m", "configure-s", "configure-idle"]
+    for rate in (115200, 3000000):
+        for dfs, statuses in ((0, (0, 1, 2, 4, 5)), (1, (0, 1, 2, 3, 5))):
+            for status in statuses:
+                for oversampling in (16, 32):
+                    checks.append(f"baud-{rate}-{dfs}-{status}-{oversampling}")
+    for case in checks:
         result = subprocess.run([str(exe), case], capture_output=True, text=True)
         if result.returncode:
             failures.append(case + ": " + result.stderr.strip())
     if failures:
         raise AssertionError("\n".join(failures))
-print("PASS: independent GENI command completion and FIFO tail reads")
+print("PASS: GENI command completion, FIFO tail reads and baud transitions")

@@ -316,6 +316,8 @@ annibale_bt_uart_open(void)
 	return true;
 }
 
+static bool tx_stop_pending;
+
 /* a running M (TX) or S (RX) command stopped: cancel, abort if that is not enough */
 static void
 stop_command(uint32_t ctrl, uint32_t active)
@@ -329,6 +331,21 @@ stop_command(uint32_t ctrl, uint32_t active)
 	/* The other sequencer can complete while cancellation is in progress. */
 	uint32_t clear = ctrl == SE_GENI_M_CMD_CTRL ? SE_GENI_M_IRQ_CLEAR : SE_GENI_S_IRQ_CLEAR;
 	wr(se + clear, 0xffffffffu);
+	if (active == GENI_M_ACTIVE) {
+		tx_stop_pending = (rd(se + SE_GENI_STATUS) & GENI_M_ACTIVE) != 0;
+	}
+}
+
+static bool
+stop_uart_commands(void)
+{
+	stop_command(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
+	stop_command(SE_GENI_S_CMD_CTRL, GENI_S_ACTIVE);
+	if (rd(se + SE_GENI_STATUS) & (GENI_M_ACTIVE | GENI_S_ACTIVE)) {
+		bt_say("bt: stop: UART sequencer still active after cancel and abort\n");
+		return false;
+	}
+	return true;
 }
 
 /* geni_se_config_packing(8 bits, 4 per word, LSB first): FIFO words carry the bytes in order */
@@ -358,8 +375,9 @@ annibale_bt_uart_config(uint32_t oversampling)
 		return false;
 	}
 	rx_depth = rx_depth ? rx_depth : 16;
-	stop_command(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
-	stop_command(SE_GENI_S_CMD_CTRL, GENI_S_ACTIVE);
+	if (!stop_uart_commands()) {
+		return false;
+	}
 	/* geni_se_init and FIFO mode */
 	wr(se + SE_GSI_EVENT_EN, 0);
 	wr(se + SE_GENI_CGC_CTRL, rd(se + SE_GENI_CGC_CTRL) | 0x7f);
@@ -409,78 +427,64 @@ annibale_bt_uart_set_baud(uint32_t baud)
 {
 	vm_offset_t r = gcc + GCC_QUP2_S6_RCG;
 	uint32_t oversampling = uart_oversampling;
-	uint32_t divider, rx_depth;
+	uint32_t clock_hz = 0, select = 0;
 
-	if (baud != 115200u && baud != 3000000u) {
+	if (baud != BT_BAUD && baud != BT_BAUD_HIGH) {
 		bt_say("bt: stop: uart: unsupported baud %u (supported: 115200, 3000000)\n", baud);
 		return false;
 	}
-	if (rd(r + RCG_DFSR) & 1) {
-		se_hz = 0;
+	if (rd(r) & 1) {
+		bt_say("bt: stop: previous s6 clock update is pending\n");
+		return false;
+	}
+	bool dfs = (rd(r + RCG_DFSR) & 1) != 0;
+	if (dfs) {
 		for (uint32_t level = 0; level < 8; level++) {
 			uint32_t hz = rcg_hz(rd(r + RCG_PERF_CFG(level)), rd(r + RCG_PERF_M(level)), rd(r + RCG_PERF_N(level)));
 
-			if (hz != 0 && hz % (baud * oversampling) == 0 && (se_hz == 0 || hz < se_hz)) {
-				se_hz = hz;
-				se_clock_select = level;
+			if (hz != 0 && hz % (baud * oversampling) == 0 && (clock_hz == 0 || hz < clock_hz)) {
+				clock_hz = hz;
+				select = level;
 			}
 		}
-		if (se_hz == 0) {
-			bt_say("bt: stop: clock: no DFS preset rate divides into %u x 16\n", baud);
+		if (clock_hz == 0) {
+			bt_say("bt: stop: clock: no DFS preset rate divides into %u x %u\n", baud, oversampling);
 			return false;
 		}
-		bt_say("bt: clock: s6 DFS preset %u selected for %u baud (%u Hz)\n", se_clock_select, baud, se_hz);
-	} else if (baud == 3000000u) {
-		/* The 300 MHz parent supplies 48 or 96 MHz for the oversampling seen at ROM startup. */
-		uint32_t m = oversampling / 4u, n = 25, d = n, mask = 0xffff;
-
-		wr(r + 8, m & mask);
-		wr(r + 0xc, ~(n - m) & mask);
-		wr(r + 0x10, ~d & mask);
-		wr(r + 4, (rd(r + 4) & (1u << 20)) | 1u | 6u << 8 | 2u << 12);
-		wr(r, rd(r) | 1);
-		for (int i = 0; i < 1000 && (rd(r) & 1); i++) {
-			us(1);
-		}
-		se_hz = rcg_hz(rd(r + 4), rd(r + 8), rd(r + 0xc));
-		se_clock_select = 0;
-		bt_say("bt: clock: s6 switched to 3 Mbaud RCG (%u Hz, update %s)\n", se_hz,
-		    (rd(r) & 1) ? "PENDING" : "taken");
-	} else {
-		/* 115200 baud: GPLL0 even through M/N 384/15625 = 7.3728 MHz */
-		uint32_t m = 384, n = 15625, d = n, mask = 0xffff;
-
-		wr(r + 8, m & mask);
-		wr(r + 0xc, ~(n - m) & mask);
-		d = d < m ? m : d > 2 * (n - m) ? 2 * (n - m) : d;
-		wr(r + 0x10, ~d & mask);
-		wr(r + 4, (rd(r + 4) & (1u << 20)) | 1u | 6u << 8 | 2u << 12);
-		wr(r, rd(r) | 1);
-		for (int i = 0; i < 1000 && (rd(r) & 1); i++) {
-			us(1);
-		}
-		se_hz = rcg_hz(rd(r + 4), rd(r + 8), rd(r + 0xc));
-		se_clock_select = 0;
-		bt_say("bt: clock: s6 switched to 115200 baud RCG (%u Hz, update %s)\n", se_hz,
-		    (rd(r) & 1) ? "PENDING" : "taken");
 	}
-
-	if ((rd(r) & 1) || se_hz == 0 || se_hz % (baud * oversampling) != 0) {
-		bt_say("bt: stop: clock: s6 rate %u Hz cannot divide into %u x %u\n", se_hz, baud, oversampling);
+	if (!stop_uart_commands()) {
 		return false;
 	}
+	if (!dfs) {
+		/* GPLL0 even (300 MHz) supplies either rate through its M/N divider. */
+		uint32_t m = baud == BT_BAUD ? 384 : oversampling / 4u;
+		uint32_t n = baud == BT_BAUD ? 15625 : 25;
 
-	divider = se_hz / (baud * oversampling);
-	rx_depth = rd(se + SE_HW_PARAM_1) >> 16 & 0x3f;
+		wr(r + 8, m);
+		wr(r + 0xc, ~(n - m) & 0xffffu);
+		wr(r + 0x10, ~n & 0xffffu);
+		wr(r + 4, (rd(r + 4) & (1u << 20)) | 1u | 6u << 8 | 2u << 12);
+		wr(r, rd(r) | 1);
+		for (int i = 0; i < 1000 && (rd(r) & 1); i++) {
+			us(1);
+		}
+		clock_hz = rcg_hz(rd(r + 4), rd(r + 8), rd(r + 0xc));
+		if ((rd(r) & 1) || clock_hz == 0 || clock_hz % (baud * oversampling) != 0) {
+			bt_say("bt: stop: clock: s6 rate %u Hz, update %#x, requested %u x %u\n", clock_hz,
+			    rd(r), baud, oversampling);
+			return false;
+		}
+	}
+	uint32_t divider = clock_hz / (baud * oversampling);
+	uint32_t rx_depth = rd(se + SE_HW_PARAM_1) >> 16 & 0x3f;
 	rx_depth = rx_depth ? rx_depth : 16;
 
-	stop_command(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
-	stop_command(SE_GENI_S_CMD_CTRL, GENI_S_ACTIVE);
-
-	wr(se + SE_GENI_CLK_SEL, se_clock_select);
+	wr(se + SE_GENI_CLK_SEL, select);
 	wr(se + SE_GENI_M_CLK_CFG, divider << 4 | 1);
 	wr(se + SE_GENI_S_CLK_CFG, divider << 4 | 1);
 	wr(se + SE_GENI_S_CMD0, UART_START_READ << OPCODE_SHIFT);
+	se_hz = clock_hz;
+	se_clock_select = select;
 	current_baud = baud;
 	bt_say("bt: uart: baud switched to %u, divider %u of %u Hz, RX FIFO %u words\n", baud, divider, se_hz, rx_depth);
 	return true;
@@ -582,6 +586,12 @@ uart_fifo_write(const uint8_t *data, uint32_t length)
 	uint32_t depth = rd(se + SE_HW_PARAM_0) >> 16 & 0x3f;
 	uint64_t span, deadline;
 
+	if (tx_stop_pending) {
+		if (rd(se + SE_GENI_STATUS) & GENI_M_ACTIVE) {
+			return false;
+		}
+		tx_stop_pending = false;
+	}
 	depth = depth ? depth : 16;
 	nanoseconds_to_absolutetime(1000ULL * NSEC_PER_MSEC, &span);
 	deadline = mach_absolute_time() + span;

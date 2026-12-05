@@ -717,7 +717,13 @@ annibale_bt_start(void)
 		steps = 4;
 	}
 	bt_say("bt: start: steps 1 to %u on SE14\n", steps);
-	if (kernel_thread_start(bt_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
+	kern_return_t error = kernel_thread_start(bt_thread, (void *)(uintptr_t)steps, &thread);
+	if (error == KERN_SUCCESS) {
 		thread_deallocate(thread);
+	} else {
+		bt_say("bt: cannot start bring-up thread (%d)\n", error);
+		if (steps >= 4) {
+			annibale_bt_ios_ended();
+		}
 	}
 }

@@ -233,8 +233,15 @@ static uint32_t mock_uart_writes;
 static uint32_t mock_baud = 115200u;
 static uint8_t mock_bd_addr[6] = { 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
 
-static void lck_mtx_lock(lck_mtx_t *l) { (void)l; }
-static void lck_mtx_unlock(lck_mtx_t *l) { (void)l; }
+static bool locked;
+static void lck_mtx_lock(lck_mtx_t *l) {
+    assert(l == bt_ring_lock && !locked);
+    locked = true;
+}
+static void lck_mtx_unlock(lck_mtx_t *l) {
+    assert(l == bt_ring_lock && locked);
+    locked = false;
+}
 static void wakeup(void *ch) { (void)ch; }
 static void selwakeup(struct selinfo *s) { (void)s; }
 static void delay_for_interval(uint64_t n, uint64_t u) { (void)n; (void)u; }
@@ -251,8 +258,19 @@ static void annibale_bt_uart_take(uint32_t n) {
 static bool annibale_bt_uart_write(const uint8_t *d, uint32_t n) {
     (void)d; (void)n; mock_uart_writes++; return mock_uart_write_ok;
 }
+#define annibale_bt_hex(...) ((void)0)
 static uint32_t annibale_bt_uart_get_baud(void) { return mock_baud; }
-static bool annibale_bt_uart_set_baud(uint32_t b) { mock_baud = b; return true; }
+static bool reject_switch;
+static unsigned baud_calls;
+static bool annibale_bt_uart_set_baud(uint32_t b) {
+    assert(locked);
+    baud_calls++;
+    if (reject_switch && b != mock_baud) {
+        return false;
+    }
+    mock_baud = b;
+    return true;
+}
 static errno_t kern_nexus_get_pbufpool(kern_nexus_t nx, kern_pbufpool_t *tx, kern_pbufpool_t *rx) {
     (void)nx; *tx = (void *)0x1001; *rx = (void *)0x1002; return 0;
 }
@@ -349,6 +367,19 @@ int main(void) {
     assert(mock_uart_writes == 1u && bt_ring_used() == 7u && bt_ring[6] == 0x12);
     mock_uart_write_ok = true;
 
+    const uint8_t completion[] = {4, 14, 4, 1, 0x48, 0xfc, 0};
+    for (unsigned fail = 0; fail < 2; fail++) {
+        bt_ring_in = bt_ring_out = bt_ring_staged = 0;
+        memcpy(mock_uart_rx, completion, sizeof(completion));
+        mock_uart_rx_len = sizeof(completion);
+        mock_baud = 115200;
+        mock_uart_writes = baud_calls = 0;
+        reject_switch = fail;
+        assert(bt_ios_put(baud_cmd, sizeof(baud_cmd)) == (fail ? EIO : 0));
+        assert(mock_baud == (fail ? 115200u : 3000000u));
+        assert(mock_uart_writes == 1 && baud_calls == (fail ? 2u : 1u) && !locked);
+    }
+
     /* 5. nvm_edits patches tag 2 with AnnibaleBTGetAddress() in little-endian wire order. */
     uint8_t nvm_blob[4 + 12 + 2 + 12 + 6] = {
         0x02, 32, 0, 0,
@@ -391,7 +422,7 @@ def main() -> int:
     ios_funcs = "\n".join(cut_function(ios_text, fn) for fn in (
         "bt_ring_used", "bt_finish_wire_frame", "bt_insert_reply", "bt_ring_fill",
         "bt_uart_send_locked", "btsk_pre_connect", "btsk_connected",
-        "btsk_pre_disconnect", "btsk_disconnected", "bt_answer_vendor"))
+        "btsk_pre_disconnect", "btsk_disconnected", "bt_answer_vendor", "bt_ios_put"))
     ios_source = IOS_HARNESS.replace("@BT_RING_DEFINE@", ring_define).replace("@IOS_FUNCS@", ios_funcs).replace("@NVM_EDITS@", cut_function(text, "nvm_edits"))
     with tempfile.TemporaryDirectory() as td:
         c = Path(td) / "bt_hci_event.c"

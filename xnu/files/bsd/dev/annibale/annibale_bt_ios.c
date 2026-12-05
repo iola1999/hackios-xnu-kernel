@@ -538,12 +538,16 @@ bt_kctl_connect(kern_ctl_ref ref __unused, struct sockaddr_ctl *sac, void **unit
 		ms(50);
 	}
 	int ready = __atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE);
-	bt_kctl_unit = sac->sc_unit;
 	*unitinfo = NULL;
+	if (!ready) {
+		bt_say("bt: control socket unit %u unavailable after %d ms\n", sac->sc_unit, waited);
+		return ENXIO;
+	}
+	bt_kctl_unit = sac->sc_unit;
 	bt_kctl_up = 1;
 	bt_say("bt: connected to com.apple.uart.sk.bluetooth (unit %u, waited %d ms, ready %d)\n",
 	    sac->sc_unit, waited, ready);
-	return ready ? 0 : ENXIO;
+	return 0;
 }
 
 static errno_t
@@ -720,12 +724,11 @@ bt_answer_vendor(const uint8_t *packet, uint32_t n)
 		}
 	}
 	if (packet[1] == 0x48 && packet[2] == 0xfc) {
-		uint32_t old_baud = annibale_bt_uart_get_baud();
 		uint32_t req_baud = (n > 4 && packet[4] == 0x0e) ? 3000000u : 115200u;
 		bool chip_acked = false;
 
-		bt_say("bt: baud transition: sending vendor command 0xFC48 (param %#x for %u baud, current %u)\n",
-		    n > 4 ? packet[4] : 0, req_baud, old_baud);
+		bt_say("bt: baud transition: sending vendor command 0xFC48 (param %#x for %u baud)\n",
+		    n > 4 ? packet[4] : 0, req_baud);
 
 		/* 1. 向物理芯片下发指令并检查返回值 */
 		if (!bt_uart_send_locked(packet, n)) {
@@ -776,11 +779,15 @@ bt_answer_vendor(const uint8_t *packet, uint32_t n)
 		delay_for_interval(10, NSEC_PER_MSEC);
 
 		/* 4. 切换主机串口时钟，失败时执行降级回滚 */
+		lck_mtx_lock(bt_ring_lock);
+		uint32_t old_baud = annibale_bt_uart_get_baud();
 		if (!annibale_bt_uart_set_baud(req_baud)) {
 			bt_say("bt: stop: host UART switch to %u failed; performing rollback to %u baud\n", req_baud, old_baud);
 			(void)annibale_bt_uart_set_baud(old_baud ? old_baud : 115200u);
-			return true;
+			lck_mtx_unlock(bt_ring_lock);
+			return -EIO;
 		}
+		lck_mtx_unlock(bt_ring_lock);
 
 		delay_for_interval(10, NSEC_PER_MSEC);
 		bt_say("bt: baud transition to %u completed successfully\n", req_baud);
