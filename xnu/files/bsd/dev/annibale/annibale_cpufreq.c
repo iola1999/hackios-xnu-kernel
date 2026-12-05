@@ -7,7 +7,7 @@
  * levels by index (attribute bit 25), and the boot loader leaves domain 1 at its slowest, 1017.6 MHz.
  *
  * Boot-arg cpufreq=2 only reports: the protocol, every domain with its levels and the level it is
- * at, how fast a chain of adds runs, and every 30 s the temperatures. cpufreq=1 runs a governor for
+ * at, how fast a chain of adds runs, and every 30 s the firmware levels and temperatures. cpufreq=1 runs a governor for
  * each domain with a core of ours, every TICK_MS:
  *   - the busiest of its cores decides: the slowest level that would have left it 80% busy, at once
  *     when that is faster, and only after DOWN_MS of wanting less when it is slower;
@@ -343,11 +343,37 @@ temperatures(char *line, size_t size)
 	return at;
 }
 
+/* PERF_LEVEL_GET returns the key in the firmware's level table. */
+static bool
+perf_read_level(uint32_t d, uint32_t *index)
+{
+	const __typeof__(perf_domain[0]) *pd = &perf_domain[d];
+	uint32_t key, words = 1;
+	int32_t status = scmi_call(PERF_LEVEL_GET, &d, 1, &key, &words);
+
+	if (status != 0) {
+		tell("cpufreq: SCMI domain %u: level query failed (status %d)\n", d, status);
+		return false;
+	}
+	if (words == 0) {
+		tell("cpufreq: SCMI domain %u: level reply has no key\n", d);
+		return false;
+	}
+	for (uint32_t i = 0; i < pd->count; i++) {
+		if (pd->key[i] == key) {
+			*index = i;
+			return true;
+		}
+	}
+	tell("cpufreq: SCMI domain %u: unknown firmware level key %u\n", d, key);
+	return false;
+}
+
 /* Its attributes and levels (kept, slowest first, with the ceiling and the boost floor among them) to the log. */
 static void
 perf_describe(uint32_t d, uint32_t version)
 {
-	uint32_t out[SHMEM_WORDS], words, attributes, ceiling, level = 0, cap = CEILING_MHZ;
+	uint32_t out[SHMEM_WORDS], words, attributes, ceiling, cap = CEILING_MHZ;
 	uint32_t entry = version >= 0x40000 ? 5 : 3;    /* words a level takes (4.0 adds a frequency and an index) */
 	char name[17] = { 0 }, list[200];
 	__typeof__(perf_domain[0]) *pd = &perf_domain[d];
@@ -409,23 +435,19 @@ perf_describe(uint32_t d, uint32_t version)
 			at += snprintf(list + at, sizeof(list) - at, " %u/%u", pd->khz[i] / 1000, pd->key[i]);
 		}
 	}
-	words = 1;
-	status = scmi_call(PERF_LEVEL_GET, &d, 1, &level, &words);
-	pd->boot = pd->ceiling = pd->boost = 0;
+	pd->ceiling = pd->boost = 0;
 	for (uint32_t i = 0; i < pd->count; i++) {
-		pd->boot = pd->key[i] == level ? i : pd->boot;
 		pd->ceiling = ceiling == 0 || pd->khz[i] <= ceiling ? i : pd->ceiling;
 	}
 	for (uint32_t i = 0; i <= pd->ceiling && i < pd->count; i++) {
 		pd->boost = pd->khz[i] <= BOOST_MHZ * 1000 ? i : pd->boost;
 	}
-	pd->now = pd->boot;
 	pd->limit = pd->ceiling;
 	tell("cpufreq: SCMI domain %u: %u levels (MHz/%s):%s\n", d, pd->count, indexing ? "index" : "value", list);
-	if (pd->count == 0 || status != 0 || words < 1) {
-		tell("cpufreq: SCMI domain %u: level unknown (status %d)\n", d, status);
+	if (pd->count == 0 || !perf_read_level(d, &pd->boot)) {
 		return;
 	}
+	pd->now = pd->boot;
 	tell("cpufreq: SCMI domain %u: at %u MHz; at most %u MHz, at least %u MHz for %u ms after a touch\n", d,
 	    pd->khz[pd->boot] / 1000, pd->khz[pd->ceiling] / 1000, pd->khz[pd->boost] / 1000, BOOST_MS);
 	pd->known = (attributes & PERF_LEVEL_SET_ALLOWED) != 0;
@@ -557,7 +579,17 @@ report(uint64_t span)
 		uint64_t ns, hot_ns = 0;
 		uint32_t seen = 0, swung = 0;
 
-		if (!pd->ours || !pd->known || span == 0) {
+		if (!pd->ours || span == 0) {
+			continue;
+		}
+		if (mode == 2 && pd->count != 0) {
+			uint32_t level;
+			if (perf_read_level(d, &level)) {
+				tell("cpufreq: SCMI domain %u: firmware level %u (%u kHz) at end of window %u\n",
+				    d, pd->key[level], pd->khz[level], reports);
+			}
+		}
+		if (!pd->known) {
 			continue;
 		}
 		at = snprintf(line, sizeof(line), "cpufreq: domain %u in %llu s:", d, span / NSEC_PER_SEC);
@@ -569,8 +601,12 @@ report(uint64_t span)
 			pd->at[i] = 0;
 		}
 		absolutetime_to_nanoseconds(pd->asking, &ns);
-		at = catf(line, at, sizeof(line), "; %u changes, %llu us each; %u times at the limit; ", pd->changes,
-		    pd->changes ? ns / 1000 / pd->changes : 0, pd->hot_entries);
+		if (governing) {
+			at = catf(line, at, sizeof(line), "; %u changes, %llu us each; %u times at the limit; ", pd->changes,
+			    pd->changes ? ns / 1000 / pd->changes : 0, pd->hot_entries);
+		} else {
+			at = catf(line, at, sizeof(line), " ");
+		}
 		if (pd->hottest == NO_READING) {
 			at = catf(line, at, sizeof(line), "no reading");
 		} else {
@@ -608,14 +644,14 @@ report(uint64_t span)
 			absolutetime_to_nanoseconds(pd->hot_at[i], &ns);
 			hot_ns += ns;
 		}
-		at = snprintf(line, sizeof(line), "cpufreq: domain %u hot ticks %u of %u, %llu ms of %llu ms:", d, pd->hot_ticks,
-		    pd->ticks, hot_ns / NSEC_PER_MSEC, span / NSEC_PER_MSEC);
+		at = snprintf(line, sizeof(line), "cpufreq: domain %u hot ticks %u of %u, %llu ms of %llu ms%s", d, pd->hot_ticks,
+		    pd->ticks, hot_ns / NSEC_PER_MSEC, span / NSEC_PER_MSEC, (governing || hot_ns == 0) ? ":" : "");
 		if (hot_ns == 0) {
 			catf(line, at, sizeof(line), " none");
 		} else {
 			for (uint32_t i = 0; i < pd->count && at < (int)sizeof(line) - 24; i++) {
 				absolutetime_to_nanoseconds(pd->hot_at[i], &ns);
-				if (ns * 100 / hot_ns != 0) {
+				if (governing && ns * 100 / hot_ns != 0) {
 					at = catf(line, at, sizeof(line), " %u MHz %llu%%", pd->khz[i] / 1000, ns * 100 / hot_ns);
 				}
 				pd->hot_at[i] = 0;
@@ -753,7 +789,9 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 			}
 			pd->prev = valid ? t : NO_READING;
 			if (!governing || pd->refused) {
-				pd->at[pd->now] += now - level_since[d];
+				if (governing) {
+					pd->at[pd->now] += now - level_since[d];
+				}
 				level_since[d] = now;
 				continue;
 			}

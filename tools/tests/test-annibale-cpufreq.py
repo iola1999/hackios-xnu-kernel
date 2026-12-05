@@ -67,6 +67,8 @@ static const uint32_t device_khz[16] = { 1017600, 1209600, 1401600, 1689600, 195
     2841600, 3072000, 3283200, 3513600, 3801600, 4089600, 4204800, 4320000 };
 static uint32_t shmem[0x80], doorbell[0xc0], tsens[3][0x80];
 static uint32_t version, indexing, batch, sustained_khz, descending, level_key[2];
+static uint32_t get_words[2], level_gets[2];
+static int32_t get_status[2];
 static uint32_t sets, set_domain[256], set_key[256], deny_set, never_free;
 static uint32_t cfg_mode, cap_mhz, cap_given, threads, wakeups;
 static uint64_t now_ns, idle_ns[2];
@@ -201,7 +203,14 @@ static void firmware(void)
         if (deny_set || !ok) { status = deny_set ? -3 : -2; break; }
         set_domain[sets] = in[0]; set_key[sets++] = in[1]; level_key[in[0]] = in[1]; break;
     }
-    case 0x8: out[0] = level_key[in[0]]; words = 1; break;
+    case 0x8: {
+        uint32_t d = in[0];
+        level_gets[d]++;
+        out[0] = level_key[d];
+        words = get_words[d];
+        status = get_status[d];
+        break;
+    }
     default: status = -1;
     }
     shmem[7] = (uint32_t)status;
@@ -230,6 +239,9 @@ static void reset(uint32_t m)
     shmem[1] = 1;
     version = 0x40000; indexing = 1; batch = 8; sustained_khz = 4089600; descending = 0;
     level_key[0] = 8; level_key[1] = 0;
+    get_words[0] = get_words[1] = 1;
+    get_status[0] = get_status[1] = 0;
+    level_gets[0] = level_gets[1] = 0;
     sets = deny_set = never_free = threads = wakeups = ticks = nlines = 0;
     busy_now = 50; temp_now = 400; touch_at = 0; governing = false;
     cfg_mode = m;
@@ -429,6 +441,56 @@ int main(void)
     busy_now = 1000;
     run(1);
     assert(sets == 1 && set_key[0] == device_khz[2]);
+
+    /* An unrecognized key, a status-only reply and a firmware error all leave this domain idle. */
+    for (unsigned failure = 0; failure < 3; failure++) {
+        reset(1);
+        topology.cpus[0].phys_id = 0;
+        if (failure == 0) {
+            level_key[1] = 99;
+        } else if (failure == 1) {
+            get_words[1] = 0;
+        } else {
+            get_status[1] = -3;
+        }
+        annibale_cpufreq_init();
+        assert(perf_domain[0].known && !perf_domain[1].known);
+        busy_now = 1000;
+        run(620);
+        assert(sets > 0 && level_gets[0] == 1 && level_gets[1] == 1);
+        for (unsigned i = 0; i < sets; i++) {
+            assert(set_domain[i] == 0);
+        }
+        topology.cpus[0].phys_id = 0x10100;
+    }
+
+    /* Firmware can change levels independently while the driver only reports. */
+    reset(2);
+    annibale_cpufreq_init();
+    level_key[1] = 4;
+    run(610);
+    assert(sets == 0 && level_gets[0] == 1 && level_gets[1] == 2);
+    bool sampled = false;
+    for (unsigned i = 0; i < nlines && i < LINES; i++) {
+        if (strstr(lines[i], "domain 1: firmware level 4 (1958400 kHz)")) {
+            sampled = true;
+        }
+        assert(!strstr(lines[i], "1017 MHz 100%"));
+    }
+    assert(sampled);
+    level_key[1] = 99;
+    unsigned last_report = nlines;
+    run(610);
+    assert(sets == 0 && level_gets[1] == 3);
+    bool unknown = false;
+    for (unsigned i = last_report; i < nlines; i++) {
+        const char *message = lines[i % LINES];
+        assert(!strstr(message, "domain 1: firmware level 4"));
+        if (strstr(message, "domain 1: unknown firmware level key 99")) {
+            unknown = true;
+        }
+    }
+    assert(unknown);
 
     /* a channel that never comes free: nothing set, no thread */
     reset(1);
