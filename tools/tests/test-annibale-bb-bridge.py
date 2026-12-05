@@ -20,6 +20,7 @@ HARNESS = r'''
 #include <string.h>
 #include "annibale_bb_qmux.h"
 #include "annibale_bb_board.h"
+#include "annibale_bb_sahara.h"
 
 /* The modem's services in this test: WDS 1 at 0:40, NAS 3 at 0:41, UIM 0x0b at 0:42. */
 static int servers_gone;
@@ -273,10 +274,105 @@ static void test_device_tree_node(void) {
     }
 }
 
+/* the host (BBUpdater) side of the Sahara exchange, scripted per docs/analysis/2026-11-30-ro-baseband-sahara.md */
+static uint32_t sah_hello_resp(uint8_t *f) {
+    bbs_wr32(f + 0, BBS_CMD_HELLO_RESP); bbs_wr32(f + 4, 48u);
+    bbs_wr32(f + 8, 2u); bbs_wr32(f + 12, 1u); bbs_wr32(f + 16, 0u); bbs_wr32(f + 20, BBS_MODE_PENDING);
+    memset(f + 24, 0, 24); return 48u;
+}
+static uint32_t sah_done(uint8_t *f) { bbs_wr32(f + 0, BBS_CMD_DONE); bbs_wr32(f + 4, 8u); return 8u; }
+
+static void test_sahara(void) {
+    struct bbs_dev d;
+    struct bbs_result r;
+    uint8_t host[8192];
+    uint32_t n, sent, part;
+
+    /* the minimal path: Hello -> HelloResponse -> ReadData(id21) -> segmented payload -> End -> Done -> DoneResponse(Complete) */
+    bbs_init(&d);
+    assert(d.state == BBS_IDLE && d.image_id == BBS_IMAGE_ID);
+    n = bbs_hello(out, sizeof out);
+    assert(n == 48 && bbs_rd32(out) == BBS_CMD_HELLO && bbs_rd32(out + 4) == 48);
+    assert(bbs_rd32(out + 8) == 2 && bbs_rd32(out + 12) == 1 && bbs_rd32(out + 16) == 0 && bbs_rd32(out + 20) == BBS_MODE_PENDING);
+    for (unsigned i = 24; i < 48; i++) assert(out[i] == 0);
+    d.state = BBS_WAIT_HELLO_RESP;   /* the bridge marks Hello queued */
+
+    n = sah_hello_resp(host);
+    r = bbs_host_write(&d, host, n, out, sizeof out);
+    assert(r.action == BBS_SEND && r.len == 20);
+    assert(bbs_rd32(out) == BBS_CMD_READ_DATA && bbs_rd32(out + 4) == 20);
+    assert(bbs_rd32(out + 8) == BBS_IMAGE_ID && bbs_rd32(out + 12) == 0 && bbs_rd32(out + 16) == BBS_CHUNK);
+    assert(d.state == BBS_WAIT_PAYLOAD);
+
+    /* payload arrives in several writes; nothing goes back until the chunk is whole */
+    sent = 0;
+    while (sent < BBS_CHUNK) {
+        part = BBS_CHUNK - sent; if (part > 1000) part = 1000;
+        memset(host, 0xA5, part);
+        r = bbs_host_write(&d, host, part, out, sizeof out);
+        sent += part;
+        if (sent < BBS_CHUNK) assert(r.action == BBS_DROP);
+    }
+    assert(r.action == BBS_SEND && r.len == 16);
+    assert(bbs_rd32(out) == BBS_CMD_END_IMAGE && bbs_rd32(out + 4) == 16 && bbs_rd32(out + 8) == BBS_IMAGE_ID && bbs_rd32(out + 12) == 0);
+    assert(d.state == BBS_WAIT_DONE && d.bytes_taken == BBS_CHUNK);
+
+    n = sah_done(host);
+    r = bbs_host_write(&d, host, n, out, sizeof out);
+    assert(r.action == BBS_SEND && r.len == 12);
+    assert(bbs_rd32(out) == BBS_CMD_DONE_RESP && bbs_rd32(out + 4) == 12 && bbs_rd32(out + 8) == BBS_MODE_COMPLETE);
+    assert(d.state == BBS_COMPLETE);
+
+    /* a single-write payload also ends the image */
+    bbs_init(&d); d.state = BBS_WAIT_HELLO_RESP;
+    n = sah_hello_resp(host); r = bbs_host_write(&d, host, n, out, sizeof out); assert(r.action == BBS_SEND);
+    memset(host, 0x5A, BBS_CHUNK);
+    r = bbs_host_write(&d, host, BBS_CHUNK, out, sizeof out);
+    assert(r.action == BBS_SEND && bbs_rd32(out) == BBS_CMD_END_IMAGE && d.bytes_taken == BBS_CHUNK);
+
+    /* Maverick (type 165) and Command Mode (Command Ready, type 11) fail closed */
+    bbs_init(&d); d.state = BBS_WAIT_HELLO_RESP;
+    bbs_wr32(host, 165u); bbs_wr32(host + 4, 240u); memset(host + 8, 0, 232);
+    r = bbs_host_write(&d, host, 240u, out, sizeof out);
+    assert(r.action == BBS_DROP && d.state == BBS_FAILED);
+    bbs_init(&d); d.state = BBS_WAIT_HELLO_RESP;
+    bbs_wr32(host, 11u); bbs_wr32(host + 4, 8u);
+    r = bbs_host_write(&d, host, 8u, out, sizeof out);
+    assert(r.action == BBS_DROP && d.state == BBS_FAILED);
+
+    /* short frames and bad declared lengths fail closed */
+    bbs_init(&d); d.state = BBS_WAIT_HELLO_RESP;
+    r = bbs_host_write(&d, host, 4u, out, sizeof out);
+    assert(r.action == BBS_DROP && d.state == BBS_FAILED);
+    bbs_init(&d); d.state = BBS_WAIT_HELLO_RESP;
+    bbs_wr32(host, BBS_CMD_HELLO_RESP); bbs_wr32(host + 4, 4u);
+    r = bbs_host_write(&d, host, 8u, out, sizeof out);
+    assert(r.action == BBS_DROP && d.state == BBS_FAILED);
+    bbs_init(&d); d.state = BBS_WAIT_HELLO_RESP;
+    bbs_wr32(host, BBS_CMD_HELLO_RESP); bbs_wr32(host + 4, 64u);
+    r = bbs_host_write(&d, host, 48u, out, sizeof out);
+    assert(r.action == BBS_DROP && d.state == BBS_FAILED);
+
+    /* state misordering: Done before End, HelloResponse while waiting for Done */
+    bbs_init(&d); d.state = BBS_WAIT_HELLO_RESP;
+    n = sah_done(host); r = bbs_host_write(&d, host, n, out, sizeof out);
+    assert(r.action == BBS_DROP && d.state == BBS_FAILED);
+    bbs_init(&d); d.state = BBS_WAIT_DONE;
+    n = sah_hello_resp(host); r = bbs_host_write(&d, host, n, out, sizeof out);
+    assert(r.action == BBS_DROP && d.state == BBS_FAILED);
+
+    /* the builders drop rather than truncate when the output room is too small */
+    assert(bbs_hello(out, 8) == 0);
+    assert(bbs_read_data(out, 8, BBS_IMAGE_ID, 0, BBS_CHUNK) == 0);
+    assert(bbs_end_image(out, 8, BBS_IMAGE_ID, 0) == 0);
+    assert(bbs_done_resp(out, 8, BBS_MODE_COMPLETE) == 0);
+}
+
 int main(void) {
     test_qmux();
     test_board();
     test_device_tree_node();
+    test_sahara();
     puts("bb bridge host test: PASS");
     return 0;
 }
@@ -349,6 +445,7 @@ static void IOLockLock(int) {}
 static void IOLockUnlock(int) {}
 static void IOLog(const char *, ...) {}
 static void bb_cancel_reads(uint32_t, void *, bool) {}
+static void bb_sahara_open(uint32_t) {}
 static uint64_t expected[3];
 static unsigned sends, releases;
 static bool owned, fail_send;

@@ -44,6 +44,7 @@ void annibale_bb_report(void);
 
 #include "../../bsd/dev/annibale/annibale_bb_board.h"
 #include "../../bsd/dev/annibale/annibale_bb_qmux.h"
+#include "../../bsd/dev/annibale/annibale_bb_sahara.h"
 
 #define BB_FRAME_MAX            65536u  /* one read or write: a QMUX frame is at most 65536 bytes */
 /* Frames waiting for ABM on one channel. At start-up some fifty clients register and their indications arrive faster than
@@ -85,6 +86,7 @@ static thread_call_t bb_complete_call;
 static int bb_published;
 static struct bbq_bridge bb_qmux;
 static struct bbb_control bb_board;
+static struct bbs_dev bb_sahara;                             /* the sahara device side, one channel */
 static bb_channel bb_ch[BBB_CHANNEL_COUNT];
 static bb_tx bb_txq[BB_TX];
 static uint32_t bb_tx_head, bb_tx_count, bb_tx_dropped, bb_polls;
@@ -238,6 +240,21 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
 	}
 }
 
+/* The sahara device side: on open, reset and queue Hello; the host's first posted read completes with it (bb_lock held). */
+static void
+bb_sahara_open(uint32_t channel)
+{
+	if (channel != BBB_SAHARA) {
+		return;
+	}
+	bbs_init(&bb_sahara);
+	uint32_t n = bbs_hello(bb_out, sizeof(bb_out));
+	if (n != 0) {
+		bb_push(channel, bb_out, n);
+		bb_sahara.state = BBS_WAIT_HELLO_RESP;
+	}
+}
+
 /* One write from the host on a channel, after its bytes were copied in. */
 static void
 bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
@@ -250,7 +267,13 @@ bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
 		bb_host_qmux(channel, data, len);
 		return;
 	}
-	/* Nothing answers the other channels yet. SAHARA packets start with command and length words; their first writes are logged. */
+	if (channel == BBB_SAHARA) {
+		struct bbs_result r = bbs_host_write(&bb_sahara, data, len, bb_out, sizeof(bb_out));
+		if (r.action == BBS_SEND) {
+			bb_push(channel, bb_out, r.len);
+		}
+	}
+	/* The other channels have no device side yet. SAHARA packets start with command and length words; their first writes are logged. */
 	if (c->frames_in <= 16u) {
 		IOLog("annibale-bb: %s write %u: %u bytes, words 0x%x 0x%x\n", bbb_channels[channel].name, c->frames_in, len,
 		    len >= 4 ? (uint32_t)(data[0] | data[1] << 8 | data[2] << 16 | (uint32_t)data[3] << 24) : 0u,

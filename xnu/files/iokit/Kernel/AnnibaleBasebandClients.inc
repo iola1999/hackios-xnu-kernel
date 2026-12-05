@@ -232,6 +232,9 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 		free_channel = ch->owner == NULL || ch->owner == this;
 		if (free_channel) {
 			ch->owner = this;
+			if (fChannel == BBB_SAHARA) {
+				bb_sahara_open(fChannel);   /* a boot retry opens sahara again and waits for a fresh Hello */
+			}
 			if (ch->opens++ == 0) {
 				IOLog("annibale-bb: %s opened\n", bbb_channels[fChannel].name);
 			}
@@ -583,6 +586,7 @@ annibale_bb_start(void)
 	}
 	bbq_init(&bb_qmux, bb_find_server, NULL);
 	bbb_control_init(&bb_board);
+	bbs_init(&bb_sahara);
 	made += bb_publish(OSTypeAlloc(AppleBaseband), provider, "AppleBasebandUserClient");
 	made += bb_publish(OSTypeAlloc(AppleBasebandPCIControl), provider, "AppleBasebandPCIControlUserClient");
 	for (uint32_t c = 0; c < BBB_CHANNEL_COUNT; c++) {
