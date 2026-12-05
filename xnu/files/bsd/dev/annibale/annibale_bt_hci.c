@@ -82,8 +82,17 @@ ms(uint32_t n)
 	delay_for_interval(n, NSEC_PER_MSEC);
 }
 
+static uint64_t
+hci_deadline(uint32_t wait_ms)
+{
+	uint64_t span;
+
+	nanoseconds_to_absolutetime((uint64_t)wait_ms * NSEC_PER_MSEC, &span);
+	return mach_absolute_time() + span;
+}
+
 /*
- * The next HCI event (04, code, length, parameters) into ev, its length; 0 when none came within wait_ms.
+ * Read the next HCI event into ev before the absolute deadline. Return its length or zero on timeout.
  *
  * ACL and SCO packets ahead of it are skipped whole, by their own length. After the rampatch the SoC sends its log
  * as ACL packets on QCA_DEBUG_HANDLE, and their payload holds 04 bytes: taking such a byte for an event's start
@@ -91,15 +100,12 @@ ms(uint32_t n)
  * outside any packet (in-band sleep FC/FD/FE, line noise) are dropped; the first few runs are shown.
  */
 static uint32_t
-hci_event(uint8_t *ev, uint32_t max, uint32_t wait_ms)
+hci_event(uint8_t *ev, uint32_t max, uint64_t deadline)
 {
 	static uint32_t log_packets;
-	uint64_t end, span;
 	uint32_t shown = 0;
 
-	nanoseconds_to_absolutetime((uint64_t)wait_ms * NSEC_PER_MSEC, &span);
-	end = mach_absolute_time() + span;
-	for (;;) {
+	while (mach_absolute_time() < deadline) {
 		uint32_t have, skip = 0, whole = 0;
 		const uint8_t *rx = annibale_bt_uart_rx(&have);
 
@@ -146,13 +152,11 @@ hci_event(uint8_t *ev, uint32_t max, uint32_t wait_ms)
 			annibale_bt_uart_take(n);
 			return kept;
 		}
-		if (mach_absolute_time() > end) {
-			return 0;
-		}
 		if (annibale_bt_uart_poll() == 0) {
 			delay_for_interval(100, NSEC_PER_USEC);
 		}
 	}
+	return 0;
 }
 
 static bool
@@ -182,8 +186,11 @@ hci_cmd(uint16_t op, const uint8_t *param, uint32_t n, uint8_t *ev, uint32_t max
 	if (!hci_send(op, param, n)) {
 		return 0;
 	}
-	for (int others = 0; others < 16; others++) {
-		uint32_t got = hci_event(ev, max, wait_ms);
+	uint64_t deadline = hci_deadline(wait_ms);
+	unsigned shown = 0;
+
+	for (;;) {
+		uint32_t got = hci_event(ev, max, deadline);
 
 		if (got == 0) {
 			bt_say("bt: command %#06x: no answer in %u ms\n", op, wait_ms);
@@ -198,9 +205,11 @@ hci_cmd(uint16_t op, const uint8_t *param, uint32_t n, uint8_t *ev, uint32_t max
 		if (ev[1] == EV_COMMAND_STATUS && got >= 7 && (ev[5] | ev[6] << 8) == op) {
 			return got;
 		}
-		bt_say("bt: command %#06x: other event %#x, %u parameter bytes\n", op, ev[1], ev[2]);
+		if (shown < 4) {
+			bt_say("bt: command %#06x: other event %#x, %u parameter bytes\n", op, ev[1], ev[2]);
+			shown++;
+		}
 	}
-	return 0;
 }
 
 /* status 0 in a Command Complete of at least `least` bytes */
@@ -386,7 +395,7 @@ download(const char *name, bool nvm)
 		}
 	}
 	if (!nvm && mode != 0) {
-		uint32_t got = hci_event(ev, sizeof(ev), 1000);
+		uint32_t got = hci_event(ev, sizeof(ev), hci_deadline(1000));
 
 		if (got) {
 			annibale_bt_hex("after the last piece", ev, got);
@@ -489,7 +498,7 @@ le_scan(void)
 	nanoseconds_to_absolutetime((uint64_t)SCAN_SECONDS * NSEC_PER_SEC, &span);
 	end = mach_absolute_time() + span;
 	while (mach_absolute_time() < end) {
-		uint32_t got = hci_event(ev, sizeof(ev), 200), at = 5;
+		uint32_t got = hci_event(ev, sizeof(ev), hci_deadline(200)), at = 5;
 
 		if (got < 5 || ev[1] != EV_LE_META || ev[3] != LE_ADVERTISING_REPORT) {
 			continue;

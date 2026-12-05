@@ -38,10 +38,14 @@ static void annibale_bt_uart_flow_control(bool value) {
 }
 static bool testing_edl;
 static unsigned reply_index;
-static uint32_t hci_event(uint8_t *out, uint32_t cap, uint32_t wait_ms) {
+static uint64_t hci_deadline(uint32_t wait_ms) {
+    assert(wait_ms == 2000);
+    return 2100;
+}
+static uint32_t hci_event(uint8_t *out, uint32_t cap, uint64_t deadline) {
     static const uint8_t late_board[] = {4, 14, 8, 1, 0, 252, 0, 35, 2, 0, 0};
     static const uint8_t nvm_reply[] = {4, 14, 5, 1, 0, 252, 0, 30};
-    assert(cap >= sizeof(late_board) && wait_ms > 0);
+    assert(cap >= sizeof(late_board) && deadline == 2100);
     if (reply_index++ == 0) {
         memcpy(out, late_board, sizeof(late_board));
         return sizeof(late_board);

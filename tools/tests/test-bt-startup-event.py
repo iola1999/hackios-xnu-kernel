@@ -72,10 +72,10 @@ int main(void) {
                 memcpy(later + n - split, reply, sizeof(reply));
                 remaining = n - split + sizeof(reply);
                 if (split < n) {
-                    assert(hci_event(out, sizeof(out), 500) == n);
+                    assert(hci_event(out, sizeof(out), hci_deadline(500)) == n);
                     assert(memcmp(out, vendor, n) == 0);
                 }
-                assert(hci_event(out, sizeof(out), 500) == sizeof(reply));
+                assert(hci_event(out, sizeof(out), hci_deadline(500)) == sizeof(reply));
                 assert(memcmp(out, reply, sizeof(reply)) == 0 && available == 0);
             }
         }
@@ -91,7 +91,8 @@ def function(source, signature):
 
 
 source = SOURCE.read_text()
-parts = [STUBS, function(source, "static uint32_t\nhci_event("),
+parts = [STUBS, function(source, "static uint64_t\nhci_deadline("),
+         function(source, "static uint32_t\nhci_event("),
          function(source, "static void\ndiscard_startup_rx("), TEST]
 with tempfile.TemporaryDirectory() as directory:
     cfile = Path(directory) / "startup.c"

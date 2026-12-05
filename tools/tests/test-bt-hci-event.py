@@ -29,6 +29,7 @@ HARNESS = r"""
 
 #define NSEC_PER_MSEC 1000000ULL
 #define NSEC_PER_USEC 1000ULL
+#define bt_say(...) ((void)0)
 #ifndef BT_UART_RX_BYTES
 #define BT_UART_RX_BYTES 4096u
 #endif
@@ -39,6 +40,8 @@ static uint32_t chip_len, chip_pos;
 static uint8_t rx[BT_UART_RX_BYTES];
 static uint32_t rx_len, acks;
 static uint64_t now_ns;
+static uint64_t after_ns;
+static bool tx_failed;
 
 static uint64_t mach_absolute_time(void) { return now_ns; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
@@ -47,7 +50,8 @@ static uint32_t annibale_bt_uart_poll(void)
 {
 	uint32_t got = 0;
 
-	while (got < 4 && chip_pos < chip_len && rx_len < sizeof(rx)) {
+	while (got < 4 && chip_pos < chip_len && rx_len < sizeof(rx) &&
+	    now_ns >= after_ns) {
 		rx[rx_len++] = chip[chip_pos++];
 		got++;
 	}
@@ -60,11 +64,20 @@ static void annibale_bt_uart_take(uint32_t n)
 	memmove(rx, rx + n, rx_len - n);
 	rx_len -= n;
 }
-static bool annibale_bt_uart_write(const uint8_t *data, uint32_t n) { acks += n == 1 && data[0] == 0xfc; return true; }
+static bool annibale_bt_uart_write(const uint8_t *data, uint32_t n)
+{
+	acks += n == 1 && data[0] == 0xfc;
+	return !tx_failed;
+}
 static void annibale_bt_hex(const char *what, const uint8_t *data, uint32_t n) { (void)data; printf("  %s: %u bytes\n", what, n); }
 
 static void feed(const uint8_t *bytes, uint32_t n) { memcpy(chip + chip_len, bytes, n); chip_len += n; }
-static void reset_chip(void) { chip_len = chip_pos = rx_len = acks = 0; now_ns = 0; }
+static void reset_chip(void)
+{
+	chip_len = chip_pos = rx_len = acks = 0;
+	now_ns = after_ns = 0;
+	tx_failed = false;
+}
 
 @FUNCTION@
 
@@ -73,15 +86,57 @@ static const uint8_t reset_done[7] = { 0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00 
 static void expect_reset_done(const char *name)
 {
 	uint8_t ev[64];
-	uint32_t n = hci_event(ev, sizeof(ev), 3000);
+	uint32_t n = hci_event(ev, sizeof(ev), hci_deadline(3000));
 
 	printf("%s: %u bytes\n", name, n);
 	assert(n == sizeof(reset_done));
 	assert(memcmp(ev, reset_done, sizeof(reset_done)) == 0);
 }
 
+/* Match a command reply behind a burst, including vendor event lengths seen at ROM startup. */
+static void check_command_queue(void)
+{
+	uint8_t vendor[249] = {4, 0xff}, event[64];
+	const uint8_t sizes[] = {198, 246};
+	const uint8_t status[] = {4, 0x0f, 4, 0, 1, 3, 0x0c};
+	const uint8_t other_complete[] = {4, 0x0e, 4, 1, 0x09, 0x10, 0};
+	const uint8_t other_status[] = {4, 0x0f, 4, 0, 1, 0x09, 0x10};
+
+	for (unsigned i = 0; i < sizeof(sizes); i++) {
+		reset_chip();
+		vendor[2] = sizes[i];
+		for (unsigned j = 0; j < 16; j++) {
+			feed(vendor, 3u + sizes[i]);
+		}
+		feed(other_complete, sizeof(other_complete));
+		feed(other_status, sizeof(other_status));
+		const uint8_t *reply = i ? status : reset_done;
+		feed(reply, sizeof(reset_done));
+		feed(reset_done, sizeof(reset_done));
+		assert(hci_cmd(0x0c03, NULL, 0, event, sizeof(event), 500) == sizeof(reset_done));
+		assert(memcmp(event, reply, sizeof(reset_done)) == 0);
+		expect_reset_done("subsequent reply");
+	}
+
+	/* The unrelated event uses the first 4 ms of the caller's 5 ms budget. */
+	reset_chip();
+	const uint8_t unrelated[] = {4, 0xff, 0};
+	feed(unrelated, sizeof(unrelated));
+	after_ns = 4 * NSEC_PER_MSEC;
+	assert(hci_cmd(0x0c03, NULL, 0, event, sizeof(event), 5) == 0);
+	assert(chip_pos == sizeof(unrelated) && now_ns == 5 * NSEC_PER_MSEC);
+
+	reset_chip();
+	feed(unrelated, sizeof(unrelated));
+	feed(status, sizeof(status));
+	tx_failed = true;
+	assert(hci_cmd(0x0c03, NULL, 0, event, sizeof(event), 5) == 0);
+	assert(chip_pos == 0 && now_ns == 0);
+}
+
 int main(void)
 {
+	check_command_queue();
 	/* 1. two SoC log packets (ACL 0x2edc) whose payload holds 04, then the Command Complete */
 	static const uint8_t log1[] = { 0x02, 0xdc, 0x2e, 0x18, 0x00, 0x14, 0x00, 0xff, 0x01, 0x00, 0x19, 0x33, 0x07,
 	    0x04, 0x0c, 0x40, 0x00, 0x60, 0x14, 0x00, 0x80, 0x00, 0x00, 0x00, 0x70, 0x0f, 0x00, 0x04, 0x3c };
@@ -113,7 +168,7 @@ int main(void)
 	feed(log1, 10);
 	{
 		uint8_t ev[64];
-		assert(hci_event(ev, sizeof(ev), 5) == 0);
+		assert(hci_event(ev, sizeof(ev), hci_deadline(5)) == 0);
 	}
 	puts("PASS");
 	return 0;
@@ -325,11 +380,12 @@ def main() -> int:
     ap.add_argument("--source", type=Path, default=HCI_C)
     args = ap.parse_args()
     text = args.source.read_text()
-    defines = "\n".join(re.findall(r"^#define (?:H4_\w+|QCA_DEBUG_HANDLE)\s+.*$", text, re.M))
+    defines = "\n".join(re.findall(r"^#define (?:H4_\w+|QCA_DEBUG_HANDLE|OP_EDL|EV_COMMAND_(?:COMPLETE|STATUS))\s+.*$", text, re.M))
     rx_bytes = re.search(r"^#define BT_UART_RX_BYTES\s+.*$", PRIVATE_H.read_text(), re.M)
     if rx_bytes:
         defines = rx_bytes.group(0) + "\n" + defines
-    source = HARNESS.replace("@DEFINES@", defines).replace("@FUNCTION@", cut_function(text, "hci_event"))
+    functions = "\n".join(cut_function(text, name) for name in ("hci_deadline", "hci_event", "hci_send", "hci_cmd"))
+    source = HARNESS.replace("@DEFINES@", defines).replace("@FUNCTION@", functions)
     ios_text = IOS_C.read_text()
     ring_define = re.search(r"^#define BT_RING\s+.*$", ios_text, re.M).group(0)
     ios_funcs = "\n".join(cut_function(ios_text, fn) for fn in (
