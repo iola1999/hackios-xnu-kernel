@@ -96,6 +96,7 @@ static const uint32_t s6_parent_hz[8] = { 19200000, 600000000, 0, 0, 0, 0, 30000
 #define SE_GENI_RX_FIFO_STATUS  0x804           /* bit 31 last, [30:28] valid bytes of the last word, [24:0] words */
 #define SE_GENI_RX_WATERMARK    0x810
 #define SE_GENI_RX_RFR_WM       0x814
+#define SE_GENI_IOS             0x908           /* IO2 bit 1 low: CTS asserted */
 #define SE_GSI_EVENT_EN         0xe18
 #define SE_IRQ_EN               0xe1c
 #define SE_HW_PARAM_0           0xe24           /* [21:16] TX FIFO depth in words */
@@ -125,6 +126,33 @@ SYSCTL_UINT(_kern_annibale, OID_AUTO, bt_uart_rx_overruns, CTLFLAG_RD | CTLFLAG_
     "Observed GENI RX FIFO write overrun indications");
 static uint8_t rx_buf[BT_UART_RX_BYTES];
 static uint32_t rx_len;
+
+/* uart_config is only called for the ROM probe. Its first TX runs on the boot thread, before IRQ attach. */
+enum rom_tx_point { ROM_BEFORE_TX, ROM_RX_NO_ROOM, ROM_TX_DEADLINE, ROM_TX_POINTS };
+static bool trace_next_rom_tx, tracing_rom_tx;
+static struct rom_tx_sample {
+	bool seen;
+	uint64_t ticks;
+	uint32_t ios, status, tx_fifo, rx_fifo, m_irq, s_irq, buffered;
+} rom_tx_samples[ROM_TX_POINTS];
+
+static void
+sample_rom_tx(enum rom_tx_point point)
+{
+	struct rom_tx_sample *s = &rom_tx_samples[point];
+	if (!tracing_rom_tx || s->seen) {
+		return;
+	}
+	s->seen = true;
+	s->ticks = mach_absolute_time();
+	s->ios = rd(se + SE_GENI_IOS);
+	s->status = rd(se + SE_GENI_STATUS);
+	s->tx_fifo = rd(se + SE_GENI_TX_FIFO_STATUS);
+	s->rx_fifo = rd(se + SE_GENI_RX_FIFO_STATUS);
+	s->m_irq = rd(se + SE_GENI_M_IRQ_STATUS);
+	s->s_irq = rd(se + SE_GENI_S_IRQ_STATUS);
+	s->buffered = rx_len;
+}
 
 uint32_t
 annibale_bt_uart_get_baud(void)
@@ -298,8 +326,9 @@ stop_command(uint32_t ctrl, uint32_t active)
 			us(1);
 		}
 	}
-	wr(se + SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
-	wr(se + SE_GENI_S_IRQ_CLEAR, 0xffffffffu);
+	/* The other sequencer can complete while cancellation is in progress. */
+	uint32_t clear = ctrl == SE_GENI_M_CMD_CTRL ? SE_GENI_M_IRQ_CLEAR : SE_GENI_S_IRQ_CLEAR;
+	wr(se + clear, 0xffffffffu);
 }
 
 /* geni_se_config_packing(8 bits, 4 per word, LSB first): FIFO words carry the bytes in order */
@@ -360,6 +389,7 @@ annibale_bt_uart_config(uint32_t oversampling)
 	wr(se + SE_GENI_S_CLK_CFG, divider << 4 | 1);
 	wr(se + SE_GENI_S_CMD0, UART_START_READ << OPCODE_SHIFT);
 	rx_len = 0;
+	trace_next_rom_tx = true;
 	uart_oversampling = oversampling;
 	current_baud = BT_BAUD;
 	bt_say("bt: uart: %u 8N1 RTS/CTS, oversampling %u, divider %u of %u Hz, RX FIFO %u words\n", BT_BAUD,
@@ -508,13 +538,21 @@ annibale_bt_uart_poll(void)
 	annibale_bt_uart_irq_clear();
 
 	/* words left in the FIFO when the buffer is full hold RFR, so the chip waits rather than loses bytes */
-	for (uint32_t i = 0; i < words && rx_len + 4 <= sizeof(rx_buf); i++) {
-		uint32_t word = rd(se + SE_GENI_RX_FIFO), bytes = 4;
+	for (uint32_t i = 0; i < words; i++) {
+		uint32_t bytes = 4;
 
 		if (i + 1 == words && (status & (1u << 31))) {
 			bytes = status >> 28 & 7;
 			bytes = bytes ? bytes : 4;
 		}
+		if (bytes > sizeof(uint32_t)) {
+			break;
+		}
+		if (bytes > sizeof(rx_buf) - rx_len) {
+			sample_rom_tx(ROM_RX_NO_ROOM);
+			break;
+		}
+		uint32_t word = rd(se + SE_GENI_RX_FIFO);
 		for (uint32_t k = 0; k < bytes; k++) {
 			rx_buf[rx_len++] = (uint8_t)(word >> (8 * k));
 		}
@@ -538,8 +576,8 @@ annibale_bt_uart_take(uint32_t length)
 	rx_len -= length;
 }
 
-bool
-annibale_bt_uart_write(const uint8_t *data, uint32_t length)
+static bool
+uart_fifo_write(const uint8_t *data, uint32_t length)
 {
 	uint32_t depth = rd(se + SE_HW_PARAM_0) >> 16 & 0x3f;
 	uint64_t span, deadline;
@@ -555,6 +593,7 @@ annibale_bt_uart_write(const uint8_t *data, uint32_t length)
 
 		for (int t = 0; (rd(se + SE_GENI_TX_FIFO_STATUS) & 0x0fffffffu) + 1 >= depth; t++) {
 			if (mach_absolute_time() >= deadline) {
+				sample_rom_tx(ROM_TX_DEADLINE);
 				bt_say("bt: uart: TX FIFO stays at %u words after %u of %u bytes (CTS held?)\n",
 				    rd(se + SE_GENI_TX_FIFO_STATUS) & 0x0fffffffu, i, length);
 				annibale_bt_uart_status("tx deadline");
@@ -593,11 +632,37 @@ annibale_bt_uart_write(const uint8_t *data, uint32_t length)
 			us(200);
 		}
 	}
+	sample_rom_tx(ROM_TX_DEADLINE);
 	bt_say("bt: uart: TX of %u bytes not done (TX FIFO %#x, M IRQ %#x)\n", length, rd(se + SE_GENI_TX_FIFO_STATUS),
 	    rd(se + SE_GENI_M_IRQ_STATUS));
 	annibale_bt_uart_status("tx deadline");
 	stop_command(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
 	return false;
+}
+
+bool
+annibale_bt_uart_write(const uint8_t *data, uint32_t length)
+{
+	static const char *const points[ROM_TX_POINTS] = { "before-tx", "rx-no-room", "tx-deadline" };
+
+	if (!trace_next_rom_tx) {
+		return uart_fifo_write(data, length);
+	}
+	trace_next_rom_tx = false;
+	memset(rom_tx_samples, 0, sizeof(rom_tx_samples));
+	tracing_rom_tx = true;
+	sample_rom_tx(ROM_BEFORE_TX);
+	bool sent = uart_fifo_write(data, length);
+	tracing_rom_tx = false;
+	for (unsigned i = 0; i < ROM_TX_POINTS; i++) {
+		const struct rom_tx_sample *s = &rom_tx_samples[i];
+		if (s->seen) {
+			bt_say("bt: ROM TX %s ticks=%llu os=%u cts=%u status=%#x tx=%#x rx=%#x mi=%#x si=%#x buffered=%u\n",
+			    points[i], (unsigned long long)s->ticks, uart_oversampling, (s->ios & (1u << 1)) == 0,
+			    s->status, s->tx_fifo, s->rx_fifo, s->m_irq, s->s_irq, s->buffered);
+		}
+	}
+	return sent;
 }
 
 void
