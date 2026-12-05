@@ -62,9 +62,13 @@ def extract(source):
     state_start = source.index("static struct {")
     state_end = block_end(source, source.index("{", state_start))
     state_end = source.index(";", state_end) + 1
+    policy = ()
+    if "bl_may_write(bool" in source:
+        policy = ("bl_micros", "bl_may_write", "bl_commit", "bl_def_drop", "bl_def_fire")
+        definitions += "#define BL_HAS_ARBITRATION 1\n"
     names = (
         "millinits_to_slider16", "range", "AppleARMBacklight::publish", "list_keys", "bl_print",
-        "bl_log", "bl_take", "AppleARMBacklight::setProperties",
+        "bl_log", *policy, "bl_take", "AppleARMBacklight::setProperties",
         "MiniAppleARMBacklightFramebufferProperties",
     )
     return definitions + function(source, "fixed_nits") + source[state_start:state_end] + "\n" + "\n".join(
@@ -110,7 +114,7 @@ def mutations(source):
         "dictionary_overrides_top": replace(source,
             "if (value_key != NULL && nits == NULL && value == NULL)", "if (value_key != NULL)"),
         "off_treated_as_min": replace(source, "if (s16 <= 0)", "if (false)"),
-        "persist_idle": replace(source, "if (touch_recent || slider_moved)", "if (true)"),
+        "persist_idle": replace(source, "if (touch_save)", "if (true)"),
         "persist_removed": replace(source,
             "annibale_backlight_save((uint32_t) v, (uint32_t) millinits);", "(void) v;"),
         "mid_brightness_guess_restored": replace(source, fixed,

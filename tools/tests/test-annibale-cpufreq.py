@@ -82,7 +82,12 @@ static char lines[LINES][512];
 static unsigned nlines;
 #define last_line lines[(nlines - 1) % LINES]
 
-static void loader_log_putc(char c) { (void)c; }
+static bool disable_serial_output, disable_kprintf_output;
+static void annibale_tl(const char *format, ...) { (void)format; }
+static void loader_log_line(const char *line)
+{
+    snprintf(lines[nlines++ % LINES], sizeof(lines[0]), "%s", line);
+}
 static int printf_stub(const char *format, ...)
 {
     va_list list;

@@ -16,7 +16,9 @@ body = runpy.run_path(str(Path(__file__).with_name('test-metal-format94.py')))['
 PREFIX = r'''
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
 #import <IOSurface/IOSurfaceRef.h>
+#include <assert.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -26,6 +28,8 @@ PREFIX = r'''
 #include "annibale_drawable.h"
 #define MIN2(a,b) ((a)<(b)?(a):(b))
 #define DIV_ROUND_UP(a,b) (((a)+(b)-1)/(b))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define RWA_BTEX_LOCKED
 #define RWA_LOCKED
 struct pipe_context { int unused; };
 struct pipe_transfer { int unused; };
@@ -33,13 +37,22 @@ struct pipe_transfer { int unused; };
 struct rwa_buffer_texture;
 struct rwa_device { struct pipe_context *pipe; struct rwa_buffer_texture *buffer_textures; unsigned written_buffer_textures, buffer_textures_count; };
 struct pipe_resource { unsigned height0,width0; };
-struct rwa_buffer { struct rwa_device *device; struct pipe_resource *res; void *map,*mirror; size_t size; uint64_t mirror_hash; bool mirror_hashed; };
+struct rwa_buffer { unsigned references; struct rwa_device *device; struct pipe_resource *res; void *map,*mirror; size_t size; uint64_t mirror_hash; bool mirror_hashed; };
 static inline void *pipe_buffer_map_range(struct pipe_context *p, struct pipe_resource *r, size_t off, size_t len, unsigned usage, struct pipe_transfer **t) { (void)p;(void)r;(void)off;(void)len;(void)usage;(void)t; return NULL; }
 static inline void pipe_buffer_unmap(struct pipe_context *p, struct pipe_transfer *t) { (void)p;(void)t; }
-struct rwa_texture { struct rwa_device *device; struct pipe_resource *res; struct rwa_buffer_texture *backing; char *pixels; const char *format_name; };
-struct rwa_buffer_texture { struct rwa_texture *texture; struct rwa_buffer *source; size_t offset; unsigned row_bytes; uint64_t hash; bool hashed,written; struct rwa_buffer_texture *next; };
+struct rwa_texture { unsigned references; struct rwa_device *device; struct pipe_resource *res; struct rwa_buffer_texture *backing; char *pixels; const char *format_name; };
+struct rwa_buffer_texture { struct rwa_texture *texture; struct rwa_buffer *source; size_t offset; unsigned row_bytes; uint64_t hash; bool hashed,written,unlinked; unsigned refs; struct rwa_buffer_texture *next; };
 static inline void buffer_texture_clear_written(struct rwa_device *device, struct rwa_buffer_texture *backing) {
  if (backing && backing->written) { backing->written = false; __atomic_fetch_sub(&device->written_buffer_textures, 1u, __ATOMIC_RELEASE); }
+}
+#define buffer_texture_clear_written_locked buffer_texture_clear_written
+static void rwa_texture_destroy(struct rwa_texture *texture) {
+    assert(texture->references > 1);
+    texture->references--;
+}
+static void rwa_buffer_destroy(struct rwa_buffer *buffer) {
+    assert(buffer->references > 1);
+    buffer->references--;
 }
 static unsigned checks, failures, imports, buffers, released_buffers, released_textures;
 static bool reject_buffer, reject_texture, reject_import, no_import;
@@ -92,7 +105,17 @@ static void texture_destroy(struct rwa_texture *t) {
  }
  free(t->res);free(t->pixels);free(t);released_textures++;
 }
-static struct { void (*texture_destroy)(struct rwa_texture *); } mesa={texture_destroy};
+static struct {
+ void (*texture_destroy)(struct rwa_texture *);
+ void (*texture_rotate)(void);
+ void (*texture_create)(void);
+} mesa={.texture_destroy=texture_destroy};
+static unsigned rw_g32_probe_limit(void) { return 0; }
+static void rw_g32_probe_tex_create(const struct rwa_texture_shape *shape, int surface) {
+    (void)shape;
+    (void)surface;
+    abort();
+}
 #define rw_combined_yuv(...) nil
 #define rw_combined_rgb2p(...) nil
 @interface AnnibaleMetalDevice:NSObject { @public struct rwa_device *_mesa; }
@@ -102,7 +125,7 @@ static struct { void (*texture_destroy)(struct rwa_texture *); } mesa={texture_d
 @interface AnnibaleMetalBuffer:NSObject { @public struct rwa_buffer storage; id owner; void(^deallocator)(void *,NSUInteger); }
 - (id)newTextureWithDescriptor:(id)d offset:(NSUInteger)o bytesPerRow:(NSUInteger)r;
 @end
-@interface AnnibaleMetalTexture:NSObject { @public id _owner,_parentTexture,_buffer; struct rwa_texture *_texture; struct rwa_texture_shape _shape; CFTypeRef _iosurface; NSUInteger _iosurfacePlane,_bufferOffset,_bufferBytesPerRow; }
+@interface AnnibaleMetalTexture:NSObject { @public id _owner,_parentTexture,_buffer; struct rwa_texture *_texture, *_rotationStorage; struct rwa_texture_shape _shape; CFTypeRef _iosurface; NSUInteger _iosurfacePlane,_bufferOffset,_bufferBytesPerRow; }
 - (id)initWithAnnibaleDevice:(id)d texture:(struct rwa_texture *)t shape:(const struct rwa_texture_shape *)s iosurface:(CFTypeRef)surface plane:(NSUInteger)p;
 - (void)annibaleSetBuffer:(id)b offset:(NSUInteger)o bytesPerRow:(NSUInteger)r;
 - (void)annibaleSetSurface:(CFTypeRef)s plane:(NSUInteger)p;
@@ -112,10 +135,11 @@ static struct { void (*texture_destroy)(struct rwa_texture *); } mesa={texture_d
 - (id)newTextureWithDescriptor:(id)d offset:(NSUInteger)o bytesPerRow:(NSUInteger)r {
  if(reject_texture)return nil;
  struct rwa_texture *t=calloc(1,sizeof(*t)); t->res=calloc(1,sizeof(*t->res));
+ t->references=1;
  t->res->height0=[d height];t->res->width0=[d width];t->format_name="RG16Float";
  t->pixels=calloc(t->res->width0*t->res->height0,4);
  struct rwa_buffer_texture *b=calloc(1,sizeof(*b));
- *b=(struct rwa_buffer_texture){.texture=t,.source=&storage,.offset=o,.row_bytes=r,.next=storage.device->buffer_textures};
+ *b=(struct rwa_buffer_texture){.refs=1,.texture=t,.source=&storage,.offset=o,.row_bytes=r,.next=storage.device->buffer_textures};
  storage.device->buffer_textures=b;t->backing=b;t->device=storage.device;
  storage.device->buffer_textures_count++;
  char why[256];if(buffer_texture_upload(b,why,sizeof(why))) {texture_destroy(t);return nil;}
@@ -176,6 +200,9 @@ int main(void) { @autoreleasepool {
  struct rwa_texture *other=((AnnibaleMetalTexture *)c)->_texture;
  memset(other->pixels,0x39,340);other->backing->written=true;gpu.written_buffer_textures++;
  rwa_buffer_textures_writeback(&gpu);rwa_buffer_textures_refresh(&gpu);
+ check("snapshot references released", back->refs == 1 && back->source->references == 1 &&
+       back->texture->references == 1 && other->backing->refs == 1 &&
+       other->backing->source->references == 1 && other->references == 1);
  check("different usage wrapper observes completed writes",t->_texture->pixels[0]==0x39 && t->_texture->pixels[339]==0x39);
  [c release];d.usage=MTLTextureUsageShaderRead;
  size_t off=back->offset;back->offset=n;
@@ -215,6 +242,11 @@ def source(driver, air):
     metal = (driver / 'annibalemetal.m').read_text()
     mir = (air / 'air_metal_texture.inc').read_text()
     code = PREFIX + body(metal, 'struct rwa_texture_shape {') + ';\n'
+    if 'struct rwa_btex_pin {' in mir:
+        code += 'static bool\n' + body(mir, 'rwa_try_retain_u(') + '\n'
+        code += body(mir, 'struct rwa_btex_pin {') + ';\n'
+        code += 'static unsigned\n' + body(mir, 'buffer_textures_collect(') + '\n'
+        code += 'static void\n' + body(mir, 'buffer_textures_release(') + '\n'
     for ret, marker in [('static bool','mirror_read('), ('static void','buffer_mirror_pull('),
         ('void','rwa_buffer_set_mirror(struct rwa_buffer *buffer, void *mirror)\n{'),
         ('static char *','buffer_texture_bytes('), ('static uint64_t','rows_hash('),
@@ -235,7 +267,7 @@ def source(driver, air):
 - (id)newBufferWithBytesNoCopy:(void *)bytes length:(NSUInteger)n options:(NSUInteger)o deallocator:(void(^)(void *,NSUInteger))block {
  (void)o;if(reject_buffer)return nil;buffers++;
  AnnibaleMetalBuffer *b=[AnnibaleMetalBuffer new];b->owner=self;
- b->storage=(struct rwa_buffer){.device=_mesa,.size=n,.map=malloc(n)};
+ b->storage=(struct rwa_buffer){.references=1,.device=_mesa,.size=n,.map=malloc(n)};
  memcpy(b->storage.map,bytes,n);rwa_buffer_set_mirror(&b->storage,bytes);b->deallocator=[block copy];return b;
 }
 '''

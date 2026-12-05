@@ -183,7 +183,13 @@ int main(void) { @autoreleasepool {
     opaque.data_size = 4;
     check(rw_compute_reflection(&metadata, &why) == nil, "nonempty opaque type rejected");
     opaque.data_size = 0; bindings[0].constant_buffer = 0;
-    check(rw_compute_reflection(&metadata, &why) == nil, "nonconstant opaque type rejected");
+    converted = rw_compute_reflection(&metadata, &why);
+    check(converted != nil && why == nil, "untyped buffer reflection");
+    ref_buffer = converted.arguments[0];
+    check(ref_buffer.bufferDataType == MTLDataTypeNone && ref_buffer.bufferAlignment == 4 &&
+          ref_buffer.bufferDataSize == 0 && ref_buffer.bufferStructType == nil,
+          "native untyped buffer fields");
+    [converted release];
     struct rwa_linked_function linked;
     struct rwa_stitched_kernel kernel;
     NSMutableData *scratch = [NSMutableData data];

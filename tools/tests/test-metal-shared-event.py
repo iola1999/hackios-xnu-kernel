@@ -186,6 +186,9 @@ def main():
             extract(AIR / "air_metal_reflect_vertex.inc", "int\nrwa_finish("),
             fence,
         ]) + "\n")
+        rotation = extract(SOURCE / "annibalemetal_blit.inc",
+                           "if (work->copyKind == RW_COPY_ROTATION_LOAD || work->copyKind == RW_COPY_ROTATION_STORE)")
+        (folder / "rotation-extract.inc").write_text(rotation + "\n")
         (folder / "texture-extracts.inc").write_text("\n\n".join([
             extract(SOURCE / "annibalemetal_texture.inc", "- (instancetype)initWithAnnibaleDevice:"),
             extract(SOURCE / "annibalemetal_texture.inc", "- (void)dealloc"),

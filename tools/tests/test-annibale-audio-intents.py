@@ -12,14 +12,14 @@ SOURCE_PATH = Path(os.environ.get('ADSP_SOURCE', ROOT / 'xnu/files/bsd/dev/annib
 SOURCE = SOURCE_PATH.read_text()
 
 
-def function(name):
-    match = re.search(r'(?:static )?(?:bool|void|int|uint32_t)\s+' + name + r'\([^;]*?\)\s*\{', SOURCE)
+def function(name, source=SOURCE):
+    match = re.search(r'(?:static )?(?:bool|void|int|uint16_t|uint32_t)\s+' + name + r'\([^;]*?\)\s*\{', source)
     assert match, name
     end, depth = match.end(), 1
     while depth:
-        depth += (SOURCE[end] == '{') - (SOURCE[end] == '}')
+        depth += (source[end] == '{') - (source[end] == '}')
         end += 1
-    return SOURCE[match.start():end] + '\n'
+    return source[match.start():end] + '\n'
 
 
 HEADER = r'''
@@ -106,6 +106,34 @@ static void advertise(uint16_t cid,uint32_t id,uint32_t size) {
     const uint32_t words[]={GLINK_INTENT|((uint32_t)cid<<16),1,size,id};enqueue(words,4);
 }
 '''
+
+# GPR and PMIC share the receive pump with IPCRTR and FastRPC. These scenarios
+# leave the FastRPC channel closed and exercise the production CID mapping.
+OTHER_CHANNELS = r'''
+static uint16_t adsp_fastrpc_our_cid, adsp_fastrpc_their_cid;
+#define adsp_fastrpc_request_open() ((void)0)
+#define adsp_fastrpc_on_open(name, cid) ((void)0)
+#define adsp_fastrpc_on_open_ack(cid) ((void)0)
+#define adsp_fastrpc_on_intent_req(cid) ((void)0)
+#define adsp_fastrpc_on_intent(cid, iid, sz) ((void)0)
+#define adsp_fastrpc_on_tx_done(iid, reuse) abort()
+#define adsp_fastrpc_rx_chunk(...) abort()
+#define adsp_fastrpc_has_pending() false
+#define adsp_fastrpc_rx_has_space() true
+#define kalloc_data(size, flags) malloc(size)
+#define kfree_data(p, size) free(p)
+void annibale_qrtr_attach_node(uint32_t node, int (*send)(const void *, uint32_t)) {
+    (void)node;
+    (void)send;
+    abort();
+}
+void annibale_qrtr_input(const void *data, uint32_t length) {
+    (void)data;
+    (void)length;
+    abort();
+}
+'''
+
 
 MAIN = r'''
 static void receive_done(uint16_t cmd,uint16_t cid,uint32_t id) {
@@ -258,6 +286,11 @@ class IntentTests(unittest.TestCase):
             source += (SOURCE_PATH.parent / 'annibale_adsp_intents.inc').read_text()
         else:
             source += function('glink_add_their_intent') + function('glink_take_their_intent')
+        if '#include "annibale_adsp_ipcrtr.inc"' in SOURCE:
+            source += OTHER_CHANNELS
+            source += (SOURCE_PATH.parent / 'annibale_adsp_ipcrtr.inc').read_text()
+            fastrpc = (SOURCE_PATH.parent / 'annibale_adsp_fastrpc.inc').read_text()
+            source += function('adsp_glink_our_cid_for', fastrpc)
         source += ''.join(function(name) for name in ('adsp_pmic_glink_tx','glink_poll_rx','annibale_adsp_gpr_send',
                                                      'annibale_adsp_gpr_ready'))
         source += MAIN

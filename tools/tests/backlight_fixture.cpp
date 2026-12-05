@@ -77,6 +77,10 @@ public:
 };
 struct IOLock {};
 using thread_call_t = void *;
+using thread_call_param_t = void *;
+static uint32_t gBLArb, gBLDedup, annibale_bl_trace;
+static constexpr uint64_t NSEC_PER_USEC = 1000;
+static void thread_call_cancel(thread_call_t) {}
 static int lock_depth;
 static void IOLockLock(IOLock *) { ++lock_depth; }
 static void IOLockUnlock(IOLock *) { --lock_depth; }
@@ -107,6 +111,9 @@ static bool MiniIOMobileFramebufferDCS(uint32_t value)
     return use_dcs;
 }
 static void MiniIOMobileFramebufferDim(uint32_t value) { dim_values.push_back(value); }
+static uint32_t MiniIOMobileFramebufferDCSWanted() { return dcs_values.empty() ? 0 : dcs_values.back(); }
+static void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) { *ns = ticks; }
+#define annibale_tl IOLog
 static int MiniIOMobileFramebufferDimShown() { return -1; }
 static std::vector<std::pair<uint32_t, uint32_t>> saves;
 static void annibale_backlight_save(uint32_t value, uint32_t millinits) { saves.emplace_back(value, millinits); }
@@ -151,6 +158,8 @@ static uint64_t getNumber(OSDictionary *dict, const char *key)
 }
 static void reset()
 {
+    gBLArb = 0;
+    gBLDedup = 0;
     service.properties.clear();
     arena.clear();
     bl = {};
@@ -502,6 +511,30 @@ static std::vector<Case> cases()
             check(MiniAppleARMBacklightFramebufferProperties(nested("NitsPhysical", 120)) == kIOReturnUnsupported, "framebuffer accepted wrong key");
             check(dcs_values.empty(), "refused framebuffer request reached DCS");
         }},
+#ifdef BL_HAS_ARBITRATION
+        {"service_ownership_and_precise_request", [] {
+            gBLArb = gBLDedup = 1;
+            backlight(nested("NitsPhysical", 140));
+            check(bl.def_pending && dcs_values.empty(), "integer request was not deferred");
+            backlight(fixed("brightness-nits", fixed_nits(140000)));
+            applied(140000, 2310);
+            check(!bl.def_pending && bl.service_active, "service failed to supersede pending request");
+            framebuffer(fixed("IOMFBBrightnessLevel", fixed_nits(200000)));
+            bl_def_fire(nullptr, nullptr);
+            check(dcs_values == std::vector<uint32_t>{2310}, "framebuffer overwrote service brightness");
+        }},
+        {"deferred_integer_commits_once", [] {
+            gBLArb = gBLDedup = 1;
+            backlight(nested("NitsPhysical", 140));
+            check(bl.def_pending && dcs_values.empty(), "integer request was not deferred");
+            host_now += kBLDedupUS * NSEC_PER_USEC;
+            bl_def_fire(nullptr, nullptr);
+            applied(140000, 2310);
+            check(bl.service_active && !bl.def_pending, "deferred callback did not commit");
+            bl_def_fire(nullptr, nullptr);
+            check(dcs_values.size() == 1, "deferred request applied twice");
+        }},
+#endif
         {"bad_object_rejected", [] {
             auto object = make<OSNumber>(120);
             check(service.setProperties(object) == kIOReturnBadArgument, "backlight accepted non-dictionary");

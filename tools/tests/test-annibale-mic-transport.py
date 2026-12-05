@@ -48,6 +48,11 @@ HEADER = r'''
 #define BUFFER_BYTES 65536
 #define CMD_OFFSET 0xc000
 #define APM_CMD_GET_SPF_STATE 0x01001021
+static int proc_selfpid(void) { return 1; }
+static void proc_name(int pid, char *name, size_t length) {
+    assert(pid == 1);
+    snprintf(name, length, "host-mic");
+}
 struct proc { int unused; };
 #ifndef __APPLE__
 typedef intptr_t user_ssize_t;
@@ -91,22 +96,43 @@ static void lck_mtx_unlock(void *p) { (void)p;assert(locked>0);locked--; }
 static void lck_spin_lock(void *p) { (void)p; }
 static void lck_spin_unlock(void *p) { (void)p; }
 static uint32_t tlmm_memory[0x150000/4], lpi_memory[0x30000/4], va_memory[0x2000/4];
+static uint32_t tx_memory[0x20000 / 4], swr_memory[0x8000 / 4];
 static vm_offset_t tlmm_base;
 static bool hw_up=true, reach_active=true;
 static unsigned map_calls,fail_map,commands,fail_command;
 static bool annibale_adsp_is_hw_up(void) { return hw_up; }
 static bool annibale_audio_reach_is_active(void) { return reach_active; }
 static vm_offset_t ml_io_map(uintptr_t at,uintptr_t size) {
-    (void)size;if(++map_calls==fail_map)return 0;
-    if(at==0x0f100000UL)return (uintptr_t)tlmm_memory;
-    if(at==0x07660000UL)return (uintptr_t)va_memory;
-    return (uintptr_t)lpi_memory;
+    if (++map_calls == fail_map) {
+        return 0;
+    }
+    switch (at) {
+    case 0x0f100000UL:
+        assert(size == sizeof(tlmm_memory));
+        return (uintptr_t)tlmm_memory;
+    case 0x07660000UL:
+        assert(size == sizeof(va_memory));
+        return (uintptr_t)va_memory;
+    case 0x07760000UL:
+        assert(size == sizeof(lpi_memory));
+        return (uintptr_t)lpi_memory;
+    case 0x06ae0000UL:
+        assert(size == sizeof(tx_memory));
+        return (uintptr_t)tx_memory;
+    case 0x07630000UL:
+        assert(size == sizeof(swr_memory));
+        return (uintptr_t)swr_memory;
+    default:
+        assert(0 && "unexpected microphone register window");
+        return 0;
+    }
 }
 static int16_t storage[65536], *mic_ring=storage;
 static uint32_t mic_ring_head,mic_ring_tail,mic_open_clients,mic_token;
 static uint32_t mic_graphs_opened;static bool mic_graphs_started,mic_hw_prepared;
 static int mic_capture_error;
 static uint64_t last_blocking_read_ns;
+static volatile uint64_t mic_last_read_ns;
 static volatile uint32_t mic_inflight_mask;
 static uint32_t mic_slot_map_handle,mic_sent_count,mic_done_count,mic_last_bytes,mic_peak;
 static uint64_t mic_slot_dsp_base;
@@ -141,7 +167,11 @@ static bool annibale_adsp_gpr_send(const void *raw,uint32_t len,uint32_t wait,
         for(unsigned i=10;i<14;i++)assert(p[i]==0);
         return fault!=1;
     }
-    commands++;if(commands==fail_command)return false;
+    commands++;
+    if (fail_command && commands >= fail_command &&
+        commands <= fail_command + (fail_command >= 11 ? 2u : 0u)) {
+        return false;
+    }
     (void)count;
     if(p[5]==0x0100100f) {
         if(op) *op=0x02001002;
@@ -161,6 +191,7 @@ static void reset(void) {
     memset(tlmm_memory,0,sizeof(tlmm_memory));memset(lpi_memory,0,sizeof(lpi_memory));memset(va_memory,0,sizeof(va_memory));
     mic_inflight_mask=0;mic_slot_map_handle=0;mic_slot_dsp_base=0;mic_slot_dma_va=NULL;
     mic_async_failed=false;mic_sent_count=mic_done_count=mic_last_bytes=mic_peak=0;last_blocking_read_ns=0;
+    mic_last_read_ns = 0;
     mic_ring=storage;mic_ring_head=mic_ring_tail=0;moves=fed_frames=0;
     fault=0;reply_bytes=1920;recording=dma_available=true;
     memset(storage,0x55,sizeof(storage));memset(dma_buffer,0,sizeof(dma_buffer));
@@ -204,20 +235,27 @@ int main(void) {
     }
     reset();assert(mic_hw_prepare() && mic_hw_prepared);
     unsigned saved=commands;assert(mic_hw_prepare() && commands==saved);
-    for(unsigned failure=1;failure<=10;failure++) {
-        reset();fail_command=failure;
-        /* A failure after an OPEN closes what was opened: one CLOSE after SG_MIC, two after SG_CAPTURE. */
-        unsigned closes=failure==4||failure==5 ? 1u : failure==6 ? 2u : 0u;
-        assert(!start_capture_graphs() && !mic_graphs_started && commands==failure+closes);
-        assert(mic_graphs_opened==(failure<=6 ? 0u : 3u));
-        fail_command=0;commands=0;
-        assert(start_capture_graphs() && mic_graphs_started && commands==(failure<=2 ? 10u : failure<=6 ? 8u : 4u));
+    /* Five PRM votes, five graph open/config commands, then four prepare/start commands. */
+    for (unsigned failure = 1; failure <= 14; failure++) {
+        reset();
+        fail_command = failure;
+        unsigned closes = (failure == 7 || failure == 8) ? 1u : (failure == 9 || failure == 10 ? 2u : 0u);
+        unsigned retries = failure >= 11 ? 2u : 0u;
+        assert(!start_capture_graphs() && !mic_graphs_started);
+        assert(commands == failure + retries + closes);
+        assert(mic_graphs_opened == (failure <= 10 ? 0u : 3u));
+        fail_command = commands = 0;
+        assert(start_capture_graphs() && mic_graphs_started);
+        assert(commands == (failure <= 5 ? 14u : (failure <= 10 ? 9u : 4u)));
     }
-    reset();assert(start_capture_graphs() && mic_graphs_started && commands==10);
+    reset();
+    assert(start_capture_graphs() && mic_graphs_started && commands == 14);
     for(unsigned i=0;i<=10;i++) {
         reset();fault=i;uint32_t bytes=0;
-        assert(submit_async_case(2,&bytes)==(i==0));
-        assert(bytes==(i==0 ? 1920u:0u));
+        /* READ_DONE word 9 carries the frame count. A nonzero count is a valid reply. */
+        bool valid = i == 0 || i == 9;
+        assert(submit_async_case(2, &bytes) == valid);
+        assert(bytes == (valid ? 1920u : 0u));
     }
     reset();reply_bytes=4;
     int16_t *hw=(int16_t *)(dma_buffer+MIC_OFFSET+2*MIC_PERIOD_BYTES);
@@ -253,19 +291,21 @@ int main(void) {
 def main():
     constants = MIC[MIC.index('#define TLMM_PHYS'):MIC.index('static LCK_GRP_DECLARE')]
     builders = MIC[MIC.index('struct mic_pkt {'):MIC.index('/* ---- LPASS PRM')]
-    source = HEADER + constants
+    config = MIC[MIC.index("static uint32_t mic_intf_index"):MIC.index("static uint64_t last_blocking_read_ns")]
+    source = HEADER + constants + config
     source += function(REACH, 'gpr_set32') + function(REACH, 'gpr_finish')
     source += function(REACH, 'annibale_audio_reach_send_cmd') + builders
     source += ''.join(function(MIC, name) for name in (
         'mic_prm_vote_hw_core', 'mic_prm_set_clk', 'mic_configure_dmic_pins',
-        'mic_configure_va_macro', 'mic_hw_prepare', 'open_capture_graphs', 'close_capture_graphs',
-        'start_capture_graphs', 'stop_capture_graphs',
+        'mic_swr_master_on', 'mic_program_dec', 'mic_setup_tx_macro', 'mic_configure_va_macro',
+        'mic_hw_prepare', 'open_capture_graphs', 'close_capture_graphs',
+        'mic_apply_combo', 'mic_dump_regs', 'start_capture_graphs', 'stop_capture_graphs',
         'queue_capture_slot_async', 'harvest_capture_period', 'annibale_mic_gpr_event',
-        'mic_capture_thread', 'annibale_mic_read', 'mic_cdev_open', 'mic_cdev_close'))
+        'mic_capture_active', 'mic_capture_thread', 'annibale_mic_read', 'mic_cdev_open', 'mic_cdev_close'))
     source += MAIN
     mutations = (
-        ('wrong metadata status', 'words[9] != 0', 'words[8] != 0'),
-        ('truncate reply copy', 'memcpy(words, payload, sizeof(words));', 'memcpy(words, payload, 32);'),
+        ('validate frame count in place of word 13', 'words[13] != 0', 'words[9] != 0'),
+        ('truncate reply copy', 'memcpy(words, payload, sizeof(words));', 'memset(words, 0, sizeof(words)); memcpy(words, payload, 32);'),
         ('accept odd byte count', '(words[4] % sizeof(int16_t)) != 0', 'false'),
         ('publish stale DMA tail', 'i < valid_samples; i++) {\n\t\tif ((mic_ring_head', 'i < MIC_PERIOD_FRAMES; i++) {\n\t\tif ((mic_ring_head'),
         ('ignore power failure', 'if (!mic_hw_prepare()) return false;', '(void)mic_hw_prepare();'),
