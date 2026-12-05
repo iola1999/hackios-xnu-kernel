@@ -263,6 +263,10 @@ cam_native_prepare(void)
 		return EIO;
 	}
 	cam_native_exposure_invalidate();
+	/* A failed transfer leaves M1 unavailable until its queue has been reset. */
+	if (back && wide_bus_mode == 1u && !cci_ready && !cci0_m1_init()) {
+		return EIO;
+	}
 	uint16_t id = 0;
 	bool identified = back ?
 	    (wide_bus_mode == 1u ? cci0_m1_read16(wide_slave_addr, WIDE_SENSOR_ID_REG, &id) :

@@ -35,7 +35,9 @@ PRELUDE = r"""
 #define NSEC_PER_MSEC 1000000
 #define say(...) ((void)0)
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
-static bool cci_ready;
+static bool cci_ready, cci_reset_pending;
+static bool reset_stuck, reset_requested, ack_observed;
+static unsigned reset_phase;
 static uintptr_t cci0_base=1, tlmm_base=1;
 static uint16_t wide_chip_id, front_chip_id;
 static uint8_t wide_slave_addr, front_slave_addr, wide_bus_mode;
@@ -62,6 +64,11 @@ static uint32_t reg_rd(uintptr_t base, uint32_t off) {
         return started ? fifo_level : (stale_reads < stale_count ? stale_count-stale_reads : stale_left);
     }
     if (off == CCI_IRQ_STATUS_0) {
+        if (reset_requested) {
+            if (reset_stuck) return 0;
+            ack_observed = true;
+            return 1u << 24;
+        }
         status_reads++;
         unsigned i=status_at++;
         return statuses[i < 4 ? i : 3];
@@ -82,7 +89,23 @@ static void reg_wr(uintptr_t base, uint32_t off, uint32_t value) {
         clear_pending=0; clear_pairs++; return;
     }
     CHECK(off != 0xc00 && off != 0xc10);
-    if (off == 0xc08) { CHECK(value == 0xffffffffu); clear_pending=1; }
+    if (off == CCI_RESET_CMD) {
+        if (reset_phase == 0) {
+            CHECK(value == 0x0f73f3f7u);
+            reset_phase++;
+        } else {
+            CHECK(value == 1u);
+            reset_phase = 0;
+            reset_requested = true;
+            ack_observed = false;
+        }
+    }
+    if (off == 0xc08) {
+        CHECK(value == 0xffffffffu);
+        if (reset_requested) CHECK(ack_observed);
+        reset_requested = false;
+        clear_pending = 1;
+    }
     if (off == CCI_I2C_M1_Q0_LOAD_DATA) { CHECK(queue_count < 4); queue_words[queue_count++]=value; }
     if (off == CCI_QUEUE_START) {
         CHECK(queue_count==3 || queue_count==4);
@@ -113,6 +136,8 @@ static void od_i2c_stop(uint32_t sda, uint32_t scl) { (void)sda; (void)scl; stop
 static void cam_mux_front_se9_od(void) { }
 static void cam_spmi_front_ldo_probe(const char *tag) { (void)tag; }
 static void reset(void) {
+    reset_stuck = reset_requested = ack_observed = cci_reset_pending = false;
+    reset_phase = 0;
     cci_ready=true; init_ok=true; clear_pending=clear_pairs=0;
     started=writes=data_reads=stale_reads=status_reads=delays=0;
     stale_count=stale_left=status_at=0; fifo_level=1;
@@ -176,6 +201,10 @@ int main(void) {
     reset(); init_ok=false; probe_sensors_all(true);
     CHECK(started==0 && rear_gpio>0 && wide_chip_id==0x5650 && wide_bus_mode==2); count++;
     CHECK(count == 43);
+    reset(); reset_stuck = true;
+    probe_sensors_all(true);
+    CHECK(cci_reset_pending && !cci_ready && !started && !rear_gpio && front_chip_id == 0x2042);
+    count++;
     for(int point=0;point<4;point++) {
         reset(); tx_fail=point; value=0xbeef;
         CHECK(!od_i2c_read16_reg16(4,5,0x10,0x300b,&value)); CHECK(value==0xbeef && stops==1); count++;

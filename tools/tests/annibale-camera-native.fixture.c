@@ -75,6 +75,7 @@ static bool taken, lose_update;
 static uint32_t wm1_queued[4], wm1_queued_count, wm1_taken_address, pd_flushed_slots, last_rup_aup;
 static bool wm1_taken, stuck_wm1_fifo, wm1_cache_written, fail_eeprom_read;
 static unsigned cci_inits;
+static bool fail_next_id_read;
 static uint8_t fake_eeprom[0x1840u];
 static uint32_t cam_native_exp_writes, cam_native_focus_steps, cam_native_applied_frame_lines;
 
@@ -187,6 +188,11 @@ void FlushPoC_DcacheRegion(vm_offset_t va, size_t bytes)
 static bool cci0_m1_read16(uint8_t slave, uint16_t reg, uint16_t *id)
 {
     CHECK(slave == 0x10 && reg == 0x300a);
+    if (fail_next_id_read) {
+        fail_next_id_read = false;
+        cci_ready = false;
+    }
+    if (!cci_ready) return false;
     *id = 0x5650;
     return true;
 }
@@ -368,7 +374,7 @@ static void reset_fixture(void)
     cam_eeprom_valid = cam_eeprom_logged = false;
     wm1_queued_count = wm1_taken_address = pd_flushed_slots = last_rup_aup = 0;
     wm1_taken = stuck_wm1_fifo = wm1_cache_written = fail_eeprom_read = false;
-    cci_inits = 0; cci_ready = true;
+    cci_inits = 0; cci_ready = true; fail_next_id_read = false;
     memset(fake_eeprom, 0, sizeof(fake_eeprom));
     fake_eeprom[0x0001u] = 0x10u;
     fake_eeprom[0x002du] = 0x02u; fake_eeprom[0x002eu] = 0xa4u; /* macro 676 (BE) */
@@ -668,8 +674,14 @@ int main(void)
     wide_chip_id = WIDE_SENSOR_ID_EXPECTED; wide_slave_addr = 0x10; wide_bus_mode = 1;
     profile_data.sensor = 1; profile_data.mode = 24;
     profile_data.width = 2560; profile_data.height = 1920; profile_data.stride = 3200;
+    /* Model a timed-out CCI read after the open probe identified the sensor. */
+    fail_next_id_read = true;
+    cam_native_capture();
+    CHECK(cam_capture.state == ANNIBALE_CAM_CAPTURE_FAILED && cam_capture.error == ENXIO);
+    CHECK(!cci_ready && !cam_native_submitted);
     cam_native_capture();
     CHECK(ANNIBALE_CAM_CAPTURE_HAS_FRAME(&cam_capture));
+    CHECK(cci_inits == 1u && cci_ready);
     CHECK(last_rup_aup == 0x300030u && !wm1_cache_written);
     CHECK(regs[0x600 / 4] != 0 && regs[0x1800 / 4] == 1u && cam_eeprom_valid);
     CHECK((pd_flushed_slots & 1u) != 0);

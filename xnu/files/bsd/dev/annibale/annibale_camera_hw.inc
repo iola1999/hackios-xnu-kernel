@@ -117,6 +117,8 @@
 /* CCI0 v2 registers (base: 0x0ac7b000) */
 #define CCI_HW_VERSION                  0x000u
 #define CCI_RESET_CMD                   0x004u
+#define CCI_RESET_ALL                   0x0f73f3f7u
+#define CCI_IRQ_RESET_DONE              (1u << 24)
 #define CCI_QUEUE_START                 0x008u
 #define CCI_I2C_M1_SCL_CTL              0x200u
 #define CCI_I2C_M1_SDA_CTL_0            0x204u
@@ -205,6 +207,7 @@ static uint32_t boot_cam_wm_prefetch = 0u;
 static bool cam_session_probed = false;
 static bool cam_mid_sampled = false;
 static bool cci_ready = false;
+static bool cci_reset_pending;
 static bool cam_ife_lite_clks_on = false;
 static bool gcc_cam_hf_axi_ok = false;
 static bool cam_nrt_axi_ok = false;
@@ -480,8 +483,22 @@ cci0_m1_init(void)
 	reg_wr(cci0_base, CCI_IRQ_MASK_0, 0);
 	reg_wr(cci0_base, CCI_IRQ_CLEAR_0, 0xffffffffu);
 	reg_wr(cci0_base, CCI_IRQ_GLOBAL_CLEAR_CMD, 1u);
-	reg_wr(cci0_base, CCI_RESET_CMD, 0x0f0f0f17u);
-	delay_for_interval(1, NSEC_PER_MSEC);
+	cci_ready = false;
+	cci_reset_pending = true;
+	reg_wr(cci0_base, CCI_RESET_CMD, CCI_RESET_ALL);
+	reg_wr(cci0_base, CCI_RESET_CMD, 1u);
+	for (uint32_t elapsed = 0; elapsed < 100000u; elapsed += 10u) {
+		uint32_t irq = reg_rd(cci0_base, CCI_IRQ_STATUS_0);
+		if (irq != UINT32_MAX && (irq & CCI_IRQ_RESET_DONE) != 0) {
+			cci_reset_pending = false;
+			break;
+		}
+		delay_for_interval(10, NSEC_PER_USEC);
+	}
+	if (cci_reset_pending) {
+		say("CCI reset did not complete\n");
+		return false;
+	}
 	reg_wr(cci0_base, CCI_IRQ_CLEAR_0, 0xffffffffu);
 	reg_wr(cci0_base, CCI_IRQ_GLOBAL_CLEAR_CMD, 1u);
 
@@ -910,7 +927,7 @@ probe_sensors_all(bool can_touch_cci0)
 	}
 
 	/* A failed CCI transfer requires reset before the same bus can use GPIO. */
-	if (wide_chip_id == 0 && tlmm_base != 0 && (!cci_initialized || cci_ready)) {
+	if (wide_chip_id == 0 && tlmm_base != 0 && !cci_reset_pending && (!cci_initialized || cci_ready)) {
 		od_i2c_sda(GPIO_CCI0_M1_SDA, true);
 		(void)od_i2c_scl_high(GPIO_CCI0_M1_SCL);
 		delay_for_interval(50, NSEC_PER_USEC);
