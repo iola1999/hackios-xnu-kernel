@@ -68,9 +68,12 @@ struct annibale_accel_snapshot_v1 {
 	uint64_t received_at;           /* AP mach_absolute_time(), not the SSC sample clock */
 	uint64_t ssc_status;            /* raw SSC status; missing protobuf field decodes as 0 */
 	uint32_t sequence;              /* accepted finite SSC samples since boot, modulo 2^32 */
-	int32_t sensor_xyz_milli[3];    /* mm/s² in the SSC sensor frame */
+	int32_t sensor_xyz_milli[3];    /* SSC axes: mm/s² for acceleration, mrad/s for angular velocity */
 };
 #define ANNIBALE_SENSORS_GET_ACCEL_V1    _IOR('S', 4, struct annibale_accel_snapshot_v1)
+
+typedef struct annibale_accel_snapshot_v1 annibale_motion_snapshot_v1;
+#define ANNIBALE_SENSORS_GET_GYRO_V1     _IOR('S', 5, annibale_motion_snapshot_v1)
 
 #ifdef KERNEL
 void annibale_sensors_init(void);

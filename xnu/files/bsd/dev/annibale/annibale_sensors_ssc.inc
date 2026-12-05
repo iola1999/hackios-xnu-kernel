@@ -9,7 +9,7 @@
  *      loaded, so the first SUID events carry no SUID; the SUID sensor sends another event for a
  *      data type when sensors of that type register, and that event drives the subscription.
  *   3. Subscribe: ambient_light and proximity with SNS_STD_ON_CHANGE_CONFIG (514), accel with
- *      SNS_STD_SENSOR_CONFIG (513) at SSC_ACCEL_RATE_F32.
+ *      SNS_STD_SENSOR_CONFIG (513) at SSC_MOTION_RATE_F32.
  *   4. Decode SNS_STD_SENSOR_EVENT (1025) and SNS_PROXIMITY_EVENT (769) without floating-point
  *      instructions and feed sensor_state.  Message id 768 is SNS_SUID_EVENT only when it comes
  *      from the SUID sensor (SUID 0xabab...); from a physical sensor it is
@@ -42,7 +42,7 @@
 #define SNS_STD_SENSOR_MSGID_CONFIG     513u
 #define SNS_STD_SENSOR_MSGID_ON_CHANGE  514u
 #define SNS_STD_SENSOR_MSGID_PHYS_CFG   768u    /* from a physical sensor's SUID */
-#define SSC_ACCEL_RATE_F32              0x40a00000u /* 5.0 Hz, sns_std_sensor_config.sample_rate */
+#define SSC_MOTION_RATE_F32              0x40a00000u /* 5.0 Hz, sns_std_sensor_config.sample_rate */
 #define SNS_PROXIMITY_MSGID_EVENT       769u
 #define SNS_STD_SENSOR_MSGID_EVENT      1025u
 
@@ -55,26 +55,26 @@ struct ssc_suid {
 static struct annibale_qrtr_port *ssc_port;
 static uint32_t ssc_srv_node, ssc_srv_port;
 static bool ssc_srv_up;
-static bool ssc_need_suid_lookup, ssc_als_sub_pending, ssc_prox_sub_pending, ssc_accel_sub_pending;
+static bool ssc_need_suid_lookup, ssc_als_sub_pending, ssc_prox_sub_pending;
 static uint16_t ssc_txn_id;
-static struct ssc_suid ssc_als_suid, ssc_prox_suid, ssc_accel_suid;
+static struct ssc_suid ssc_als_suid, ssc_prox_suid;
 static uint32_t ssc_resp_logs, ssc_als_logs, ssc_prox_logs, ssc_ind_count, ssc_rx_diag_logs;
-static uint32_t ssc_cfg_logs, ssc_accel_count;
-static int32_t ssc_accel_milli[3];   /* latest accel sample, milli m/s^2 in the sensor frame */
-static uint64_t ssc_accel_ts, ssc_accel_status;
+static uint32_t ssc_cfg_logs;
+static struct ssc_motion_stream {
+	struct ssc_suid suid;
+	bool sub_pending;
+	annibale_motion_snapshot_v1 sample;
+} ssc_accel, ssc_gyro;
 
 static int
-ssc_accel_snapshot(struct annibale_accel_snapshot_v1 *out)
+ssc_motion_snapshot(const struct ssc_motion_stream *stream, annibale_motion_snapshot_v1 *out)
 {
 	lck_mtx_lock(&sensors_lck);
-	if (!ssc_srv_up || !ssc_accel_suid.valid || !ssc_accel_ts) {
+	if (!ssc_srv_up || !stream->suid.valid || !stream->sample.received_at) {
 		lck_mtx_unlock(&sensors_lck);
 		return EAGAIN;
 	}
-	out->received_at = ssc_accel_ts;
-	out->ssc_status = ssc_accel_status;
-	out->sequence = ssc_accel_count;
-	memcpy(out->sensor_xyz_milli, ssc_accel_milli, sizeof(out->sensor_xyz_milli));
+	*out = stream->sample;
 	lck_mtx_unlock(&sensors_lck);
 	return 0;
 }
@@ -453,9 +453,12 @@ ssc_handle_suid_event(const uint8_t *buf, size_t len)
 	} else if (strcmp(dtype, "proximity") == 0 && !ssc_prox_suid.valid) {
 		ssc_prox_suid = first;
 		ssc_prox_sub_pending = true;
-	} else if (strcmp(dtype, "accel") == 0 && !ssc_accel_suid.valid) {
-		ssc_accel_suid = first;
-		ssc_accel_sub_pending = true;
+	} else if (strcmp(dtype, "accel") == 0 && !ssc_accel.suid.valid) {
+		ssc_accel.suid = first;
+		ssc_accel.sub_pending = true;
+	} else if (gyro_diag_enabled == 1 && strcmp(dtype, "gyro") == 0 && !ssc_gyro.suid.valid) {
+		ssc_gyro.suid = first;
+		ssc_gyro.sub_pending = true;
 	}
 	lck_mtx_unlock(&sensors_lck);
 }
@@ -486,14 +489,14 @@ ssc_handle_physical_config(const struct ssc_suid *uid, const uint8_t *buf, size_
 	if (ssc_cfg_logs < 8u) {
 		ssc_cfg_logs++;
 		say("sensors-ssc: %s stream config: %u Hz\n",
-		    ssc_suid_is(uid, &ssc_accel_suid) ? "accel" : (ssc_suid_is(uid, &ssc_als_suid) ? "ambient_light" :
+		    ssc_suid_is(uid, &ssc_accel.suid) ? "accel" : ssc_suid_is(uid, &ssc_gyro.suid) ? "gyro" : (ssc_suid_is(uid, &ssc_als_suid) ? "ambient_light" :
 		    (ssc_suid_is(uid, &ssc_prox_suid) ? "proximity" : "sensor")), ssc_f32_bits_to_u32(rate, 100000u));
 	}
 }
 
-/* sns_std_sensor_event data[0..2]: x, y, z in m/s^2. */
+/* QSH sns_std_sensor_event axes are m/s² for accel and rad/s for gyro. */
 static void
-ssc_handle_accel_sample(const struct ssc_suid *uid, const uint32_t *f32, uint32_t n, uint64_t status)
+ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid *uid, const uint32_t *f32, uint32_t n, uint64_t status)
 {
 	if (n < 3u) {
 		return;
@@ -502,22 +505,23 @@ ssc_handle_accel_sample(const struct ssc_suid *uid, const uint32_t *f32, uint32_
 		if (((f32[i] >> 23) & 0xffu) == 0xffu) return;
 	}
 	lck_mtx_lock(&sensors_lck);
-	if (!ssc_srv_up || !ssc_suid_is(uid, &ssc_accel_suid)) {
+	if (!ssc_srv_up || !ssc_suid_is(uid, &stream->suid)) {
 		lck_mtx_unlock(&sensors_lck);
 		return;
 	}
 	for (uint32_t i = 0; i < 3u; i++) {
-		ssc_accel_milli[i] = ssc_f32_bits_to_milli(f32[i]);
+		stream->sample.sensor_xyz_milli[i] = ssc_f32_bits_to_milli(f32[i]);
 	}
-	ssc_accel_ts = mach_absolute_time();
-	ssc_accel_status = status;
-	uint32_t count = ++ssc_accel_count;
+	stream->sample.received_at = mach_absolute_time();
+	stream->sample.ssc_status = status;
+	uint32_t count = ++stream->sample.sequence;
 	int32_t xyz[3];
-	memcpy(xyz, ssc_accel_milli, sizeof(xyz));
+	memcpy(xyz, stream->sample.sensor_xyz_milli, sizeof(xyz));
 	lck_mtx_unlock(&sensors_lck);
 	if (count <= 8u || count % 300u == 0) {
-		say("sensors-ssc: accel #%u x=%d y=%d z=%d mm/s^2 status=%llu\n", count,
-		    xyz[0], xyz[1], xyz[2], (unsigned long long)status);
+		say("sensors-ssc: %s #%u x=%d y=%d z=%d %s status=%llu\n",
+		    stream == &ssc_accel ? "accel" : "gyro", count, xyz[0], xyz[1], xyz[2],
+		    stream == &ssc_accel ? "mm/s^2" : "mrad/s", (unsigned long long)status);
 	}
 }
 
@@ -555,8 +559,10 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 	if (n == 0) {
 		return;
 	}
-	if (ssc_suid_is(uid, &ssc_accel_suid)) {
-		ssc_handle_accel_sample(uid, f32, n, status);
+	if (ssc_suid_is(uid, &ssc_accel.suid)) {
+		ssc_handle_motion_sample(&ssc_accel, uid, f32, n, status);
+	} else if (ssc_suid_is(uid, &ssc_gyro.suid)) {
+		ssc_handle_motion_sample(&ssc_gyro, uid, f32, n, status);
 	} else if (ssc_suid_is(uid, &ssc_als_suid)) {
 		uint32_t lux = ssc_f32_bits_to_u32(f32[0], 100000u);
 		uint32_t raw = n >= 2u ? ssc_f32_bits_to_u32(f32[1], 1000000u) : lux * 4u;
@@ -766,9 +772,9 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 		return;
 	}
 	/* A replacement service owns a new set of SUIDs even if its predecessor has not left yet. */
-	ssc_accel_ts = 0;
-	ssc_als_suid.valid = ssc_prox_suid.valid = ssc_accel_suid.valid = false;
-	ssc_als_sub_pending = ssc_prox_sub_pending = ssc_accel_sub_pending = false;
+	ssc_accel.sample.received_at = ssc_gyro.sample.received_at = 0;
+	ssc_als_suid.valid = ssc_prox_suid.valid = ssc_accel.suid.valid = ssc_gyro.suid.valid = false;
+	ssc_als_sub_pending = ssc_prox_sub_pending = ssc_accel.sub_pending = ssc_gyro.sub_pending = false;
 	if (!arrived) {
 		ssc_srv_up = false;
 		lck_mtx_unlock(&sensors_lck);
@@ -783,10 +789,20 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 }
 
 static void
+ssc_subscribe_motion(const char *name, const struct ssc_suid *suid)
+{
+	uint8_t cfg[8];
+	struct pb_writer w = { cfg, sizeof(cfg), 0, false };
+	pb_put_fixed32(&w, 1u, SSC_MOTION_RATE_F32);
+	int err = ssc_send_pb(suid->low, suid->high, SNS_STD_SENSOR_MSGID_CONFIG, cfg, w.pos);
+	say("sensors-ssc: subscribed %s (stream %u Hz) err=%d\n", name, ssc_f32_bits_to_u32(SSC_MOTION_RATE_F32, 1000u), err);
+}
+
+static void
 sensors_ssc_tick(void)
 {
-	bool up, do_lookup, do_als, do_prox, do_accel;
-	struct ssc_suid als_suid, prox_suid, accel_suid;
+	bool up, do_lookup, do_als, do_prox, do_accel, do_gyro;
+	struct ssc_suid als_suid, prox_suid, accel_suid, gyro_suid;
 
 	if (ssc_port == NULL) {
 		return;
@@ -807,9 +823,12 @@ sensors_ssc_tick(void)
 	do_prox = ssc_srv_up && ssc_prox_sub_pending && ssc_prox_suid.valid;
 	ssc_prox_sub_pending = false;
 	prox_suid = ssc_prox_suid;
-	do_accel = ssc_srv_up && ssc_accel_sub_pending && ssc_accel_suid.valid;
-	ssc_accel_sub_pending = false;
-	accel_suid = ssc_accel_suid;
+	do_accel = ssc_srv_up && ssc_accel.sub_pending && ssc_accel.suid.valid;
+	ssc_accel.sub_pending = false;
+	accel_suid = ssc_accel.suid;
+	do_gyro = ssc_srv_up && ssc_gyro.sub_pending && ssc_gyro.suid.valid;
+	ssc_gyro.sub_pending = false;
+	gyro_suid = ssc_gyro.suid;
 	lck_mtx_unlock(&sensors_lck);
 
 	if (do_lookup) {
@@ -817,6 +836,9 @@ sensors_ssc_tick(void)
 		ssc_send_suid_lookup("proximity");
 		ssc_send_suid_lookup("registry");
 		ssc_send_suid_lookup("accel");
+		if (gyro_diag_enabled == 1) {
+			ssc_send_suid_lookup("gyro");
+		}
 	}
 	if (do_als) {
 		int err = ssc_send_pb(als_suid.low, als_suid.high, SNS_STD_SENSOR_MSGID_ON_CHANGE, NULL, 0);
@@ -826,13 +848,8 @@ sensors_ssc_tick(void)
 		int err = ssc_send_pb(prox_suid.low, prox_suid.high, SNS_STD_SENSOR_MSGID_ON_CHANGE, NULL, 0);
 		say("sensors-ssc: subscribed proximity (on-change) err=%d\n", err);
 	}
-	if (do_accel) {
-		uint8_t cfg[8];
-		struct pb_writer w = { cfg, sizeof(cfg), 0, false };
-		pb_put_fixed32(&w, 1u, SSC_ACCEL_RATE_F32);
-		int err = ssc_send_pb(accel_suid.low, accel_suid.high, SNS_STD_SENSOR_MSGID_CONFIG, cfg, w.pos);
-		say("sensors-ssc: subscribed accel (stream %u Hz) err=%d\n", ssc_f32_bits_to_u32(SSC_ACCEL_RATE_F32, 1000u), err);
-	}
+	if (do_accel) ssc_subscribe_motion("accel", &accel_suid);
+	if (do_gyro) ssc_subscribe_motion("gyro", &gyro_suid);
 }
 
 static void

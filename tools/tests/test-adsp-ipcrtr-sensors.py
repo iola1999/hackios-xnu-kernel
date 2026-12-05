@@ -64,9 +64,9 @@ struct annibale_qrtr_ops {
 
 static struct annibale_qrtr_port g_mock_port = { 1 };
 static uint32_t g_qrtr_tx_count = 0;
-static uint8_t g_qrtr_tx_pkts[16][256];
-static size_t g_qrtr_tx_lens[16];
-static uint32_t g_qrtr_tx_nodes[16], g_qrtr_tx_ports[16];
+static uint8_t g_qrtr_tx_pkts[32][256];
+static size_t g_qrtr_tx_lens[32];
+static uint32_t g_qrtr_tx_nodes[32], g_qrtr_tx_ports[32];
 static uint32_t g_qrtr_lookup_svc = 0, g_qrtr_fresh_calls = 0;
 void annibale_qrtr_fresh(void) { g_qrtr_fresh_calls++; }
 
@@ -76,7 +76,7 @@ static struct annibale_qrtr_port *mock_open(annibale_qrtr_receive_t rx, annibale
 }
 static int mock_send(struct annibale_qrtr_port *p, uint32_t node, uint32_t port, const void *data, size_t len) {
     (void)p;
-    assert(g_qrtr_tx_count < 16 && len <= 256);
+    assert(g_qrtr_tx_count < 32 && len <= 256);
     memcpy(g_qrtr_tx_pkts[g_qrtr_tx_count], data, len);
     g_qrtr_tx_lens[g_qrtr_tx_count] = len;
     g_qrtr_tx_nodes[g_qrtr_tx_count] = node;
@@ -147,6 +147,7 @@ void annibale_qrtr_input(const void *data, uint32_t length) { (void)data; (void)
 __INTENTS_INC__
 __IPCRTR_INC__
 __SCAN_FORBIDDEN__
+static uint32_t gyro_diag_enabled;
 __SSC_INC__
 
 static uint32_t accel_diag_enabled;
@@ -364,12 +365,12 @@ int main(void) {
         size_t plen = build_event_msg(pb, sizeof(pb), als_lo, als_hi, SNS_STD_SENSOR_MSGID_PHYS_CFG, ep, ew.pos);
         size_t qlen = build_qmi_ind(qmi, pb, plen);
         ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
-        assert(!ssc_accel_suid.valid && ssc_cfg_logs == cfg_before + 1u);
+        assert(!ssc_accel.suid.valid && ssc_cfg_logs == cfg_before + 1u);
         /* The SUID sensor's own update for "accel" (register_updates) starts the stream. */
         plen = build_event_msg(pb, sizeof(pb), SNS_SUID_LOOKUP_LOW, SNS_SUID_LOOKUP_HIGH, SNS_SUID_MSGID_EVENT, ep, ew.pos);
         qlen = build_qmi_ind(qmi, pb, plen);
         ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
-        assert(ssc_accel_suid.valid && ssc_accel_suid.low == acc_lo && ssc_accel_suid.high == acc_hi);
+        assert(ssc_accel.suid.valid && ssc_accel.suid.low == acc_lo && ssc_accel.suid.high == acc_hi);
         uint32_t tx_before = g_qrtr_tx_count;
         sensors_ssc_tick();
         assert(g_qrtr_tx_count == tx_before + 1u);
@@ -386,7 +387,7 @@ int main(void) {
     }
     {
         struct annibale_accel_snapshot_v1 before = {0}, after = {0};
-        assert(ssc_accel_snapshot(&before) == EAGAIN);
+        assert(ssc_motion_snapshot(&ssc_accel, &before) == EAGAIN);
         uint32_t vals[3] = { 0u, 0xc11ce80au, 0x3f000000u };
         struct pb_writer ew = { ep, sizeof(ep), 0, false };
         pb_put_len_delim(&ew, 1u, vals, sizeof(vals));
@@ -395,7 +396,7 @@ int main(void) {
         size_t qlen = build_qmi_ind(qmi, pb, plen);
         uint32_t lux_before = sensor_state.sample.als_lux;
         ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
-        assert(ssc_accel_count == 1u && ssc_accel_milli[0] == 0 && ssc_accel_milli[1] == -9806 && ssc_accel_milli[2] == 500);
+        assert(ssc_accel.sample.sequence == 1u && ssc_accel.sample.sensor_xyz_milli[0] == 0 && ssc_accel.sample.sensor_xyz_milli[1] == -9806 && ssc_accel.sample.sensor_xyz_milli[2] == 500);
         assert(sensor_state.sample.als_lux == lux_before);
         assert(accel_ioctl(ANNIBALE_SENSORS_GET_ACCEL_V1, &before) == ENOTTY);
         accel_diag_enabled = 2;
@@ -409,33 +410,102 @@ int main(void) {
         assert(before.sequence == 1 && before.received_at == mach_absolute_time() && before.ssc_status == 3);
         const uint32_t nan_xyz[3] = { 0x7fc00000u, 0u, 0u };
         const uint32_t inf_xyz[3] = { 0u, 0xff800000u, 0u };
-        ssc_handle_accel_sample(&ssc_accel_suid, nan_xyz, 3u, 1u);
-        ssc_handle_accel_sample(&ssc_accel_suid, inf_xyz, 3u, 1u);
-        assert(ssc_accel_count == 1);
+        ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, nan_xyz, 3u, 1u);
+        ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, inf_xyz, 3u, 1u);
+        assert(ssc_accel.sample.sequence == 1);
         assert(before.sensor_xyz_milli[0] == 0 && before.sensor_xyz_milli[1] == -9806 && before.sensor_xyz_milli[2] == 500);
-        assert(ssc_accel_snapshot(&after) == 0 && memcmp(&before, &after, sizeof(before)) == 0);
+        assert(ssc_motion_snapshot(&ssc_accel, &after) == 0 && memcmp(&before, &after, sizeof(before)) == 0);
     }
     {
         ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 19u);
-        assert(ssc_srv_up && ssc_als_suid.valid && ssc_prox_suid.valid && ssc_accel_suid.valid);
+        assert(ssc_srv_up && ssc_als_suid.valid && ssc_prox_suid.valid && ssc_accel.suid.valid);
         /* SSC restart: SUIDs are dropped, the next arrival looks everything up again. */
         ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 18u);
-        assert(!ssc_als_suid.valid && !ssc_prox_suid.valid && !ssc_accel_suid.valid);
+        assert(!ssc_als_suid.valid && !ssc_prox_suid.valid && !ssc_accel.suid.valid);
         struct annibale_accel_snapshot_v1 snap = {0};
-        assert(ssc_accel_snapshot(&snap) == EAGAIN && snap.sequence == 0);
+        assert(ssc_motion_snapshot(&ssc_accel, &snap) == EAGAIN && snap.sequence == 0);
         ssc_qrtr_server(NULL, true, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 18u);
         uint32_t tx_before = g_qrtr_tx_count;
         sensors_ssc_tick();
         assert(g_qrtr_tx_count == tx_before + 4u);
         struct ssc_suid accel = { .low = acc_lo, .high = acc_hi, .valid = true };
         uint32_t xyz[3] = { 0x3f000000u, 0u, 0xc11ce80au };
-        ssc_handle_accel_sample(&accel, xyz, 3u, 3u);
-        assert(ssc_accel_snapshot(&snap) == EAGAIN && ssc_accel_count == 1);
-        ssc_accel_suid = accel;
-        assert(ssc_accel_snapshot(&snap) == EAGAIN);
-        ssc_handle_accel_sample(&accel, xyz, 3u, 3u);
-        assert(ssc_accel_snapshot(&snap) == 0 && snap.sequence == 2);
+        ssc_handle_motion_sample(&ssc_accel, &accel, xyz, 3u, 3u);
+        assert(ssc_motion_snapshot(&ssc_accel, &snap) == EAGAIN && ssc_accel.sample.sequence == 1);
+        ssc_accel.suid = accel;
+        assert(ssc_motion_snapshot(&ssc_accel, &snap) == EAGAIN);
+        ssc_handle_motion_sample(&ssc_accel, &accel, xyz, 3u, 3u);
+        assert(ssc_motion_snapshot(&ssc_accel, &snap) == 0 && snap.sequence == 2);
         assert(snap.sensor_xyz_milli[0] == 500 && snap.sensor_xyz_milli[2] == -9806);
+    }
+
+    gyro_diag_enabled = 1;
+    ssc_qrtr_server(NULL, true, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 19u);
+    uint32_t gyro_lookup_start = g_qrtr_tx_count;
+    sensors_ssc_tick();
+    assert(g_qrtr_tx_count == gyro_lookup_start + 5u);
+
+    const uint8_t want_gyro[] = {0x0a, 4, 'g', 'y', 'r', 'o', 0x10, 1};
+    bool asked_gyro = false;
+    unsigned last_lookup = g_qrtr_tx_count - 1;
+    for (size_t i = 0; i + sizeof(want_gyro) <= g_qrtr_tx_lens[last_lookup]; i++) {
+        asked_gyro |= memcmp(&g_qrtr_tx_pkts[last_lookup][i], want_gyro, sizeof(want_gyro)) == 0;
+    }
+    assert(asked_gyro);
+    const uint64_t gyro_lo = 0x125u, gyro_hi = 0x569u;
+    {
+        uint8_t suid[24];
+        struct pb_writer sw = {suid, sizeof(suid), 0, false};
+        pb_put_fixed64(&sw, 1, gyro_lo);
+        pb_put_fixed64(&sw, 2, gyro_hi);
+        struct pb_writer ew = {ep, sizeof(ep), 0, false};
+        pb_put_len_delim(&ew, 1, "gyro", 4);
+        pb_put_len_delim(&ew, 2, suid, sw.pos);
+        size_t len = build_event_msg(pb, sizeof(pb), SNS_SUID_LOOKUP_LOW, SNS_SUID_LOOKUP_HIGH,
+            SNS_SUID_MSGID_EVENT, ep, ew.pos);
+        size_t qlen = build_qmi_ind(qmi, pb, len);
+        ssc_qrtr_rx(NULL, 5u, 19u, qmi, qlen);
+        assert(ssc_gyro.suid.valid && ssc_gyro.suid.low == gyro_lo);
+        assert(g_qrtr_tx_count == gyro_lookup_start + 5);
+        sensors_ssc_tick();
+        assert(g_qrtr_tx_count == gyro_lookup_start + 6);
+        const uint8_t cfg_id[] = {0x15, 1, 2, 0, 0};
+        const uint8_t rate[] = {0x0d, 0, 0, 0xa0, 0x40};
+        unsigned packet = g_qrtr_tx_count - 1;
+        bool has_id = false, has_rate = false;
+        for (size_t i = 0; i + 5 <= g_qrtr_tx_lens[packet]; i++) {
+            has_id |= memcmp(&g_qrtr_tx_pkts[packet][i], cfg_id, sizeof(cfg_id)) == 0;
+            has_rate |= memcmp(&g_qrtr_tx_pkts[packet][i], rate, sizeof(rate)) == 0;
+        }
+        assert(g_qrtr_tx_nodes[packet] == 5 && g_qrtr_tx_ports[packet] == 19 && has_id && has_rate);
+        sensors_ssc_tick();
+        assert(g_qrtr_tx_count == gyro_lookup_start + 6);
+    }
+    {
+        annibale_motion_snapshot_v1 snap = {0};
+        gyro_diag_enabled = 0;
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_GYRO_V1, &snap) == ENOTTY);
+        gyro_diag_enabled = 1;
+        mock_euid = 501;
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_GYRO_V1, &snap) == EPERM);
+        mock_euid = 0;
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_GYRO_V1, &snap) == EAGAIN);
+        uint32_t xyz[3] = {0x3f000000u, 0xbf800000u, 0};
+        struct pb_writer ew = {ep, sizeof(ep), 0, false};
+        pb_put_len_delim(&ew, 1, xyz, sizeof(xyz));
+        pb_put_tag(&ew, 2, 0);
+        pb_put_varint(&ew, 3);
+        size_t len = build_event_msg(pb, sizeof(pb), gyro_lo, gyro_hi, SNS_STD_SENSOR_MSGID_EVENT, ep, ew.pos);
+        size_t qlen = build_qmi_ind(qmi, pb, len);
+        ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_GYRO_V1, &snap) == EAGAIN);
+        ssc_qrtr_rx(NULL, 5u, 19u, qmi, qlen);
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_GYRO_V1, &snap) == 0);
+        assert(snap.sequence == 1 && snap.received_at == mach_absolute_time() && snap.ssc_status == 3);
+        assert(snap.sensor_xyz_milli[0] == 500 && snap.sensor_xyz_milli[1] == -1000 && snap.sensor_xyz_milli[2] == 0);
+        assert(ssc_accel.sample.sequence == 2);
+        ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1, 0, 5, 19);
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_GYRO_V1, &snap) == EAGAIN);
     }
 
     /* Truncated / malformed QMI & protobuf fuzzing */

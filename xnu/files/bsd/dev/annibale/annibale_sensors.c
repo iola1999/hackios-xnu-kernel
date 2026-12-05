@@ -101,7 +101,7 @@ static LCK_MTX_DECLARE(sensors_lck, &sensors_lck_grp);
 static vm_offset_t gcc_base, tlmm_base;
 static bool initialized;
 static int hw_i2c_mode;
-static uint32_t accel_diag_enabled;
+static uint32_t accel_diag_enabled, gyro_diag_enabled;
 static int probe_mode;
 
 /* Bitbang driver state, written once at init and then read-only in the poll loop. */
@@ -554,7 +554,11 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 	case ANNIBALE_SENSORS_GET_ACCEL_V1:
 		if (accel_diag_enabled != 1) return ENOTTY;
 		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
-		return ssc_accel_snapshot((struct annibale_accel_snapshot_v1 *)data);
+		return ssc_motion_snapshot(&ssc_accel, (annibale_motion_snapshot_v1 *)data);
+	case ANNIBALE_SENSORS_GET_GYRO_V1:
+		if (gyro_diag_enabled != 1) return ENOTTY;
+		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
+		return ssc_motion_snapshot(&ssc_gyro, (annibale_motion_snapshot_v1 *)data);
 	case ANNIBALE_SENSORS_GET_STATE:
 		lck_mtx_lock(&sensors_lck);
 		if (sensor_state.sample.timestamp == 0) {
@@ -709,6 +713,7 @@ annibale_sensors_init(void)
 		sensor_state.sample.prox_raw = boot_prox ? (ANNIBALE_GLS6151_PROX_NEAR + 200) : ANNIBALE_GLS6151_PROX_OFFSET;
 		/* INJECTED stays clear: it covers ALS data only (annibale_sensors.h). */
 	}
+	PE_parse_boot_argn("sensors_gyro_diag", &gyro_diag_enabled, sizeof(gyro_diag_enabled));
 	PE_parse_boot_argn("sensors_accel_diag", &accel_diag_enabled, sizeof(accel_diag_enabled));
 	PE_parse_boot_argn("sensors_hw_i2c", &hw_i2c_mode, sizeof(hw_i2c_mode));
 	PE_parse_boot_argn("sensors_probe", &probe_mode, sizeof(probe_mode));
