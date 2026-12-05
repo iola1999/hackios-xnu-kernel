@@ -812,8 +812,19 @@ loader_return(void)
 
 	annibale_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
 	adreno8_return_quiesce();       /* the GMU back in reset and its translation off without parking */
-	bool iris_quiesced = annibale_iris_return_quiesce();
-	bool cam_quiesced = annibale_camera_return_quiesce();
+	/*
+	 * The camera and iris return paths reclaim the shared apps SMMU with lockless MMIO, assuming
+	 * the other CPUs stopped. psci_smp_stop_others() leaves a core running on stop-timeout, so
+	 * confirm before touching the SMMU; otherwise retain resources (loader_jump reason 3) rather
+	 * than race a core that may still access it. The modem has its own SMMU and is not gated here.
+	 */
+#if defined(GENERIC_PSCI_SMP)
+	bool cpus_stopped = psci_smp_others_stopped();
+#else
+	bool cpus_stopped = true;
+#endif
+	bool iris_quiesced = cpus_stopped && annibale_iris_return_quiesce();
+	bool cam_quiesced = cpus_stopped && annibale_camera_return_quiesce();
 	bool modem_quiesced = annibale_modem_return_quiesce();
 	annibale_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
 	annibale_haptic_quiesce();      /* or the PMIC's haptics block of the other phone, if it was configured */

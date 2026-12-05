@@ -584,6 +584,34 @@ psci_smp_stop_others(void)
 }
 
 /*
+ * Whether every other CPU that was started is confirmed off, using the same test as the
+ * stop-timeout note above: a core is left running when its stage is not OFF and PSCI cannot
+ * report it OFF. The lockless apps-SMMU reclaim in loader_return() assumes the others stopped;
+ * on stop-timeout that assumption fails, so the caller gates the reclaim on this and retains
+ * resources instead of racing a core that may still access the SMMU. Single-core: nothing to stop.
+ */
+bool
+psci_smp_others_stopped(void)
+{
+	if (psci_smp_started == 0) {
+		return true;
+	}
+	int me = cpu_number();
+	int max_cpu = ml_get_max_cpu_number();
+	for (int cpu = 0; cpu <= max_cpu; cpu++) {
+		cpu_data_t *cdp = cpu_datap(cpu);
+		if (cpu == me || cdp == NULL || !(psci_smp_started & (1u << cpu))) {
+			continue;
+		}
+		if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) != PSCI_SMP_CPU_OFF &&
+		    psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0) != PSCI_AFFINITY_OFF) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
  * Where a processor learns that the system is ending: the interrupt psci_smp_stop_rest() sends,
  * and the loop in which the processors wait while another one panics (they have their
  * interrupts off there). Comes back if there is nothing of the kind going on.

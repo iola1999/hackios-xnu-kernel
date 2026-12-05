@@ -198,6 +198,7 @@ void iris_sleep_us(uint32_t us)
 __HW_FUNCTIONS__
 
 static void psci_smp_stop_others(void) { stopped++; stage = 1; }
+static bool __attribute__((unused)) psci_smp_others_stopped(void) { return stopped != 0 && !named("stop_timeout"); }
 static void loader_log_linearize(void) { }
 static void loader_log_append_msgbuf(void) { }
 static void loader_log_puts(const char *p) { (void)p; }
@@ -290,7 +291,7 @@ int main(int argc, char **argv)
         named("sctlr_rejected") || named("tlb_timeout")) expected = false;
     auth_case = !strncmp(case_name, "auth_", 5);
     bool want_shutdown = !named("never_started") && !named("smmu_only") &&
-        !named("previously_shutdown") && !named("camera_unquiesced");
+        !named("previously_shutdown") && !named("camera_unquiesced") && !named("stop_timeout");
     if (auth_case) {
         g_iris.pas_authed = g_iris.pas_shutdown_required = false;
         g_iris.dma_shutdown_unconfirmed = false;
@@ -319,7 +320,7 @@ int main(int argc, char **argv)
     assert(g_iris.table_count == 1 && g_iris.tables[0].kva == (uintptr_t)retained);
     assert(g_iris.uc_region.kva == (uintptr_t)retained);
     for (unsigned i = 0; i < sizeof(retained); i++) assert(retained[i] == 0x5a);
-    if (transport || firmware_result || missing_answer) {
+    if (transport || firmware_result || missing_answer || named("stop_timeout")) {
         assert(g_iris.pas_shutdown_required == original_required);
         assert(g_iris.pas_authed && g_iris.hw_ready && g_iris.smmu_owned);
         assert(mmio_writes == 0);
@@ -336,7 +337,7 @@ int main(int argc, char **argv)
             assert((registers[209u * 4096u / 4u] & 1u) == 0);
         }
     }
-    if (named("never_started") || named("previously_shutdown") || named("camera_unquiesced")) assert(mmio_writes == 0);
+    if (named("never_started") || named("previously_shutdown") || named("camera_unquiesced") || named("stop_timeout")) assert(mmio_writes == 0);
     if (named("second_return")) {
         unsigned previous_writes = mmio_writes;
         assert(!annibale_iris_return_quiesce());
@@ -366,7 +367,8 @@ CASES = ['never_started', 'smmu_only', 'pending_auth', 'authed_only', 'success',
          'wrong_route', 'bad_mapping', 'bad_geometry', 'sctlr_invalid',
          'sctlr_rejected', 'tlb_timeout', 'tlb_delayed', 'auth_success',
          'auth_init_fail', 'auth_mem_fail', 'auth_transport_fail', 'auth_firmware_fail',
-         'camera_unquiesced', 'power_off', 'pipe_busy', 'noc_timeout', 'domain_timeout', 'clock_invalid']
+         'camera_unquiesced', 'power_off', 'pipe_busy', 'noc_timeout', 'domain_timeout', 'clock_invalid',
+         'stop_timeout']
 
 
 def function(source, name):

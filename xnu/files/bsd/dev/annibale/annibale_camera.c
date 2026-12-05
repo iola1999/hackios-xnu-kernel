@@ -999,7 +999,13 @@ annibale_camera_return_quiesce(void)
 		cam_smmu_slot = 0xffu;
 		cam_smmu_ready = false;
 	}
-	if (cam_smmu_bank != 0xffu && cam_smmu_base != 0) {
+	/*
+	 * The camera records its chosen context bank before it programs and verifies CBAR. Only
+	 * access the bank once CBAR has assigned an S1 VMID (cam_smmu_bank_free is false): a bank
+	 * recorded but not yet configured has no accessible context page, and the loader must not
+	 * touch it before that ownership is confirmed (P13 §8 camera context-bank recovery condition).
+	 */
+	if (cam_smmu_bank != 0xffu && cam_smmu_base != 0 && !cam_smmu_bank_free(cam_smmu_bank)) {
 		reg_wr(cam_smmu_base, cam_smmu_cb_offset + CAM_SMMU_SCTLR, 0);
 		if ((reg_rd(cam_smmu_base, cam_smmu_cb_offset + CAM_SMMU_SCTLR) & 1u) != 0) {
 			return false;

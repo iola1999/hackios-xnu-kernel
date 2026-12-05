@@ -22,6 +22,7 @@ extern void             psci_smp_cpu_running(void);
 extern void             psci_smp_cpu_off(void) __dead2;
 
 extern void             psci_smp_stop_others(void);
+extern bool             psci_smp_others_stopped(void);
 extern void             psci_smp_stop_here(void);
 extern void             psci_smp_cpu_idle(void);
 extern int              psci_smp_report(char *buf, size_t size);
