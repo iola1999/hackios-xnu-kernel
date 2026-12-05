@@ -137,7 +137,7 @@ public:
     uint32_t *fRowChanged = NULL;
     uint32_t fRowHashSize = 0, fRowHashRows = 0;
     uint32_t fRowSeq = 0, fAllChangedSeq = 0, fBufferSeq[2] = { 0, 0 };
-    int32_t fRowHashGeometry[9] = { 0 };
+    int32_t fRowHashGeometry[10] = { 0 };
     uint64_t fBandAt = 0;
     uint32_t fWholeFrames = 0, fUnhashed = 0, fStatUnhashed = 0, fStatUnchanged = 0, fLastChangedRows = 0;
     uint64_t fStatBandRows = 0;
@@ -164,7 +164,8 @@ public:
     void islandPanel(void);
     void drawLayer(MiniIOSurface *s, const int32_t *src, const int32_t *dst, RowTiming *timing = NULL);
     bool drawDpuScaled(MiniIOSurface *s, int32_t sx, int32_t sy, int32_t sw, int32_t sh,
-                       int32_t px0, int32_t py0, int32_t px1, int32_t py1);
+                       int32_t px0, int32_t py0, int32_t px1, int32_t py1, RowTiming *timing);
+    void copyDpuRows(const RowJob * job, int32_t y, int32_t end);
     void runHelperRows(struct RowJob *job, uint32_t *blendRow);
     void drawRows(const struct RowJob *job, int32_t y0, int32_t y1, uint32_t *blendRow);
     void hashRows(struct RowJob *job, unsigned share, unsigned shares);
@@ -465,10 +466,32 @@ int main(void) {
             }
             int32_t dsrc[4] = { 0, 0, (int32_t)dw, (int32_t)dh };
             int32_t ddst[4] = { 0, 0, (int32_t)sw, (int32_t)sh };
-            fb.drawLayer(&dpuSurf, dsrc, ddst);
+            RowTiming timing = {};
+            fb.drawLayer(&dpuSurf, dsrc, ddst, &timing);
+            assert(timing.mode && strcmp(timing.mode, "dpu") == 0 && timing.band == dh);
             assert(gMockDpuActive && gMockDpuFrames == 1);
             assert(gHelperWakeups.load() >= 1);
             assert(memcmp(dbuf, dsurf, (size_t)dh * dstride) == 0);
+
+            /* The back slot missed the last flip. A later update must carry both changed rows. */
+            uint8_t *secondSlot = (uint8_t *)calloc(dh, dstride);
+            flip_present();
+            fb.fBase = secondSlot;
+            dsurf[20u * dstride + 4] ^= 0xff;
+            fb.drawLayer(&dpuSurf, dsrc, ddst);
+            assert(memcmp(secondSlot, dsurf, (size_t)dh * dstride) == 0);
+            flip_present();
+            fb.fBase = dbuf;
+            dsurf[202u * dstride + 8] ^= 0xff;
+            fb.drawLayer(&dpuSurf, dsrc, ddst);
+            assert(memcmp(dbuf, dsurf, (size_t)dh * dstride) == 0);
+            flip_present();
+            unsigned flipped = gMockDpuFrames;
+            fb.fBase = secondSlot;
+            fb.drawLayer(&dpuSurf, dsrc, ddst);
+            assert(gMockDpuFrames == flipped);
+            free(secondSlot);
+            fb.fBase = dbuf;
 
             /* Cropped sub-rect parallel copy (px/py cover full panel, sx=8 sy=10 sw=200 sh=220 >= 128) */
             memset(dbuf, 0, (size_t)dh * dstride);

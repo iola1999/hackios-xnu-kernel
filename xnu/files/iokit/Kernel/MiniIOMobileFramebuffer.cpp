@@ -313,7 +313,7 @@ public:
 	uint32_t *      fRowChanged;
 	uint32_t        fRowHashSize, fRowHashRows;
 	uint32_t        fRowSeq, fAllChangedSeq, fBufferSeq[2];
-	int32_t         fRowHashGeometry[9];
+	int32_t         fRowHashGeometry[10];
 	uint64_t        fBandAt;                /* when the frame before came; frames in a row that changed whole, frames unhashed since */
 	uint32_t        fWholeFrames, fUnhashed, fStatUnhashed, fLastChangedRows;
 	uint32_t        fSourceTl;
@@ -384,7 +384,8 @@ public:
 	void compositeLayerOver(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 	void showLayers(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t set, bool report,
 	    uint32_t * layersOut, MiniIOSurface ** recordedOut, bool * clearedBlackOut, RowTiming * timing);
-	bool drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, int32_t sw, int32_t sh, int32_t px0, int32_t py0, int32_t px1, int32_t py1);
+	bool drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, int32_t sw, int32_t sh, int32_t px0, int32_t py0, int32_t px1, int32_t py1, RowTiming * timing);
+	void copyDpuRows(const RowJob * job, int32_t y, int32_t end);
 	void runHelperRows(struct RowJob * job, uint32_t * blendRow);
 	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
 	void hashRows(struct RowJob * job, unsigned share, unsigned shares);

@@ -204,6 +204,33 @@ IOMobileFramebuffer::islandPanel(void)
 	fIslandFresh = false;
 }
 
+/* A scanout slot can lag by more than one frame; include every row changed since its last copy. */
+void
+IOMobileFramebuffer::copyDpuRows(const RowJob * job, int32_t y, int32_t end)
+{
+	while (y < end) {
+		while (y < end && !job->allDirty && fRowChanged[y] <= job->bufferSeq) {
+			y++;
+		}
+		int32_t first = y;
+		if (job->allDirty) {
+			y = end;
+		} else {
+			while (y < end && fRowChanged[y] > job->bufferSeq) {
+				y++;
+			}
+		}
+		dpu_scale_copy_rows(job->dstBase, job->pixels, job->stride, job->copyStride,
+		    job->sx, job->sy, first, y, job->dpuScaleWhole);
+		/* Partial coverage at the island edge must be applied only to freshly copied pixels. */
+		int32_t r = first > fIslandCopy.y0 ? first : fIslandCopy.y0;
+		for (; r < y && r < fIslandCopy.y0 + fIslandCopy.h; r++) {
+			fb_island_row(&fIslandCopy, r, (uint32_t *) (void *) (job->dstBase + (size_t) r * job->copyStride),
+			    job->pixelFormat == FOURCC('l', '1', '0', 'r'));
+		}
+	}
+}
+
 /* A helper of the scaling (fb_threads): waits for rows to do, does them, says so. */
 void
 IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
@@ -235,8 +262,7 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 			y0 = job->by0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
 			y1 = job->by0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
 			if (job->dpuScaleCopy) {
-				dpu_scale_copy_rows(job->dstBase, job->pixels, job->stride, job->copyStride,
-				    job->sx, job->sy, y0, y1, job->dpuScaleWhole);
+				fb->copyDpuRows(job, y0, y1);
 			} else {
 				blend = fb->fHelperBlend[index];
 				fb->drawRows(job, y0, y1, blend);
@@ -356,8 +382,8 @@ bool
 IOMobileFramebuffer::dirtyBand(RowJob * job)
 {
 	// Identical source words can produce different scanout pixels after a format change.
-	int32_t geometry[9] = { job->sx, job->sy, job->sw, job->sh, job->px0, job->py0, job->px1, job->py1,
-	    static_cast<int32_t>(job->pixelFormat) };
+	int32_t geometry[10] = { job->sx, job->sy, job->sw, job->sh, job->px0, job->py0, job->px1, job->py1,
+	    static_cast<int32_t>(job->pixelFormat), static_cast<int32_t>(job->copyStride) };
 	int32_t first = -1, last = -1, changed = 0;
 	int64_t span = job->py1 - job->py0;
 	uint64_t now = mach_absolute_time(), gap;
@@ -495,8 +521,7 @@ IOMobileFramebuffer::runHelperRows(RowJob * job, uint32_t * blendRow)
 	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
 	IOLockUnlock(fHelperLock);
 	if (job->dpuScaleCopy) {
-		dpu_scale_copy_rows(job->dstBase, job->pixels, job->stride, job->copyStride,
-		    job->sx, job->sy, y0, y1, job->dpuScaleWhole);
+		copyDpuRows(job, y0, y1);
 	} else {
 		drawRows(job, y0, y1, blendRow);
 	}
@@ -509,7 +534,7 @@ IOMobileFramebuffer::runHelperRows(RowJob * job, uint32_t * blendRow)
 
 bool
 IOMobileFramebuffer::drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, int32_t sw, int32_t sh,
-    int32_t px0, int32_t py0, int32_t px1, int32_t py1)
+    int32_t px0, int32_t py0, int32_t px1, int32_t py1, RowTiming * timing)
 {
 	uint32_t copyStride = 0;
 	bool wholeSurf = false;
@@ -523,31 +548,49 @@ IOMobileFramebuffer::drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, in
 		}
 		return false;
 	}
-	if (fThreads > 1 && fHelpersStarted + 1 == fThreads && sh >= DRAW_MIN_PARALLEL_ROWS) {
-		RowJob job = {};
+	RowJob job = {};
+	job.dstBase = fBase;
+	job.pixels = s->pixels();
+	job.pixelFormat = s->info.pixelFormat;
+	job.stride = s->info.bytesPerRow;
+	job.copyStride = copyStride;
+	job.sx = sx;
+	job.sy = sy;
+	job.sw = sw;
+	job.sh = sh;
+	job.px1 = sw;
+	job.py1 = sh;
+	job.bufferSeq = fBufferSeq[flip.shown ^ 1];
+	job.dpuScaleCopy = true;
+	job.dpuScaleWhole = wholeSurf;
 
-		job.dstBase = fBase;
-		job.pixels = s->pixels();
-		job.stride = s->info.bytesPerRow;
-		job.copyStride = copyStride;
-		job.sx = sx;
-		job.sy = sy;
-		job.by0 = 0;
-		job.by1 = sh;
-		job.dpuScaleCopy = true;
-		job.dpuScaleWhole = wholeSurf;
+	uint64_t began = timing ? mach_absolute_time() : 0;
+	bool changed = dirtyBand(&job);
+	if (timing) {
+		timing->dirty = mach_absolute_time() - began;
+		timing->mode = "dpu";
+	}
+	if (!changed) {
+		fStatUnchanged++;
+		return true;
+	}
+
+	began = timing ? mach_absolute_time() : 0;
+	islandMask(&fIslandCopy, (uint32_t) sw, (uint32_t) sh);
+	/* dirtyBand's first/last changed rows describe only the last frame, not the target slot. */
+	job.by0 = 0;
+	job.by1 = sh;
+	if (fThreads > 1 && fHelpersStarted + 1 == fThreads && shouldParallelDraw(&job)) {
 		runHelperRows(&job, NULL);
 	} else {
-		dpu_scale_copy_rows(fBase, s->pixels(), s->info.bytesPerRow, copyStride,
-		    sx, sy, 0, sh, wholeSurf);
+		copyDpuRows(&job, 0, sh);
 	}
-	/* the copy is the whole display (flip_dpu_scale_prepare): the island on it, scaled with it */
-	islandMask(&fIslandCopy, (uint32_t) sw, (uint32_t) sh);
-	for (int32_t y = fIslandCopy.y0; y < fIslandCopy.y0 + fIslandCopy.h; y++) {
-		fb_island_row(&fIslandCopy, y, (uint32_t *) (void *) (fBase + (size_t) y * copyStride),
-		    s->info.pixelFormat == FOURCC('l', '1', '0', 'r'));
-	}
+	fBufferSeq[flip.shown ^ 1] = fRowSeq;
 	flip_dpu_scale_finish();
+	if (timing) {
+		timing->draw = mach_absolute_time() - began;
+		timing->band = (uint32_t) sh;
+	}
 	return true;
 }
 
@@ -587,8 +630,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	if (px1 <= px0 || py1 <= py0) {
 		return;
 	}
-	if (fSingleLayer && drawDpuScaled(s, sx, sy, sw, sh, px0, py0, px1, py1)) {
-		fRowHashRows = 0;
+	if (fSingleLayer && drawDpuScaled(s, sx, sy, sw, sh, px0, py0, px1, py1, timing)) {
 		return;
 	}
 	if (!fSingleLayer && flip_dpu_scale_fallback()) {
