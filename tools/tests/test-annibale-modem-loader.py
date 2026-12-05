@@ -88,7 +88,10 @@ assert 'annibale_ufs_part_read(' in svc_inc and 'annibale_ufs_var_io' not in svc
 # - The SMC instruction is mocked. Keep production retries and results.
 # - dc civac / dmb / dsb -> no-ops on host
 ipa_fn_start = ipa_src.index("static int64_t\nannibale_tz_smc(")
-ipa_loader_slice = ipa_src[ipa_fn_start:]
+# The PAS loader ends with the inlined mdt staging; the IPA data-path transport layers that follow
+# (rx_status/gsi/dpm/rx_poll/bringup/data) are a separate concern and need the QMAP/ifnet context.
+ipa_fn_end = ipa_src.index('#include "annibale_ipa_rx_status.inc"')
+ipa_loader_slice = ipa_src[ipa_fn_start:ipa_fn_end]
 ipa_loader_slice, n_registers = re.subn(
     r'register uint64_t (rx[0-7]) __asm__\("x[0-7]"\)', r'uint64_t \1', ipa_loader_slice,
 )

@@ -24,6 +24,7 @@ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 #define RSC_TCS(n)          (RSC_TCS_BASE + 0x2a0u * (n))
 #define TCS_ACTIVE_MODE     (1u << 16)
 #define TCS_TRIGGER         (1u << 24)
+#define TCS_WAIT_ALL        UINT32_MAX
 #define RSC_ACTIVE_SLOTS    3u
 #define RSC_MAX_COMMANDS    8u
 #define MSGID_WRITE_WAITED  (8u | (1u << 8) | (1u << 16))
@@ -268,12 +269,20 @@ rpmh_tcs0_inherited_idle(uint32_t identity, const struct rpmh_tcs_layout *layout
 }
 
 static enum rpmh_tcs_result
-rpmh_tcs_send_slots(const uint32_t *addrs, const uint32_t *vals, unsigned count, uint32_t slots,
-    unsigned idle_polls, unsigned idle_interval_us, unsigned interval_us)
+rpmh_tcs_send_slots(const uint32_t *addrs, const uint32_t *vals, unsigned count, uint32_t wait_mask,
+    uint32_t slots, unsigned idle_polls, unsigned idle_interval_us, unsigned interval_us)
 {
 	if (addrs == NULL || vals == NULL || count == 0 || count > RSC_MAX_COMMANDS) {
 		return RPMH_TCS_NOT_SUBMITTED;
 	}
+
+	const uint32_t enable_mask = (1u << count) - 1u;
+	if (wait_mask == TCS_WAIT_ALL) {
+		wait_mask = enable_mask;
+	} else if ((wait_mask & ~enable_mask) != 0) {
+		return RPMH_TCS_NOT_SUBMITTED;
+	}
+
 	lck_mtx_lock(&annibale_rpmh_lock);
 	if (rsc_va == 0) {
 		rsc_va = ml_io_map(RSC_PHYS, RSC_SIZE);
@@ -339,7 +348,6 @@ rpmh_tcs_send_slots(const uint32_t *addrs, const uint32_t *vals, unsigned count,
 	}
 
 	uint32_t base = RSC_TCS(slot), bit = 1u << slot;
-	uint32_t mask = (1u << count) - 1u;
 	uint32_t irq_before = rpmh_rd(rsc_va + RSC_IRQ_ENABLE);
 	uint32_t control = rpmh_rd(rsc_va + base + layout.control);
 	uint32_t irq = rpmh_rd(rsc_va + RSC_IRQ_STATUS);
@@ -364,8 +372,9 @@ rpmh_tcs_send_slots(const uint32_t *addrs, const uint32_t *vals, unsigned count,
 		rpmh_wr(rsc_va + command + 4u, addrs[i]);
 		rpmh_wr(rsc_va + command + 8u, vals[i]);
 	}
-	rpmh_wr(rsc_va + base + layout.wait, mask);
-	rpmh_wr(rsc_va + base + layout.enable, mask);
+	/* Active transfers request responses for all commands. The wait mask controls ordering within the slot. */
+	rpmh_wr(rsc_va + base + layout.wait, wait_mask);
+	rpmh_wr(rsc_va + base + layout.enable, enable_mask);
 	rpmh_wr(rsc_va + RSC_IRQ_ENABLE, irq_before | bit);
 
 	struct rpmh_inflight *request = &rpmh_inflight[slot];
@@ -393,7 +402,7 @@ rpmh_tcs_send_slots(const uint32_t *addrs, const uint32_t *vals, unsigned count,
 static enum rpmh_tcs_result
 rpmh_tcs_send(const uint32_t *addrs, const uint32_t *vals, unsigned count)
 {
-	return rpmh_tcs_send_slots(addrs, vals, count, (1u << RSC_ACTIVE_SLOTS) - 1u, 200u, 50u, 25u);
+	return rpmh_tcs_send_slots(addrs, vals, count, TCS_WAIT_ALL, (1u << RSC_ACTIVE_SLOTS) - 1u, 200u, 50u, 25u);
 }
 
 bool
@@ -401,7 +410,7 @@ annibale_rpmh_tcs_send_fixed(unsigned slot, const uint32_t *addrs, const uint32_
     bool wait_idle)
 {
 	return slot < RSC_ACTIVE_SLOTS &&
-	       rpmh_tcs_send_slots(addrs, vals, count, 1u << slot, wait_idle ? 2001u : 1u, 100u, 100u) ==
+	       rpmh_tcs_send_slots(addrs, vals, count, TCS_WAIT_ALL, 1u << slot, wait_idle ? 2001u : 1u, 100u, 100u) ==
 	       RPMH_TCS_COMPLETED;
 }
 
@@ -461,11 +470,24 @@ annibale_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mod
 #define BCM_CMD_VALID           (1u << 29)
 #define BCM_VOTE_X_SHIFT        14u
 
+enum rpmh_ipa_vote_kind {
+	RPMH_IPA_NONE,
+	RPMH_IPA_BANDWIDTH_FLOOR,
+	RPMH_IPA_MASK,
+	RPMH_IPA_MASK_FLOOR,
+};
+
+struct rpmh_ipa_vote {
+	enum rpmh_ipa_vote_kind kind;
+	uint32_t y;  /* SVS2 has no average bandwidth request. */
+};
+
 static struct rpmh_request {
 	uint32_t addr;                          /* 0: free */
 	bool     keepalive;
 	uint32_t level[ANNIBALE_RPMH_CLIENTS];  /* ARC */
 	uint32_t x[ANNIBALE_RPMH_CLIENTS], y[ANNIBALE_RPMH_CLIENTS];    /* BCM */
+	struct rpmh_ipa_vote ipa;
 } rpmh_requests[RPMH_REQUESTS];
 static LCK_MTX_DECLARE(annibale_rpmh_request_lock, &annibale_rpmh_lck_grp);
 
@@ -569,10 +591,33 @@ annibale_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level)
 	return result == RPMH_TCS_COMPLETED;
 }
 
+static uint32_t
+rpmh_bcm_value(const struct rpmh_request *request)
+{
+	uint32_t x = 0, y = request->ipa.y;
+	bool mask = request->ipa.kind == RPMH_IPA_MASK || request->ipa.kind == RPMH_IPA_MASK_FLOOR;
+
+	for (unsigned c = 0; c < ANNIBALE_RPMH_CLIENTS; c++) {
+		x += request->x[c];
+		if (mask) {
+			y |= request->y[c];
+		} else if (request->y[c] > y) {
+			y = request->y[c];
+		}
+	}
+	if (request->ipa.kind == RPMH_IPA_MASK_FLOOR) {
+		y |= 1u;
+	} else if (x == 0 && y == 0 && (request->keepalive || request->ipa.kind == RPMH_IPA_BANDWIDTH_FLOOR)) {
+		x = y = 1u;
+	}
+	x = x > BCM_VOTE_MASK ? BCM_VOTE_MASK : x;
+	return ((x | y) != 0 ? BCM_CMD_VALID : 0u) | (x << BCM_VOTE_X_SHIFT) | y;
+}
+
 bool
 annibale_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, uint32_t vote_y, bool keepalive)
 {
-	uint32_t addr, x = 0, y = 0, cmd;
+	uint32_t addr, cmd;
 	struct rpmh_request *r;
 	bool ok = false;
 
@@ -592,16 +637,8 @@ annibale_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, ui
 		request.x[client] = vote_x > BCM_VOTE_MASK ? BCM_VOTE_MASK : vote_x;
 		request.y[client] = vote_y > BCM_VOTE_MASK ? BCM_VOTE_MASK : vote_y;
 		request.keepalive = request.keepalive || keepalive;
-		for (unsigned c = 0; c < ANNIBALE_RPMH_CLIENTS; c++) {
-			x += request.x[c];
-			y = request.y[c] > y ? request.y[c] : y;
-		}
-		x = x > BCM_VOTE_MASK ? BCM_VOTE_MASK : x;
-		if (x == 0 && y == 0 && request.keepalive) {
-			x = y = 1u;
-		}
 		/* A request of nothing carries COMMIT without VALID, so that RPMh retires this DRV's vote. */
-		cmd = BCM_CMD_COMMIT | ((x | y) != 0 ? BCM_CMD_VALID : 0u) | (x << BCM_VOTE_X_SHIFT) | y;
+		cmd = BCM_CMD_COMMIT | rpmh_bcm_value(&request);
 		enum rpmh_tcs_result result = rpmh_tcs_send(&addr, &cmd, 1u);
 
 		/* Keep the submitted request when a completion timeout leaves its effect unknown. */
@@ -668,4 +705,103 @@ annibale_rpmh_bcm_vote(const char *name, uint64_t bw_bytes_per_sec, uint32_t raw
 	uint64_t vote64 = (bw_bytes_per_sec + (uint64_t)unit - 1ULL) / (uint64_t)unit;
 	vote = vote64 < 1ULL ? 1u : (vote64 > BCM_VOTE_MASK ? BCM_VOTE_MASK : (uint32_t)vote64);
 	return annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_LEGACY, name, vote, vote, false);
+}
+
+/* K90 IPA SVS2 active-set ICC paths, in VCD order. */
+enum annibale_rpmh_ipa_icc_result
+annibale_rpmh_ipa_icc_active(bool acquire)
+{
+	enum { mc0_index = 0 };
+	static const struct {
+		const char *name;
+		enum rpmh_ipa_vote_kind kind;
+		uint8_t vcd;
+	} bcms[] = {
+		[mc0_index] = { "MC0", RPMH_IPA_BANDWIDTH_FLOOR, 0 },
+		{ "SH0", RPMH_IPA_BANDWIDTH_FLOOR, 1 },
+		{ "SH1", RPMH_IPA_MASK, 1 },
+		{ "SN0", RPMH_IPA_BANDWIDTH_FLOOR, 3 },
+		{ "SN3", RPMH_IPA_NONE, 3 },
+		{ "CN0", RPMH_IPA_MASK_FLOOR, 5 },
+		{ "ACV", RPMH_IPA_NONE, 13 },
+	};
+	enum { count_bcms = sizeof(bcms) / sizeof(bcms[0]) };
+	_Static_assert(count_bcms <= RSC_MAX_COMMANDS, "IPA ICC fits in one active TCS");
+	uint32_t addresses[count_bcms], addresses_to_send[count_bcms], values[count_bcms];
+	struct rpmh_request *requests[count_bcms];
+	struct rpmh_ipa_vote votes[count_bcms];
+	unsigned count = 0;
+	uint32_t wait_mask = 0;
+	uint8_t last_vcd = 0;
+	enum rpmh_tcs_result result = RPMH_TCS_NOT_SUBMITTED;
+
+	for (unsigned i = 0; i < count_bcms; i++) {
+		const uint8_t *data = NULL;
+		uint32_t len = 0;
+		addresses[i] = annibale_cmd_db_lookup(bcms[i].name, &data, &len);
+		if (((addresses[i] >> 16) & 7u) != 5u || data == NULL || len != 8u || data[6] != bcms[i].vcd) {
+			return ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED;
+		}
+		if (i == mc0_index && data[4] == 0 && data[5] == 0) {
+			return ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED;
+		}
+		for (unsigned j = 0; j < i; j++) {
+			if (addresses[j] == addresses[i]) {
+				return ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED;
+			}
+		}
+	}
+
+	uint32_t mc0_peak = 0;
+	if (acquire) {
+		/* llcc_to_ebi1, 1,300,000 kB/s peak. SLAVE_EBI1 is 4 bytes wide. */
+		mc0_peak = annibale_rpmh_bcm_kbps("MC0", 1300000u, 4u);
+		if (mc0_peak == 0) {
+			return ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED;
+		}
+	}
+
+	lck_mtx_lock(&annibale_rpmh_request_lock);
+	for (unsigned i = 0; i < count_bcms; i++) {
+		struct rpmh_request *request = rpmh_request_of(addresses[i]);
+		if (request == NULL || request->addr == 0) {
+			/* A firmware vote can precede our first locally managed request. */
+			if (bcms[i].kind == RPMH_IPA_NONE) {
+				continue;
+			}
+			goto out;
+		}
+		struct rpmh_request updated = *request;
+		updated.ipa = (struct rpmh_ipa_vote){ 0 };
+		if (acquire) {
+			updated.ipa.kind = bcms[i].kind;
+			updated.ipa.y = i == mc0_index ? mc0_peak : bcms[i].kind == RPMH_IPA_MASK;
+		}
+		if (count != 0 && bcms[i].vcd != last_vcd) {
+			values[count - 1u] |= BCM_CMD_COMMIT;
+			wait_mask |= 1u << (count - 1u);
+		}
+		last_vcd = bcms[i].vcd;
+		addresses_to_send[count] = addresses[i];
+		values[count] = rpmh_bcm_value(&updated);
+		requests[count] = request;
+		votes[count++] = updated.ipa;
+	}
+	values[count - 1u] |= BCM_CMD_COMMIT;
+	wait_mask |= 1u << (count - 1u);
+	result = rpmh_tcs_send_slots(addresses_to_send, values, count, wait_mask,
+	    (1u << RSC_ACTIVE_SLOTS) - 1u, 200u, 50u, 25u);
+	/* On a late response, retain the intent until a later transaction can complete. */
+	if (result == RPMH_TCS_COMPLETED || result == RPMH_TCS_UNCONFIRMED) {
+		for (unsigned i = 0; i < count; i++) {
+			requests[i]->ipa = votes[i];
+		}
+	}
+out:
+	lck_mtx_unlock(&annibale_rpmh_request_lock);
+	if (result == RPMH_TCS_COMPLETED) {
+		return ANNIBALE_RPMH_IPA_ICC_COMPLETED;
+	}
+	return result == RPMH_TCS_UNCONFIRMED ?
+	       ANNIBALE_RPMH_IPA_ICC_UNCONFIRMED : ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED;
 }

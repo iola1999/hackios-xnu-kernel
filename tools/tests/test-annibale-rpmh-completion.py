@@ -20,10 +20,15 @@ defines = "\n".join(line for line in rpmh.splitlines() if line.startswith(("#def
 defines += f"\n#define OLD_SOURCE {int(old_source is not None and not reproduce)}"
 defines += f"\n#define REPRODUCE_INHERITED {int(reproduce_inherited)}"
 defines += f"\n#define REPRODUCE_IRQ_CLEAR {int(reproduce_irq_clear)}"
+defines += f"\n#define TEST_VCD_WAIT {int(reproduce in ('--vcd-wait-before', '--vcd-wait'))}"
+defines += f"\n#define EXPECT_VCD_WAIT_ALL {int(reproduce == '--vcd-wait-before')}"
 defines += "\n" + "\n".join(line for line in header.splitlines() if line.startswith("#define ANNIBALE_RPMH_CLIENT"))
-types = rpmh[rpmh.index("enum rpmh_tcs_result {"):rpmh.index("static inline uint32_t\nrpmh_rd")]
+ipa_api = header[header.index("enum annibale_rpmh_ipa_icc_result {"):header.index("#endif /* KERNEL */")]
+types = ipa_api + rpmh[rpmh.index("enum rpmh_tcs_result {"):rpmh.index("static inline uint32_t\nrpmh_rd")]
 sender = rpmh[rpmh.index("bool\nannibale_rpmh_tcs_send"):rpmh.index("bool\nannibale_rpmh_regulator")]
-aggregate = rpmh[rpmh.index("#define RPMH_REQUESTS"):rpmh.index("uint32_t\nannibale_rpmh_bcm_kbps")]
+aggregate = rpmh[rpmh.index("#define RPMH_REQUESTS"):]
+defines += f"\n#define TEST_IPA_ICC {int(reproduce == '--ipa-icc')}"
+defines += f"\n#define HAS_IPA_ICC {int('annibale_rpmh_ipa_icc_active' in rpmh)}"
 
 mock = r'''
 #include <assert.h>
@@ -188,6 +193,23 @@ static void rpmh_wr(vm_offset_t address, uint32_t data)
         }
     }
 }
+#if HAS_IPA_ICC
+enum { MC0, SH0, SH1, SN0, SN3, CN0, ACV };
+static const struct fixture_bcm {
+    const char *name;
+    uint32_t address;
+    uint8_t aux[8];
+} board_bcms[] = {
+    [MC0] = { "MC0", MC0_ADDR, {0x00, 0x3e, 0x49, 0, 16, 0, 0, 0} },
+    [SH0] = { "SH0", 0x50110u, {0x00, 0x3e, 0x49, 0, 64, 0, 1, 0} },
+    [SH1] = { "SH1", 0x50100u, {0x00, 0x3e, 0x49, 0, 64, 0, 1, 0} },
+    [SN0] = { "SN0", 0x50120u, {0x50, 0x16, 0x08, 0, 16, 0, 3, 0} },
+    [SN3] = { "SN3", 0x50130u, {0x50, 0x16, 0x08, 0, 16, 0, 3, 0} },
+    [CN0] = { "CN0", 0x50140u, {0xe0, 0x22, 0x02, 0, 4, 0, 5, 0} },
+    [ACV] = { "ACV", 0x50150u, {1, 0, 0, 0, 0, 0, 13, 0} },
+};
+static bool wrong_cn0_vcd;
+#endif
 static uint32_t annibale_cmd_db_lookup(const char *name, const uint8_t **aux, uint32_t *length)
 {
     if (strcmp(name, "mx.lvl") == 0) {
@@ -196,6 +218,16 @@ static uint32_t annibale_cmd_db_lookup(const char *name, const uint8_t **aux, ui
         *length = sizeof(levels);
         return 0x30010u;
     }
+#if HAS_IPA_ICC
+    static const uint8_t bad_vcd[8] = {0};
+    for (unsigned i = 0; i < sizeof(board_bcms) / sizeof(board_bcms[0]); i++) {
+        if (strcmp(board_bcms[i].name, name) == 0) {
+            if (aux) *aux = i == CN0 && wrong_cn0_vcd ? bad_vcd : board_bcms[i].aux;
+            if (length) *length = sizeof(board_bcms[i].aux);
+            return board_bcms[i].address;
+        }
+    }
+#endif
     return strcmp(name, "MC0") == 0 ? MC0_ADDR : 0;
 }
 '''
@@ -348,8 +380,167 @@ static void test_inherited_tcs0(void)
     puts("ok  inherited TCS0 may coexist with TCS2; busy or unknown ownership remains held");
 }
 
+
+static void test_vcd_wait(void)
+{
+    const uint32_t addrs[] = {0x50020u, 0x50030u};
+    /* SH1 enables its mask. SH0 retains the numeric floor and commits VCD 1. */
+    const uint32_t acquire[] = {0x20000001u, 0x60004001u};
+    for (unsigned i = 0; i < RSC_ACTIVE_SLOTS; i++) {
+        regs[(RSC_TCS(i) + STATUS) / 4u] = 1;
+    }
+    regs[0] = 3u << 16;
+    complete = true;
+#ifdef TCS_WAIT_ALL
+    assert(!EXPECT_VCD_WAIT_ALL);
+    const uint32_t slots = (1u << RSC_ACTIVE_SLOTS) - 1u;
+    const uint32_t tail_wait = 1u << 1;
+    assert(rpmh_tcs_send_slots(addrs, acquire, 2u, 1u << 2, slots, 1u, 50u, 25u) == RPMH_TCS_NOT_SUBMITTED);
+    assert(rsc_va == 0 && trigger_count == 0);
+    assert(rpmh_tcs_send_slots(addrs, acquire, 2u, tail_wait, slots, 1u, 50u, 25u) == RPMH_TCS_COMPLETED);
+    assert(submitted_wait == tail_wait);
+#else
+    assert(EXPECT_VCD_WAIT_ALL);
+    assert(rpmh_tcs_send(addrs, acquire, 2u) == RPMH_TCS_COMPLETED);
+    assert(submitted_wait == 3u);
+#endif
+    assert(trigger_count == 1 && submitted_slot == 0 && submitted_enable == 3u);
+    assert(submitted_msgid[0] == MSGID_WRITE_WAITED && submitted_msgid[1] == MSGID_WRITE_WAITED);
+    assert(memcmp(submitted_addr, addrs, sizeof(addrs)) == 0);
+    assert(memcmp(submitted_value, acquire, sizeof(acquire)) == 0);
+
+#ifdef TCS_WAIT_ALL
+    /* Withdrawing SH1 leaves SH0's floor. Both addresses stay in-flight on timeout. */
+    const uint32_t release[] = {0u, 0x60004001u};
+    irq_clear_fault = UINT32_MAX;
+    assert(rpmh_tcs_send_slots(addrs, release, 2u, tail_wait, slots, 1u, 50u, 25u) == RPMH_TCS_NOT_SUBMITTED);
+    assert(trigger_count == 1 && rpmh_inflight[0].count == 0);
+
+    complete = false;
+    assert(rpmh_tcs_send_slots(addrs, release, 2u, tail_wait, slots, 1u, 50u, 25u) == RPMH_TCS_UNCONFIRMED);
+    assert(trigger_count == 2 && rpmh_inflight[0].count == 2);
+    assert(submitted_wait == tail_wait && memcmp(submitted_value, release, sizeof(release)) == 0);
+    assert(memcmp(rpmh_inflight[0].addresses, addrs, sizeof(addrs)) == 0);
+    assert(rpmh_tcs_send(addrs, acquire, 1u) == RPMH_TCS_NOT_SUBMITTED);
+    assert(rpmh_tcs_send(addrs + 1, acquire + 1, 1u) == RPMH_TCS_NOT_SUBMITTED);
+    assert(trigger_count == 2 && cleanup_while_busy == 0);
+
+    complete = true;
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_UFS, "MC0", 0, 100u, true));
+    assert(trigger_count == 3 && submitted_slot == 1 && submitted_wait == 1u);
+    assert(submitted_value[0] == 0x60000064u && rpmh_inflight[0].count == 2);
+    regs[(RSC_TCS(0) + STATUS) / 4u] = 1;
+    regs[RSC_IRQ_STATUS / 4u] |= 1u;
+    assert(rpmh_tcs_send_slots(addrs, release, 2u, tail_wait, slots, 1u, 50u, 25u) == RPMH_TCS_COMPLETED);
+    assert(trigger_count == 4 && rpmh_inflight[0].count == 0 && lock_depth == 0);
+    assert(submitted_wait == tail_wait && regs[RSC_IRQ_ENABLE / 4u] == 0);
+    puts("ok  VCD tail wait, rejected and unconfirmed batches, adjacent UFS request, and later reclaim");
+#else
+    puts("reproduced  VCD COMMIT tail preserved, legacy executor sets WAIT=3 instead of WAIT=2");
+#endif
+}
+
+
+#if HAS_IPA_ICC
+static void test_ipa_icc(void)
+{
+    regs[0] = 3u << 16;
+    for (unsigned i = 0; i < RSC_ACTIVE_SLOTS; i++) {
+        regs[(RSC_TCS(i) + STATUS) / 4u] = 1;
+    }
+    complete = true;
+    assert(annibale_rpmh_ipa_icc_active(true) == ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED);
+    assert(trigger_count == 0);
+    const uint32_t ufs_peak = annibale_rpmh_bcm_kbps("MC0", 7643136u, 4u);
+    const uint32_t mpss_vote = annibale_rpmh_bcm_kbps("MC0", 1600000u, 0u);
+    assert(ufs_peak == 6369u && mpss_vote == 333u);
+
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_UFS, "MC0", 0u, ufs_peak, true));
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_MODEM, "MC0", mpss_vote, mpss_vote, true));
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_UFS, "SH0", 0, 0, true));
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_UFS, "SH1", 0, 0, false));
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_UFS, "SN0", 0, 0, true));
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_UFS, "CN0", 0, 0, true));
+    const unsigned start = trigger_count;
+
+    wrong_cn0_vcd = true;
+    assert(annibale_rpmh_ipa_icc_active(true) == ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED);
+    assert(trigger_count == start);
+    wrong_cn0_vcd = false;
+    irq_clear_fault = UINT32_MAX;
+    assert(annibale_rpmh_ipa_icc_active(true) == ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED);
+    assert(trigger_count == start && rpmh_request_of(MC0_ADDR)->ipa.kind == RPMH_IPA_NONE);
+
+    assert(annibale_rpmh_ipa_icc_active(true) == ANNIBALE_RPMH_IPA_ICC_COMPLETED);
+    assert(trigger_count == start + 1 && submitted_enable == 0x1fu && submitted_wait == 0x1du);
+    assert(submitted_addr[4] == board_bcms[CN0].address && submitted_value[4] == 0x60000001u);
+    assert(rpmh_request_of(board_bcms[SN3].address)->addr == 0);
+    assert(rpmh_request_of(board_bcms[ACV].address)->addr == 0);
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_UFS, "MC0", 0, 0, true));
+    assert(submitted_value[0] == (0x60000000u | (mpss_vote << 14) | 1083u));
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_LEGACY, "SN3", 0, 7, false));
+    assert(annibale_rpmh_bcm_vote("ACV", 0, (8u << 14) | 8u));
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_LEGACY, "SH1", 1, 2, false));
+    assert(submitted_value[0] == 0x60004003u);
+
+    assert(annibale_rpmh_ipa_icc_active(true) == ANNIBALE_RPMH_IPA_ICC_COMPLETED);
+    assert(submitted_enable == 0x7fu && submitted_wait == 0x75u);
+    for (unsigned i = 0; i < sizeof(board_bcms) / sizeof(board_bcms[0]); i++) {
+        assert(submitted_addr[i] == board_bcms[i].address);
+        assert((submitted_value[i] & 0x40000000u) == ((0x75u & (1u << i)) ? 0x40000000u : 0u));
+        assert(submitted_msgid[i] == MSGID_WRITE_WAITED);
+    }
+    assert(submitted_value[MC0] == (0x60000000u | (mpss_vote << 14) | 1083u));
+    assert(submitted_value[SH0] == 0x20004001u && submitted_value[SH1] == 0x60004003u);
+    assert(submitted_value[SN0] == 0x20004001u && submitted_value[SN3] == 0x60000007u);
+    assert(submitted_value[CN0] == 0x60000001u && submitted_value[ACV] == 0x60020008u);
+
+    irq_clear_fault = UINT32_MAX;
+    assert(annibale_rpmh_ipa_icc_active(false) == ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED);
+    assert(rpmh_request_of(MC0_ADDR)->ipa.y == 1083u);
+    complete = false;
+    assert(annibale_rpmh_ipa_icc_active(false) == ANNIBALE_RPMH_IPA_ICC_UNCONFIRMED);
+    assert(rpmh_request_of(MC0_ADDR)->ipa.kind == RPMH_IPA_NONE && rpmh_inflight[0].count == 7);
+    assert(submitted_value[MC0] == (0x60000000u | (mpss_vote << 14) | mpss_vote));
+    assert(submitted_value[SH1] == 0x60004002u && submitted_value[CN0] == 0x60004001u);
+    assert(submitted_value[ACV] == 0x60020008u && submitted_value[SN3] == 0x60000007u);
+    assert(!annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_UFS, "MC0", 0u, ufs_peak, true));
+    assert(annibale_rpmh_ipa_icc_active(false) == ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED);
+
+    complete = true;
+    regs[(RSC_TCS(0) + STATUS) / 4u] = 1;
+    regs[RSC_IRQ_STATUS / 4u] |= 1u;
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_UFS, "MC0", 0u, ufs_peak, true));
+    assert(annibale_rpmh_ipa_icc_active(false) == ANNIBALE_RPMH_IPA_ICC_COMPLETED);
+    assert(submitted_value[MC0] == (0x60000000u | (mpss_vote << 14) | ufs_peak));
+    assert(submitted_value[CN0] == 0x60004001u && submitted_value[ACV] == 0x60020008u);
+
+    complete = false;
+    assert(annibale_rpmh_ipa_icc_active(true) == ANNIBALE_RPMH_IPA_ICC_UNCONFIRMED);
+    assert(rpmh_request_of(MC0_ADDR)->ipa.y == 1083u);
+    assert(annibale_rpmh_ipa_icc_active(false) == ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED);
+    complete = true;
+    regs[(RSC_TCS(0) + STATUS) / 4u] = 1;
+    regs[RSC_IRQ_STATUS / 4u] |= 1u;
+    assert(annibale_rpmh_ipa_icc_active(false) == ANNIBALE_RPMH_IPA_ICC_COMPLETED);
+    assert(submitted_value[MC0] == (0x60000000u | (mpss_vote << 14) | ufs_peak));
+    assert(rpmh_inflight[0].count == 0 && lock_depth == 0 && cleanup_while_busy == 0);
+    puts("ok  IPA SVS2 active ICC batch, numeric and mask votes, neighboring owners, rejected and unconfirmed requests");
+}
+#endif
+
 int main(void)
 {
+#if HAS_IPA_ICC
+    if (TEST_IPA_ICC) {
+        test_ipa_icc();
+        return 0;
+    }
+#endif
+    if (TEST_VCD_WAIT) {
+        test_vcd_wait();
+        return 0;
+    }
     if (OLD_SOURCE) {
         test_diagnostic_completion_wait();
         return 0;

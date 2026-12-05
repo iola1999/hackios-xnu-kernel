@@ -58,6 +58,14 @@ bool annibale_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_
  * width out. */
 uint32_t annibale_rpmh_bcm_kbps(const char *name, uint64_t kbps, uint32_t divisor);
 
+enum annibale_rpmh_ipa_icc_result {
+	ANNIBALE_RPMH_IPA_ICC_NOT_SUBMITTED,
+	ANNIBALE_RPMH_IPA_ICC_COMPLETED,
+	ANNIBALE_RPMH_IPA_ICC_UNCONFIRMED,
+};
+/* The caller serializes the IPA lifetime. A completion covers only the SVS2 active-set ICC request. */
+enum annibale_rpmh_ipa_icc_result annibale_rpmh_ipa_icc_active(bool acquire);
+
 #endif /* KERNEL */
 
 #endif /* _SYS_ANNIBALE_RPMH_H_ */

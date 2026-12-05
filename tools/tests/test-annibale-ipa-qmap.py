@@ -14,6 +14,7 @@ HARNESS = r'''
 #include <assert.h>
 #include <arpa/inet.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,9 +34,36 @@ typedef void *ifnet_t;
 struct mbuf { size_t length; uint8_t bytes[2048]; uint8_t *data, *header; };
 typedef struct mbuf *mbuf_t;
 struct ifnet_stat_increment_param { uint32_t packets_in, bytes_in; };
-static int ipa_lock;
-static void lck_mtx_lock(int *lock) { assert(!*lock); *lock = 1; }
-static void lck_mtx_unlock(int *lock) { assert(*lock); *lock = 0; }
+static pthread_mutex_t ipa_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ipa_wait = PTHREAD_COND_INITIALIZER;
+static _Thread_local bool ipa_lock_held;
+static pthread_mutex_t test_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t test_wait = PTHREAD_COND_INITIALIZER;
+static bool callback_entered, callback_released, detach_waiting;
+typedef void *event_t;
+#define LCK_SLEEP_DEFAULT 0
+#define THREAD_UNINT 0
+static void lck_mtx_lock(pthread_mutex_t *lock)
+{
+    assert(!ipa_lock_held && pthread_mutex_lock(lock) == 0);
+    ipa_lock_held = true;
+}
+static void lck_mtx_unlock(pthread_mutex_t *lock)
+{
+    assert(ipa_lock_held && pthread_mutex_unlock(lock) == 0);
+    ipa_lock_held = false;
+}
+static void lck_mtx_sleep(pthread_mutex_t *lock, int action, event_t event, int mode)
+{
+    assert(ipa_lock_held && action == LCK_SLEEP_DEFAULT && event && mode == THREAD_UNINT);
+    assert(pthread_mutex_lock(&test_lock) == 0);
+    detach_waiting = true;
+    assert(pthread_cond_broadcast(&test_wait) == 0);
+    assert(pthread_mutex_unlock(&test_lock) == 0);
+    assert(pthread_cond_wait(&ipa_wait, lock) == 0);
+}
+static void thread_wakeup(event_t event)
+{ assert(event && ipa_lock_held && pthread_cond_broadcast(&ipa_wait) == 0); }
 static void *kalloc_data(size_t size, int flags) { (void)flags; return malloc(size); }
 static void kfree_data(void *p, size_t size) { (void)size; free(p); }
 static int mbuf_allocpacket(int flags, size_t size, unsigned *chunks, mbuf_t *out)
@@ -75,7 +103,7 @@ static uint8_t resolved_mac[6];
 static void (*after_receive)(void);
 static void ifnet_input(ifnet_t ifp, mbuf_t p, struct ifnet_stat_increment_param *stats)
 {
-    assert(ifp && !ipa_lock && p->header[12] == 8);
+    assert(ifp && !ipa_lock_held && p->header[12] == 8);
     if (p->header[13] == 6) {
         static const uint8_t remote[] = {198, 51, 100, 2};
         static const uint8_t handset[] = {192, 0, 2, 1};
@@ -144,24 +172,24 @@ static errno_t mtu_error;
 static bool event_in_progress;
 static errno_t ifnet_set_mtu(ifnet_t ifp, unsigned mtu)
 {
-    assert(ifp && !ipa_lock);
+    assert(ifp && !ipa_lock_held);
     mtu_writes++;
     if (mtu_error) return mtu_error;
     if (before_set_mtu) before_set_mtu();
     mtu_now = mtu;
     return 0;
 }
-static unsigned ifnet_mtu(ifnet_t ifp) { assert(ifp && !ipa_lock); return mtu_now; }
+static unsigned ifnet_mtu(ifnet_t ifp) { assert(ifp && !ipa_lock_held); return mtu_now; }
 static unsigned ifnet_flags(ifnet_t ifp) { assert(ifp); return flags_now; }
 static void ifnet_set_flags(ifnet_t ifp, unsigned flags, unsigned mask)
 {
-    assert(ifp && !ipa_lock && (flags & ~mask) == 0);
+    assert(ifp && !ipa_lock_held && (flags & ~mask) == 0);
     flags_now = (flags_now & ~mask) | flags;
 }
 static bool active_media(void);
 static void ipa_link_event(ifnet_t ifp, unsigned code)
 {
-    assert(ifp && !ipa_lock && !event_in_progress);
+    assert(ifp && !ipa_lock_held && !event_in_progress);
     event_in_progress = true;
     if (code == KEV_DL_LINK_ON) {
         assert(active_media() && !!(flags_now & IFF_RUNNING) == !!(flags_now & IFF_UP));
@@ -175,11 +203,12 @@ static void ipa_link_event(ifnet_t ifp, unsigned code)
     event_in_progress = false;
 }
 ''' + "\n".join(line for line in src.splitlines() if line.startswith("static char sysctl_cellular_")) + "\n" + part('static void\nipa_format_ip(', 'static void\nipa_link_event(') + part('/* Inject an Ethernet-framed', 'void\nannibale_ipa_init(') + r'''
+#include "annibale_ipa_rx_status.inc"
 static uint8_t wire[36];
 static unsigned transmitted;
 static int capture(const uint8_t *frame, size_t size)
 {
-    assert(!ipa_lock && size == sizeof(wire));
+    assert(!ipa_lock_held && size == sizeof(wire));
     memcpy(wire, frame, size);
     transmitted++;
     return 0;
@@ -296,6 +325,121 @@ static void withdraw_provider_during_link_event(void)
     during_link_event = NULL;
     annibale_ipa_set_tx_handler(NULL, 0);
 }
+static void test_wan_rx_status(void)
+{
+    uint8_t scratch[64];
+    struct ipa_wan_rx rx = { 0 };
+    unsigned before = received;
+    uint8_t buf[32 + sizeof(wire)];
+    memset(buf, 0, sizeof(buf));
+    buf[0] = 0x01;                 /* IPA_STATUS_PACKET opcode */
+    buf[4] = sizeof(wire) - QMAP_HDR_LEN;
+    buf[6] = 24;                   /* source endpoint */
+    buf[30] = 24;                  /* destination endpoint */
+    memcpy(buf + 32, wire, sizeof(wire));
+
+    assert(ipa_wan_rx_feed(&rx, buf, sizeof(buf)) == EPROTONOSUPPORT);
+    assert(ipa_wan_rx_init(&rx, 0, scratch, sizeof(scratch), 24, 36) == EPROTONOSUPPORT);
+    assert(ipa_wan_rx_init(&rx, IPA_WAN_RX_STATUS_55_QMAP, scratch, sizeof(scratch), 24, 36) == 0);
+    assert(ipa_wan_rx_feed(&rx, buf, sizeof(buf)) == 0);
+    assert(received == before + 1 && ipa_wan_rx_finish(&rx) == 0);
+
+    /* A frame split across two feeds is reassembled before delivery. */
+    before = received;
+    assert(ipa_wan_rx_feed(&rx, buf, 41) == 0 && received == before);
+    assert(ipa_wan_rx_feed(&rx, buf + 41, sizeof(buf) - 41) == 0);
+    assert(received == before + 1 && ipa_wan_rx_finish(&rx) == 0);
+
+    /* Short status and short frame header are rejected; a retained fragment fails finish. */
+    before = received;
+    assert(ipa_wan_rx_feed(&rx, buf, 31) == EMSGSIZE);
+    assert(ipa_wan_rx_feed(&rx, buf, 35) == EMSGSIZE);
+    assert(ipa_wan_rx_feed(&rx, buf, sizeof(buf) - 1) == 0 && received == before);
+    assert(ipa_wan_rx_finish(&rx) == EMSGSIZE);
+
+    /* A status for another endpoint is rejected, not delivered. */
+    before = received;
+    buf[30] = 23;
+    assert(ipa_wan_rx_feed(&rx, buf, sizeof(buf)) == EPROTO);
+    buf[30] = 24;
+
+    /* An empty packet status terminates an aggregate without delivering. */
+    before = received;
+    memset(buf, 0, sizeof(buf));
+    buf[0] = 0x01; buf[6] = 24; buf[30] = 24;
+    assert(ipa_wan_rx_feed(&rx, buf, 32) == 0 && received == before);
+
+    /* v5 checksum frame: base header with next-header bit plus the 4-byte extension. */
+    before = received;
+    uint8_t v5[32 + 8 + sizeof(ip) + 3];
+    memset(v5, 0, sizeof(v5));
+    v5[0] = 0x01; v5[4] = sizeof(ip) + 3; v5[6] = 24; v5[30] = 24;
+    v5[32] = 0x40 | 3; v5[33] = wire[1]; v5[35] = sizeof(ip) + 3;
+    v5[36] = 0x04; v5[37] = 0x80;
+    memcpy(v5 + 40, ip, sizeof(ip));
+    assert(ipa_wan_rx_feed(&rx, v5, sizeof(v5)) == 0);
+    assert(received == before + 1 && ipa_wan_rx_finish(&rx) == 0);
+}
+static int blocking_capture(const uint8_t *frame, size_t size)
+{
+    assert(!ipa_lock_held && frame && size == sizeof(wire));
+    assert(pthread_mutex_lock(&test_lock) == 0);
+    assert(!callback_entered);
+    callback_entered = true;
+    assert(pthread_cond_broadcast(&test_wait) == 0);
+    while (!callback_released) {
+        assert(pthread_cond_wait(&test_wait, &test_lock) == 0);
+    }
+    assert(pthread_mutex_unlock(&test_lock) == 0);
+    return 0;
+}
+static void *send_packet(void *unused)
+{
+    (void)unused;
+    assert(output_ip() == 0);
+    return NULL;
+}
+static void *change_handler(void *arg)
+{
+    bool replace = *(bool *)arg;
+    annibale_ipa_set_tx_handler(replace ? capture : NULL, replace ? 9 : 0);
+    return NULL;
+}
+static void test_tx_handler_change(bool replace)
+{
+    pthread_t sender, changer;
+    uint64_t drops = ipa_state.tx_drops;
+    unsigned submitted = transmitted;
+
+    callback_entered = callback_released = detach_waiting = false;
+    annibale_ipa_set_tx_handler(blocking_capture, 0);
+    assert(pthread_create(&sender, NULL, send_packet, NULL) == 0);
+    assert(pthread_mutex_lock(&test_lock) == 0);
+    while (!callback_entered) {
+        assert(pthread_cond_wait(&test_wait, &test_lock) == 0);
+    }
+    assert(pthread_create(&changer, NULL, change_handler, &replace) == 0);
+    while (!detach_waiting) {
+        assert(pthread_cond_wait(&test_wait, &test_lock) == 0);
+    }
+    assert(pthread_mutex_unlock(&test_lock) == 0);
+
+    assert(output_ip() == 0 && ipa_state.tx_drops == drops + 1);
+
+    assert(pthread_mutex_lock(&test_lock) == 0);
+    callback_released = true;
+    assert(pthread_cond_broadcast(&test_wait) == 0);
+    assert(pthread_mutex_unlock(&test_lock) == 0);
+    assert(pthread_join(sender, NULL) == 0);
+    assert(pthread_join(changer, NULL) == 0);
+    assert(output_ip() == 0);
+    if (replace) {
+        assert(ipa_state.tx_drops == drops + 1 && transmitted == submitted + 1 && wire[1] == 9);
+        assert(!memcmp(wire + 4, ip, sizeof(ip)));
+    } else {
+        assert(ipa_state.tx_drops == drops + 2 && transmitted == submitted);
+    }
+}
 int main(void)
 {
     uint8_t aggregate[4 * sizeof(wire)];
@@ -341,20 +485,22 @@ int main(void)
     annibale_ipa_rx_qmap(wire, sizeof(wire));
     assert(received == 3);
     test_rx_v5();
+    test_wan_rx_status();
     output_arp((const uint8_t[]){192, 0, 2, 1});
     assert(received_arp == 0 && transmitted == 2);
     output_arp((const uint8_t[]){198, 51, 100, 2});
     assert(received_arp == 1 && transmitted == 2);
     assert(output_ip() == 0 && transmitted == 3);
     assert(!memcmp(wire + 4, ip, sizeof(ip)));
-    annibale_ipa_set_tx_handler(NULL, 0);
+    test_tx_handler_change(true);
+    test_tx_handler_change(false);
     assert_offline();
     assert(links_off == 1 && links_on == 1 && (flags_now & IFF_UP));
     assert(!strcmp(sysctl_cellular_ipv4, "192.0.2.1") && mtu_now == 1400);
     assert(ipa_ioctl(ipa_ifp, SIOCSIFADDR, NULL) == 0);
     assert(ipa_ioctl(ipa_ifp, SIOCSIFFLAGS, NULL) == 0);
     assert_offline();
-    assert(output_ip() == 0 && transmitted == 3 && ipa_state.tx_drops == 1);
+    assert(output_ip() == 0 && transmitted == 4 && ipa_state.tx_drops == 4);
     annibale_ipa_configure_v4(0, 0, 0, 0, 0, IPA_DEFAULT_MTU);
     assert(!ipa_link_up && mtu_now == 1500 && links_off == 1);
     assert(!strcmp(sysctl_cellular_ipv4, "0.0.0.0"));
@@ -404,9 +550,9 @@ with tempfile.TemporaryDirectory() as tmp:
     source = Path(tmp) / "test.c"
     exe = source.with_suffix("")
     source.write_text(HARNESS)
-    subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-pthread", "-fsanitize=address,undefined",
                     "-fno-sanitize-recover=all", "-I", str(source_dir), str(source), "-o", str(exe)], check=True)
-    result = subprocess.run([str(exe)], capture_output=True, text=True)
+    result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=20)
     if result.returncode:
         print(result.stderr, end="")
         result.check_returncode()

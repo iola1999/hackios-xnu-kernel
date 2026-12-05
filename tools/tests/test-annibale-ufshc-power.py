@@ -31,7 +31,7 @@ watchdog = intr_inc[intr_inc.index("static void\nhc_watchdog("):]
 assert watchdog.index("if (hc_dead || hc_closed) {") < watchdog.index("ufshc_power_idle();")
 assert len(rw_inc.splitlines()) <= 1200
 
-aggregate = rpmh_src[rpmh_src.index("/*\n * One APPS DRV2 request per resource"):]
+aggregate = rpmh_src[rpmh_src.index("/*\n * One APPS DRV2 request per resource"):].split("/* K90 IPA SVS2 active-set ICC paths", 1)[0]
 tcs_result = between(rpmh_src, "enum rpmh_tcs_result {", "static enum rpmh_tcs_result rpmh_tcs_send(")
 defines = "\n".join(l for l in rpmh_h.splitlines() if l.startswith("#define ANNIBALE_R"))
 

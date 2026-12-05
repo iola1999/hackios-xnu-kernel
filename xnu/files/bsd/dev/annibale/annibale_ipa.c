@@ -7,6 +7,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -26,6 +27,7 @@
 #include <sys/kpi_mbuf.h>
 #include <sys/proc.h>
 #include <sys/annibale_input.h>
+#include <sys/annibale_qrtr.h>
 #include <sys/annibale_rpmh.h>
 #include <sys/sockio.h>
 #include <sys/stat.h>
@@ -85,6 +87,8 @@ static struct {
 } ipa_state = { .mtu = IPA_DEFAULT_MTU };
 
 static int (*ipa_modem_tx_fn)(const uint8_t *qmap_frame, size_t len);
+static unsigned ipa_tx_inflight;
+static bool ipa_tx_changing;
 
 static bool
 ipa_link_ready(void)
@@ -102,6 +106,32 @@ SYSCTL_STRING(_kern_annibale, OID_AUTO, cellular_gw, CTLFLAG_RD | CTLFLAG_LOCKED
     sysctl_cellular_gw, sizeof(sysctl_cellular_gw), "Cellular pdp_ip0 IPv4 gateway");
 SYSCTL_STRING(_kern_annibale, OID_AUTO, cellular_dns, CTLFLAG_RD | CTLFLAG_LOCKED,
     sysctl_cellular_dns, sizeof(sysctl_cellular_dns), "Cellular pdp_ip0 IPv4 DNS servers");
+
+/* Defined in annibale_ipa_data.inc, included after the PAS staging at the end of this file. */
+static void ipa_data_bringup(void);
+static unsigned ipa_data_rx_poll(void);
+static void ipa_data_rx_stop(void);
+
+static int
+cellular_rx_poll_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int value = 0, changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error == 0 && changed) {
+		if (value != 0) {
+			value = (int)ipa_data_rx_poll();
+		} else {
+			ipa_data_rx_stop();
+		}
+	}
+	return error;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, cellular_rx_poll, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, cellular_rx_poll_sysctl, "I",
+    "Write 1 to run one IPA GSI receive poll round (reads buffers delivered), 0 to stop");
 
 static void
 ipa_format_ip(uint32_t ip, char *buf, size_t cap)
@@ -292,9 +322,17 @@ ipa_output(ifnet_t ifp, mbuf_t packet)
 		lck_mtx_lock(&ipa_lock);
 		qmap_pkt[1] = ipa_mux_id;
 		tx_fn = ipa_link_up && ipa_link_ready() ? ipa_modem_tx_fn : NULL;
+		if (tx_fn != NULL) {
+			ipa_tx_inflight++;
+		}
 		lck_mtx_unlock(&ipa_lock);
-		if (tx_fn != NULL && tx_fn(qmap_pkt, qmap_total) == 0) {
-			sent = true;
+		if (tx_fn != NULL) {
+			sent = tx_fn(qmap_pkt, qmap_total) == 0;
+			lck_mtx_lock(&ipa_lock);
+			if (--ipa_tx_inflight == 0 && ipa_tx_changing) {
+				thread_wakeup((event_t)&ipa_tx_inflight);
+			}
+			lck_mtx_unlock(&ipa_lock);
 		}
 	}
 	kfree_data(buf, QMAP_HDR_LEN + len + 4);
@@ -391,14 +429,29 @@ ipa_ioctl(ifnet_t ifp, u_long command, void *data)
 	return error;
 }
 
+/*
+ * Run outside the TX callback from a context that can sleep. The callback borrows the frame only
+ * until it returns; an async GSI transport must copy it into DMA storage before returning. Drain
+ * in-flight calls before swapping so the old callback never runs against a freed transport.
+ */
 void
 annibale_ipa_set_tx_handler(int (*tx_fn)(const uint8_t *qmap_frame, size_t len), uint8_t mux_id)
 {
 	lck_mtx_lock(&ipa_lock);
-	ipa_modem_tx_fn = tx_fn;
+	while (ipa_tx_changing) {
+		lck_mtx_sleep(&ipa_lock, LCK_SLEEP_DEFAULT, (event_t)&ipa_tx_changing, THREAD_UNINT);
+	}
+	ipa_tx_changing = true;
+	ipa_modem_tx_fn = NULL;
+	while (ipa_tx_inflight != 0) {
+		lck_mtx_sleep(&ipa_lock, LCK_SLEEP_DEFAULT, (event_t)&ipa_tx_inflight, THREAD_UNINT);
+	}
 	if (mux_id != 0) {
 		ipa_mux_id = mux_id;
 	}
+	ipa_modem_tx_fn = tx_fn;
+	ipa_tx_changing = false;
+	thread_wakeup((event_t)&ipa_tx_changing);
 	ipa_publish_link();
 	lck_mtx_unlock(&ipa_lock);
 }
@@ -475,6 +528,7 @@ annibale_ipa_init(void)
 	ifnet_t ifp = NULL;
 	errno_t error;
 	uint32_t mpss_diag = 0;
+	uint32_t ipa_data_arg = 0;
 
 	if (!annibale_platform_is_annibale() || ipa_inited) {
 		return;
@@ -524,6 +578,10 @@ annibale_ipa_init(void)
 	ipa_ifp = ifp;
 	printf("annibale-ipa: pdp_ip0 attached (mux_id=%u, mtu=%u)\n",
 	    ipa_mux_id, IPA_DEFAULT_MTU);
+
+	if (PE_parse_boot_argn("ipa_data", &ipa_data_arg, sizeof(ipa_data_arg)) && ipa_data_arg == 1) {
+		ipa_data_bringup();
+	}
 }
 
 #include "annibale_ipa_route.inc"
@@ -1037,3 +1095,9 @@ annibale_tz_assign_mem(uint64_t region_pa, uint64_t region_sz, uint32_t peer_vmi
 }
 
 #include "annibale_ipa_mdt.inc"
+#include "annibale_ipa_rx_status.inc"
+#include "annibale_ipa_gsi.inc"
+#include "annibale_ipa_dpm.inc"
+#include "annibale_ipa_rx_poll.inc"
+#include "annibale_ipa_bringup.inc"
+#include "annibale_ipa_data.inc"
