@@ -191,6 +191,7 @@ IOS_HARNESS = r"""
 #define IBS_SLEEP_IND  0xfe
 #define NSEC_PER_MSEC  1000000ULL
 #define NVM_TAG_BD_ADDR    2
+#define BT_BAUD 115200u
 #define BT_BAUD_HIGH 3000000u
 #define QCA_BAUDRATE_3000000 0x0e
 #define QCA_BAUDRATE_115200 0
@@ -200,6 +201,7 @@ IOS_HARNESS = r"""
 #define __unused __attribute__((unused))
 #endif
 #define bzero(p, n) memset((p), 0, (n))
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define bt_say(...) ((void)0)
 #define BTSK_SAY(...) ((void)0)
 
@@ -222,6 +224,7 @@ static lck_mtx_t *bt_ring_lock = &bt_ring_lock_obj;
 static struct selinfo bt_sel;
 static int bt_serving = 1;
 static bool bt_ibs_asleep;
+@BAUD_STATE@
 static kern_pbufpool_t btsk_rx_pp;
 static kern_channel_t btsk_active_ch;
 static volatile int btsk_up, bt_kctl_up;
@@ -244,7 +247,18 @@ static void lck_mtx_unlock(lck_mtx_t *l) {
 }
 static void wakeup(void *ch) { (void)ch; }
 static void selwakeup(struct selinfo *s) { (void)s; }
-static void delay_for_interval(uint64_t n, uint64_t u) { (void)n; (void)u; }
+static uint64_t ticks;
+static void (*on_delay)(void);
+static uint64_t mach_absolute_time(void) { return ticks; }
+static void clock_interval_to_deadline(uint32_t n, uint32_t u, uint64_t *out) { *out = ticks + (uint64_t)n * u; }
+static void delay_for_interval(uint64_t n, uint64_t u) {
+    ticks += n * u;
+    if (on_delay && !locked) {
+        void (*f)(void) = on_delay;
+        on_delay = NULL;
+        f();
+    }
+}
 static void btsk_kick(void) {}
 static bool PE_parse_boot_argn(const char *k, void *v, int sz) { (void)k; (void)v; (void)sz; return false; }
 static bool PE_parse_boot_arg_str(const char *k, char *v, int sz) { (void)k; (void)v; (void)sz; return false; }
@@ -255,15 +269,29 @@ static void annibale_bt_uart_take(uint32_t n) {
     memmove(mock_uart_rx, mock_uart_rx + n, mock_uart_rx_len - n);
     mock_uart_rx_len -= n;
 }
+static const uint8_t *during_write;
+static unsigned during_count;
 static bool annibale_bt_uart_write(const uint8_t *d, uint32_t n) {
-    (void)d; (void)n; mock_uart_writes++; return mock_uart_write_ok;
+    mock_uart_writes++;
+    if (n == 5 && d[0] == 1 && d[1] == 0x48 && d[2] == 0xfc && during_count) {
+        assert(mock_uart_rx_len + during_count <= sizeof(mock_uart_rx));
+        memcpy(mock_uart_rx + mock_uart_rx_len, during_write, during_count);
+        mock_uart_rx_len += during_count;
+        during_count = 0;
+    }
+    return mock_uart_write_ok;
 }
 #define annibale_bt_hex(...) ((void)0)
 static uint32_t annibale_bt_uart_get_baud(void) { return mock_baud; }
 static bool reject_switch;
+static bool flow_enabled = true;
+static void annibale_bt_uart_flow_control(bool enable) {
+    assert(locked && flow_enabled != enable);
+    flow_enabled = enable;
+}
 static unsigned baud_calls;
 static bool annibale_bt_uart_set_baud(uint32_t b) {
-    assert(locked);
+    assert(locked && !flow_enabled);
     baud_calls++;
     if (reject_switch && b != mock_baud) {
         return false;
@@ -278,6 +306,97 @@ static void AnnibaleBTGetAddress(uint8_t out[6]) { memcpy(out, mock_bd_addr, 6);
 
 @IOS_FUNCS@
 @NVM_EDITS@
+
+static const uint8_t baud_cmd[] = {1, 0x48, 0xfc, 1, 0x0e};
+static const uint8_t completion[] = {4, 14, 4, 1, 0x48, 0xfc, 0};
+static uint8_t consumed[7];
+
+static void queue_before_read(const uint8_t *p, unsigned n) {
+    assert(mock_uart_rx_len == 0);
+    memcpy(mock_uart_rx, p, n);
+    mock_uart_rx_len = n;
+    lck_mtx_lock(bt_ring_lock);
+    bt_ring_fill();
+    lck_mtx_unlock(bt_ring_lock);
+}
+
+static void read_completion_during_wait(void) {
+    /* The WCN7850 can return the completion at the requested speed. */
+    assert(mock_baud == BT_BAUD_HIGH && flow_enabled);
+    assert(bt_ios_put(baud_cmd, sizeof(baud_cmd)) == EBUSY);
+    queue_before_read(completion, sizeof(completion));
+    lck_mtx_lock(bt_ring_lock);
+    assert(bt_ring_peek(consumed, sizeof(consumed)) == sizeof(consumed));
+    bt_ring_out += sizeof(consumed);
+    lck_mtx_unlock(bt_ring_lock);
+}
+
+static void request_during_switch(void) {
+    const uint8_t reset[] = {1, 3, 12, 0};
+    unsigned writes = mock_uart_writes;
+    assert(bt_ios_put(reset, sizeof(reset)) == EBUSY && mock_uart_writes == writes);
+    queue_before_read(completion, sizeof(completion));
+    assert(bt_ios_put(baud_cmd, sizeof(baud_cmd)) == EBUSY);
+}
+
+static void check_baud_ownership(void) {
+    const uint8_t low[] = {1,0x48,0xfc,1,0};
+    uint8_t refused[] = {4,14,4,1,0x48,0xfc,0x0c};
+    uint8_t rejected_status[] = {4,15,4,0x12,1,0x48,0xfc};
+    uint8_t acl[] = {2,1,0,7,0,4,14,4,1,0x48,0xfc,0};
+    uint8_t invalid[][6] = {{1,0x48,0xfc,1,3}, {1,0x48,0xfc,0}, {1,0x48,0xfc,2,0,0}};
+    const unsigned invalid_lengths[] = {5,4,6};
+    bt_ring_out = bt_ring_in = bt_ring_staged = 0;
+    mock_uart_writes = baud_calls = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        assert(bt_ios_put(invalid[i], invalid_lengths[i]) == EINVAL);
+    }
+    assert(!mock_uart_writes && !baud_calls && !bt_ring_used());
+
+    /* Old published frame, the tail of an older fragment and an ACL lookalike. */
+    queue_before_read(completion, sizeof(completion));
+    queue_before_read(completion, 3);
+    uint8_t after[4 + sizeof(acl)];
+    memcpy(after, completion + 3, 4);
+    memcpy(after + 4, acl, sizeof(acl));
+    during_write = after; during_count = sizeof(after);
+    uint64_t started = ticks;
+    assert(bt_ios_put(low, sizeof(low)) == ETIMEDOUT && !baud_calls);
+    assert(ticks - started == 200 * NSEC_PER_MSEC);
+    assert(bt_ring_used() == 14 + sizeof(acl));
+    assert(bt_ios_put(baud_cmd, 5) == EBUSY && mock_uart_writes == 1);
+    queue_before_read(completion, 7); /* retires the timed-out command */
+    bt_ring_out = bt_ring_in;
+
+    /* Nonzero wire statuses retain their original bytes and generate exactly one event. */
+    for (unsigned i = 0; i < 2; i++) {
+        during_write = i ? rejected_status : refused; during_count = 7;
+        assert(bt_ios_put(baud_cmd, 5) == 0 && !baud_calls && bt_ring_used() == 7);
+        assert(bt_ring_peek(consumed, 7) == 7 && !memcmp(consumed, during_write, 7));
+        bt_ring_out = bt_ring_in;
+    }
+    /* A reader drains the event before the sender next acquires the mutex. */
+    on_delay = read_completion_during_wait;
+    assert(bt_ios_put(baud_cmd, 5) == 0 && baud_calls == 1 && mock_baud == BT_BAUD_HIGH);
+    assert(!memcmp(consumed, completion, 7) && !bt_ring_used());
+
+    on_delay = request_during_switch;
+    assert(bt_ios_put(low, sizeof(low)) == 0 && mock_baud == BT_BAUD && baud_calls == 2);
+    bt_ring_out = bt_ring_in;
+    reject_switch = true;
+    during_write = completion; during_count = 7;
+    assert(bt_ios_put(baud_cmd, 5) == EIO && baud_calls == 4 && mock_baud == BT_BAUD);
+    assert(bt_ring_used() == 7 && !locked && flow_enabled);
+    bt_ring_out = bt_ring_in;
+    reject_switch = false;
+    mock_uart_write_ok = false;
+    assert(bt_ios_put(baud_cmd, 5) == EIO && !bt_ring_used() && flow_enabled);
+    assert(bt_ios_put(baud_cmd, 5) == EBUSY);
+    mock_uart_write_ok = true;
+    queue_before_read(refused, 7);
+    bt_ring_out = bt_ring_in;
+}
+
 
 int main(void) {
     /* 1. Old Skywalk channel disconnect must not clobber new live session. */
@@ -359,26 +478,7 @@ int main(void) {
     assert(!bt_answer_vendor(chunk, sizeof(chunk)));
     assert(bt_answer_vendor(chunk, 10u));
 
-    /* 4. 0xFC48 failure returns true (prevents double-send to UART) and queues error event. */
-    bt_ring_in = bt_ring_out = bt_ring_staged = 0;
-    uint8_t baud_cmd[5] = { 0x01, 0x48, 0xfc, 0x01, 0x0e };
-    mock_uart_write_ok = false; mock_uart_writes = 0;
-    assert(bt_answer_vendor(baud_cmd, sizeof(baud_cmd)));
-    assert(mock_uart_writes == 1u && bt_ring_used() == 7u && bt_ring[6] == 0x12);
-    mock_uart_write_ok = true;
-
-    const uint8_t completion[] = {4, 14, 4, 1, 0x48, 0xfc, 0};
-    for (unsigned fail = 0; fail < 2; fail++) {
-        bt_ring_in = bt_ring_out = bt_ring_staged = 0;
-        memcpy(mock_uart_rx, completion, sizeof(completion));
-        mock_uart_rx_len = sizeof(completion);
-        mock_baud = 115200;
-        mock_uart_writes = baud_calls = 0;
-        reject_switch = fail;
-        assert(bt_ios_put(baud_cmd, sizeof(baud_cmd)) == (fail ? EIO : 0));
-        assert(mock_baud == (fail ? 115200u : 3000000u));
-        assert(mock_uart_writes == 1 && baud_calls == (fail ? 2u : 1u) && !locked);
-    }
+    check_baud_ownership();
 
     /* 5. nvm_edits patches tag 2 with AnnibaleBTGetAddress() in little-endian wire order. */
     uint8_t nvm_blob[4 + 12 + 2 + 12 + 6] = {
@@ -421,9 +521,10 @@ def main() -> int:
     ring_define = re.search(r"^#define BT_RING\s+.*$", ios_text, re.M).group(0)
     ios_funcs = "\n".join(cut_function(ios_text, fn) for fn in (
         "bt_ring_used", "bt_finish_wire_frame", "bt_insert_reply", "bt_ring_fill",
-        "bt_uart_send_locked", "btsk_pre_connect", "btsk_connected",
-        "btsk_pre_disconnect", "btsk_disconnected", "bt_answer_vendor", "bt_ios_put"))
-    ios_source = IOS_HARNESS.replace("@BT_RING_DEFINE@", ring_define).replace("@IOS_FUNCS@", ios_funcs).replace("@NVM_EDITS@", cut_function(text, "nvm_edits"))
+        "bt_wake_locked", "bt_uart_send_locked", "btsk_pre_connect", "btsk_connected",
+        "btsk_pre_disconnect", "btsk_disconnected", "bt_change_baud", "bt_answer_vendor", "bt_ios_put", "bt_ring_peek"))
+    state = ios_text[ios_text.index("enum bt_baud_owner {"):ios_text.index("SYSCTL_INT", ios_text.index("enum bt_baud_owner {"))]
+    ios_source = IOS_HARNESS.replace("@BAUD_STATE@", state).replace("@BT_RING_DEFINE@", ring_define).replace("@IOS_FUNCS@", ios_funcs).replace("@NVM_EDITS@", cut_function(text, "nvm_edits"))
     with tempfile.TemporaryDirectory() as td:
         c = Path(td) / "bt_hci_event.c"
         exe = Path(td) / "bt_hci_event"

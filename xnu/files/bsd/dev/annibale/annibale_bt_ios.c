@@ -54,6 +54,12 @@ static int bt_ended;                    /* the bring-up thread finished without 
 static bool bt_ibs_asleep;
 static volatile uint32_t bt_irq_event;
 
+/* Protected by bt_ring_lock. HCI Command Complete carries only the opcode. */
+enum bt_baud_owner { BAUD_IDLE, BAUD_WAITING, BAUD_LATE };
+static enum bt_baud_owner bt_baud_owner;
+static int bt_baud_status;
+static bool bt_baud_skip_partial;
+
 SYSCTL_INT(_kern_annibale, OID_AUTO, bt_ready, CTLFLAG_RD | CTLFLAG_LOCKED, &bt_serving, 0,
     "whether the WCN7850 Bluetooth firmware and reset are ready");
 SYSCTL_INT(_kern_annibale, OID_AUTO, bt_ended, CTLFLAG_RD | CTLFLAG_LOCKED, &bt_ended, 0,
@@ -95,6 +101,19 @@ bt_finish_wire_frame(void)
 		for (unsigned i = 0; i < sizeof(p); i++) {
 			p[i] = bt_ring[(start + i) % BT_RING];
 		}
+		if (!bt_baud_skip_partial && n == 7 && p[0] == 4 && p[2] == 4) {
+			int status = -1;
+			if (p[1] == 0x0e && p[4] == 0x48 && p[5] == 0xfc) {
+				status = p[6];
+			} else if (p[1] == 0x0f && p[3] != 0 && p[5] == 0x48 && p[6] == 0xfc) {
+				status = p[3];
+			}
+			if (status >= 0 && bt_baud_owner == BAUD_LATE) {
+				bt_baud_owner = BAUD_IDLE;
+			} else if (status >= 0 && bt_baud_owner == BAUD_WAITING && bt_baud_status < 0) {
+				bt_baud_status = status;
+			}
+		}
 		if (p[0] == 4 && p[1] == 0x0e && p[6] != 0 && said_refused++ < 40) {
 			bt_say("bt: the chip refuses command %#06x: status %#x\n", p[4] | p[5] << 8, p[6]);
 		} else if (p[0] == 4 && p[1] == 0x0f && p[3] != 0 && said_refused++ < 40) {
@@ -108,6 +127,7 @@ bt_finish_wire_frame(void)
 			bt_say("bt: ACL data packet (handle %#x, length %u)\n", (p[1] | p[2] << 8) & 0xfff, p[3] | p[4] << 8);
 		}
 	}
+	bt_baud_skip_partial = false;
 	bt_ring_in = bt_ring_staged;
 }
 
@@ -220,22 +240,30 @@ bt_ring_fill(void)
 	}
 }
 
-static bool
-bt_uart_send_locked(const uint8_t *data, uint32_t len)
+static void
+bt_wake_locked(void)
 {
-	bool ok;
-
-	lck_mtx_lock(bt_ring_lock);
 	if (bt_ibs_asleep) {
 		uint8_t wake = IBS_WAKE_IND;
 
 		bt_ibs_asleep = false;
 		(void)annibale_bt_uart_write(&wake, 1);
 	}
-	ok = annibale_bt_uart_write(data, len);
+}
+
+static errno_t
+bt_uart_send_locked(const uint8_t *data, uint32_t len)
+{
+	lck_mtx_lock(bt_ring_lock);
+	if (bt_baud_owner == BAUD_WAITING) {
+		lck_mtx_unlock(bt_ring_lock);
+		return EBUSY;
+	}
+	bt_wake_locked();
+	bool ok = annibale_bt_uart_write(data, len);
 	bt_ring_fill();
 	lck_mtx_unlock(bt_ring_lock);
-	return ok;
+	return ok ? 0 : EIO;
 }
 
 /* ---- Skywalk kernel-pipe nexus (com.apple.uart.sk.bluetooth) -------------------------------- */
@@ -378,7 +406,7 @@ btsk_sync_tx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
 				error = bt_ios_put(base + off, len);
 				if (error) {
 					/* A timed-out UART transfer may already have sent a prefix. */
-					if (error == EIO) {
+					if (error == EIO || error == ETIMEDOUT || error == EINVAL) {
 						last = ts;
 					}
 					break;
@@ -655,7 +683,7 @@ bt_ios_put(const uint8_t *p, uint32_t n)
 	if (handled != 0) {
 		return handled < 0 ? -handled : 0;
 	}
-	return bt_uart_send_locked(p, n) ? 0 : EIO;
+	return bt_uart_send_locked(p, n);
 }
 
 static uint32_t
@@ -667,6 +695,75 @@ bt_ring_peek(uint8_t *p, uint32_t most)
 	memcpy(p, bt_ring + bt_ring_out % BT_RING, first);
 	memcpy(p + first, bt_ring, n - first);
 	return n;
+}
+
+static int
+bt_change_baud(const uint8_t *packet, uint32_t n, uint32_t baud)
+{
+	uint64_t deadline;
+	uint32_t have;
+	bool clock_ok = true;
+
+	lck_mtx_lock(bt_ring_lock);
+	bt_ring_fill();
+	if (bt_baud_owner != BAUD_IDLE) {
+		lck_mtx_unlock(bt_ring_lock);
+		return -EBUSY;
+	}
+	bt_wake_locked();
+	bt_ring_fill();
+	(void)annibale_bt_uart_poll();
+	(void)annibale_bt_uart_rx(&have);
+	if (have != 0) {
+		/* Existing UART bytes still awaiting framing cannot belong to this command. */
+		lck_mtx_unlock(bt_ring_lock);
+		return -EAGAIN;
+	}
+	bt_baud_skip_partial = bt_ring_in != bt_ring_staged;
+	bt_baud_status = -1;
+	bt_baud_owner = BAUD_WAITING;
+	uint32_t old_baud = annibale_bt_uart_get_baud();
+	bool change = baud != old_baud;
+	if (change) {
+		annibale_bt_uart_flow_control(false);
+	}
+	bool sent = annibale_bt_uart_write(packet, n);
+	bt_ring_fill();
+	if (change) {
+		/* WCN7850 may return Command Complete at the new rate. Keep RFR deasserted
+		 * until the host clock is ready, as in select_download_rate(). */
+		if (sent && bt_baud_status <= 0) {
+			delay_for_interval(5, NSEC_PER_MSEC);
+			clock_ok = annibale_bt_uart_set_baud(baud);
+			if (!clock_ok) {
+				(void)annibale_bt_uart_set_baud(old_baud);
+			}
+		}
+		annibale_bt_uart_flow_control(true);
+	}
+	clock_interval_to_deadline(200, NSEC_PER_MSEC, &deadline);
+	bt_ring_fill();
+	while (sent && clock_ok && bt_baud_status < 0 && mach_absolute_time() < deadline) {
+		lck_mtx_unlock(bt_ring_lock);
+		delay_for_interval(1, NSEC_PER_MSEC);
+		lck_mtx_lock(bt_ring_lock);
+		bt_ring_fill();
+	}
+	if (!sent || !clock_ok || bt_baud_status < 0) {
+		/* A timed-out write may have reached the chip. Retire its reply before admitting another request. */
+		bt_baud_owner = bt_baud_status < 0 ? BAUD_LATE : BAUD_IDLE;
+		lck_mtx_unlock(bt_ring_lock);
+		return !sent || !clock_ok ? -EIO : -ETIMEDOUT;
+	}
+	bt_baud_owner = BAUD_IDLE;
+	bool notify_channel = bt_ring_used() != 0 && (btsk_up || bt_kctl_up);
+	wakeup(&bt_ring_in);
+	lck_mtx_unlock(bt_ring_lock);
+	if (notify_channel) {
+		btsk_kick();
+	}
+	selwakeup(&bt_sel);
+	return 1;
 }
 
 static int
@@ -724,85 +821,11 @@ bt_answer_vendor(const uint8_t *packet, uint32_t n)
 		}
 	}
 	if (packet[1] == 0x48 && packet[2] == 0xfc) {
-		uint32_t req_baud = (n > 4 && packet[4] == 0x0e) ? 3000000u : 115200u;
-		bool chip_acked = false;
-
-		bt_say("bt: baud transition: sending vendor command 0xFC48 (param %#x for %u baud)\n",
-		    n > 4 ? packet[4] : 0, req_baud);
-
-		/* 1. 向物理芯片下发指令并检查返回值 */
-		if (!bt_uart_send_locked(packet, n)) {
-			bt_say("bt: stop: failed to transmit 0xFC48 command to chip\n");
-			const uint8_t ev_err[7] = { 0x04, 0x0e, 0x04, 0x01, 0x48, 0xfc, 0x12 };
-			lck_mtx_lock(bt_ring_lock);
-			result = bt_insert_reply(ev_err, sizeof(ev_err));
-			wakeup(&bt_ring_in);
-			lck_mtx_unlock(bt_ring_lock);
-			selwakeup(&bt_sel);
-			return result < 0 ? -EIO : result;
+		if (n != 5 || (packet[4] != QCA_BAUDRATE_115200 && packet[4] != QCA_BAUDRATE_3000000)) {
+			return -EINVAL;
 		}
-
-		/* 2. 等待芯片以当前波特率回复 Command Complete 事件（最多等待 200 ms） */
-		for (int t = 0; t < 200; t++) {
-			delay_for_interval(1, NSEC_PER_MSEC);
-			lck_mtx_lock(bt_ring_lock);
-			bt_ring_fill();
-			if (bt_ring_used() >= 7) {
-				for (uint32_t pos = bt_ring_out; pos + 7 <= bt_ring_in; pos++) {
-					if (bt_ring[pos % BT_RING] == 0x04 &&
-					    bt_ring[(pos + 1) % BT_RING] == 0x0e &&
-					    bt_ring[(pos + 4) % BT_RING] == 0x48 &&
-					    bt_ring[(pos + 5) % BT_RING] == 0xfc) {
-						chip_acked = (bt_ring[(pos + 6) % BT_RING] == 0x00);
-						break;
-					}
-				}
-			}
-			lck_mtx_unlock(bt_ring_lock);
-			if (chip_acked) {
-				break;
-			}
-		}
-
-		if (!chip_acked) {
-			bt_say("bt: stop: WCN7850 chip did not acknowledge 0xFC48, aborting baud transition\n");
-			const uint8_t ev_fail[7] = { 0x04, 0x0e, 0x04, 0x01, 0x48, 0xfc, 0x1f };
-			lck_mtx_lock(bt_ring_lock);
-			result = bt_insert_reply(ev_fail, sizeof(ev_fail));
-			wakeup(&bt_ring_in);
-			lck_mtx_unlock(bt_ring_lock);
-			selwakeup(&bt_sel);
-			return result < 0 ? -EIO : result;
-		}
-
-		/* 3. 延时 10 ms 待物理总线稳定 */
-		delay_for_interval(10, NSEC_PER_MSEC);
-
-		/* 4. 切换主机串口时钟，失败时执行降级回滚 */
-		lck_mtx_lock(bt_ring_lock);
-		uint32_t old_baud = annibale_bt_uart_get_baud();
-		if (!annibale_bt_uart_set_baud(req_baud)) {
-			bt_say("bt: stop: host UART switch to %u failed; performing rollback to %u baud\n", req_baud, old_baud);
-			(void)annibale_bt_uart_set_baud(old_baud ? old_baud : 115200u);
-			lck_mtx_unlock(bt_ring_lock);
-			return -EIO;
-		}
-		lck_mtx_unlock(bt_ring_lock);
-
-		delay_for_interval(10, NSEC_PER_MSEC);
-		bt_say("bt: baud transition to %u completed successfully\n", req_baud);
-
-		/* 5. 唤醒上层处理协议栈 */
-		lck_mtx_lock(bt_ring_lock);
-		if (bt_ring_used() != 0 && (btsk_up || bt_kctl_up)) {
-			lck_mtx_unlock(bt_ring_lock);
-			btsk_kick();
-			lck_mtx_lock(bt_ring_lock);
-		}
-		wakeup(&bt_ring_in);
-		lck_mtx_unlock(bt_ring_lock);
-		selwakeup(&bt_sel);
-		return true;
+		uint32_t baud = packet[4] == QCA_BAUDRATE_3000000 ? BT_BAUD_HIGH : BT_BAUD;
+		return bt_change_baud(packet, n, baud);
 	}
 	lck_mtx_lock(bt_ring_lock);
 	{

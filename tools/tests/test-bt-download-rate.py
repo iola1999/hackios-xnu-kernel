@@ -13,7 +13,8 @@ def function(name):
     return source[start:source.index("\n}", start) + 2]
 
 
-constants = [line for line in source.splitlines()
+private = (root / "xnu/files/bsd/dev/annibale/annibale_bt_private.h").read_text()
+constants = [line for line in (source + "\n" + private).splitlines()
              if line.startswith(("#define OP_QCA_SET_BAUDRATE", "#define QCA_BAUDRATE_", "#define NVM_TAG_", "#define OP_EDL ", "#define EV_COMMAND_"))]
 stubs = r"""
 #include <assert.h>

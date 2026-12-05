@@ -46,8 +46,6 @@ extern kern_return_t thread_terminate(thread_t thread);
 #define OP_LE_SCAN_ENABLE       0x200c
 #define OP_QCA_LOGGING          0xfc17
 #define OP_QCA_SET_BAUDRATE     0xfc48
-#define QCA_BAUDRATE_115200     0x00
-#define QCA_BAUDRATE_3000000    0x0e
 
 /* Qualcomm's EDL commands, all behind opcode 0xfc00; WCN3991 and later answer with Command Complete, whose return
  * parameters (ev[6] on) are cresp (0 = done) and the request type again */

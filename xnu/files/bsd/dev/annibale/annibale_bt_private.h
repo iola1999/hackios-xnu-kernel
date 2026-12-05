@@ -16,6 +16,8 @@
 #define BT_BAUD                 115200u
 #define BT_UART_RX_BYTES        4096u   /* annibale_bt_uart.c's receive buffer */
 #define BT_BAUD_HIGH            3000000u
+#define QCA_BAUDRATE_115200     0x00
+#define QCA_BAUDRATE_3000000    0x0e
 
 /* clocks, pins and the engine's own checks (protocol, FIFO interface); false after saying why */
 bool annibale_bt_uart_open(void);
