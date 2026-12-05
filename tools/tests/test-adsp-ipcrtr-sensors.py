@@ -74,8 +74,18 @@ static struct annibale_qrtr_port *mock_open(annibale_qrtr_receive_t rx, annibale
     (void)rx; (void)srv; (void)ctx;
     return &g_mock_port;
 }
+static unsigned send_attempts, fail_attempt;
+static int send_failure;
+static void (*on_send_failure)(void);
+
 static int mock_send(struct annibale_qrtr_port *p, uint32_t node, uint32_t port, const void *data, size_t len) {
     (void)p;
+    if (++send_attempts == fail_attempt) {
+        if (on_send_failure) {
+            on_send_failure();
+        }
+        return send_failure;
+    }
     assert(g_qrtr_tx_count < 32 && len <= 256);
     memcpy(g_qrtr_tx_pkts[g_qrtr_tx_count], data, len);
     g_qrtr_tx_lens[g_qrtr_tx_count] = len;
@@ -149,6 +159,12 @@ __IPCRTR_INC__
 __SCAN_FORBIDDEN__
 static uint32_t gyro_diag_enabled;
 __SSC_INC__
+
+static void replace_service_during_send(void)
+{
+    ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1, 0, 5, 20);
+    ssc_qrtr_server(NULL, true, QMI_SVC_SNS_CLIENT, 1, 0, 5, 20);
+}
 
 static uint32_t accel_diag_enabled;
 static int mock_euid;
@@ -442,6 +458,10 @@ int main(void) {
     gyro_diag_enabled = 1;
     ssc_qrtr_server(NULL, true, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 19u);
     uint32_t gyro_lookup_start = g_qrtr_tx_count;
+    fail_attempt = send_attempts + 5;
+    send_failure = EAGAIN;
+    sensors_ssc_tick();
+    assert(g_qrtr_tx_count == gyro_lookup_start + 4u);
     sensors_ssc_tick();
     assert(g_qrtr_tx_count == gyro_lookup_start + 5u);
 
@@ -466,6 +486,10 @@ int main(void) {
         size_t qlen = build_qmi_ind(qmi, pb, len);
         ssc_qrtr_rx(NULL, 5u, 19u, qmi, qlen);
         assert(ssc_gyro.suid.valid && ssc_gyro.suid.low == gyro_lo);
+        assert(g_qrtr_tx_count == gyro_lookup_start + 5);
+        fail_attempt = send_attempts + 1;
+        send_failure = ENOMEM;
+        sensors_ssc_tick();
         assert(g_qrtr_tx_count == gyro_lookup_start + 5);
         sensors_ssc_tick();
         assert(g_qrtr_tx_count == gyro_lookup_start + 6);
@@ -507,6 +531,31 @@ int main(void) {
         ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1, 0, 5, 19);
         assert(accel_ioctl(ANNIBALE_SENSORS_GET_GYRO_V1, &snap) == EAGAIN);
     }
+
+    /* Completion from the old service must not clear work for a new service at the same port. */
+    ssc_qrtr_server(NULL, true, QMI_SVC_SNS_CLIENT, 1, 0, 5, 20);
+    uint32_t delivered = g_qrtr_tx_count;
+    fail_attempt = send_attempts + 1;
+    send_failure = EMSGSIZE;
+    on_send_failure = replace_service_during_send;
+    sensors_ssc_tick();
+    assert(g_qrtr_tx_count == delivered);
+    on_send_failure = NULL;
+    sensors_ssc_tick();
+    assert(g_qrtr_tx_count == delivered + 5);
+    sensors_ssc_tick();
+    assert(g_qrtr_tx_count == delivered + 5);
+
+    /* A rejected local request does not keep the other lookups pending. */
+    ssc_qrtr_server(NULL, true, QMI_SVC_SNS_CLIENT, 1, 0, 5, 21);
+    delivered = g_qrtr_tx_count;
+    fail_attempt = send_attempts + 2;
+    send_failure = EMSGSIZE;
+    sensors_ssc_tick();
+    assert(g_qrtr_tx_count == delivered + 4);
+    unsigned attempts_after_error = send_attempts;
+    sensors_ssc_tick();
+    assert(send_attempts == attempts_after_error);
 
     /* Truncated / malformed QMI & protobuf fuzzing */
     uint8_t bad[16] = { QMI_HDR_TYPE_IND, 1, 0, 0x21, 0, 9, 0, 0x02, 6, 0, 4, 0, 0xff, 0xff, 0xff, 0xff };
@@ -561,8 +610,7 @@ def main() -> None:
             ],
             check=True,
         )
-        res = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
-        print(res.stdout.strip())
+        subprocess.run([str(exe)], check=True)
 
 
 if __name__ == "__main__":

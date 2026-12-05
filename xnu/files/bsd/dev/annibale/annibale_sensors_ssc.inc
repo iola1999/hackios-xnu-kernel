@@ -55,16 +55,31 @@ struct ssc_suid {
 static struct annibale_qrtr_port *ssc_port;
 static uint32_t ssc_srv_node, ssc_srv_port;
 static bool ssc_srv_up;
-static bool ssc_need_suid_lookup, ssc_als_sub_pending, ssc_prox_sub_pending;
+static uint32_t ssc_pending_lookups, ssc_pending_configs;
+static uint64_t ssc_service_generation;
 static uint16_t ssc_txn_id;
 static struct ssc_suid ssc_als_suid, ssc_prox_suid;
 static uint32_t ssc_resp_logs, ssc_als_logs, ssc_prox_logs, ssc_ind_count, ssc_rx_diag_logs;
 static uint32_t ssc_cfg_logs;
 static struct ssc_motion_stream {
 	struct ssc_suid suid;
-	bool sub_pending;
 	annibale_motion_snapshot_v1 sample;
 } ssc_accel, ssc_gyro;
+
+enum ssc_sensor_id {
+	SSC_ALS, SSC_PROX, SSC_REGISTRY, SSC_ACCEL, SSC_GYRO, SSC_SENSOR_COUNT
+};
+
+static const struct {
+	const char *name;
+	struct ssc_suid *suid;
+} ssc_sensors[SSC_SENSOR_COUNT] = {
+	[SSC_ALS] = { "ambient_light", &ssc_als_suid },
+	[SSC_PROX] = { "proximity", &ssc_prox_suid },
+	[SSC_REGISTRY] = { "registry", NULL },
+	[SSC_ACCEL] = { "accel", &ssc_accel.suid },
+	[SSC_GYRO] = { "gyro", &ssc_gyro.suid },
+};
 
 static int
 ssc_motion_snapshot(const struct ssc_motion_stream *stream, annibale_motion_snapshot_v1 *out)
@@ -344,11 +359,11 @@ ssc_encode_qmi_req(uint8_t *qmi, size_t cap, uint16_t txn, const uint8_t *pb, si
 }
 
 static int
-ssc_send_pb(uint64_t suid_low, uint64_t suid_high, uint32_t msg_id, const uint8_t *inner, size_t inner_len)
+ssc_send_pb(uint32_t node, uint32_t port, uint64_t suid_low, uint64_t suid_high, uint32_t msg_id, const uint8_t *inner, size_t inner_len)
 {
 	uint8_t pb[192], qmi[256];
 
-	if (ssc_port == NULL || !ssc_srv_up) {
+	if (ssc_port == NULL) {
 		return ENOTCONN;
 	}
 	size_t pb_len = ssc_encode_client_req(pb, sizeof(pb), suid_low, suid_high, msg_id, inner, inner_len);
@@ -360,11 +375,11 @@ ssc_send_pb(uint64_t suid_low, uint64_t suid_high, uint32_t msg_id, const uint8_
 	if (qmi_len == 0) {
 		return EINVAL;
 	}
-	return annibale_qrtr.send(ssc_port, ssc_srv_node, ssc_srv_port, qmi, qmi_len);
+	return annibale_qrtr.send(ssc_port, node, port, qmi, qmi_len);
 }
 
-static void
-ssc_send_suid_lookup(const char *data_type)
+static int
+ssc_send_suid_lookup(uint32_t node, uint32_t port, const char *data_type)
 {
 	uint8_t inner[48];
 	struct pb_writer w = { inner, sizeof(inner), 0, false };
@@ -373,10 +388,9 @@ ssc_send_suid_lookup(const char *data_type)
 	pb_put_tag(&w, 2u, 0u);
 	pb_put_varint(&w, 1u); /* register_updates = true */
 	if (w.overflow) {
-		return;
+		return EINVAL;
 	}
-	int err = ssc_send_pb(SNS_SUID_LOOKUP_LOW, SNS_SUID_LOOKUP_HIGH, SNS_SUID_MSGID_REQ, inner, w.pos);
-	say("sensors-ssc: SUID lookup \"%s\" -> err=%d\n", data_type, err);
+	return ssc_send_pb(node, port, SNS_SUID_LOOKUP_LOW, SNS_SUID_LOOKUP_HIGH, SNS_SUID_MSGID_REQ, inner, w.pos);
 }
 
 /* ---- SNS_CLIENT event decoding ----------------------------------------------------------------- */
@@ -447,18 +461,14 @@ ssc_handle_suid_event(const uint8_t *buf, size_t len)
 	/* Record discovered SUIDs under sensors_lck; actual QRTR send runs in sensors_ssc_tick()
 	 * outside qrtr_calling to avoid self-deadlock if glink_take_their_intent() polls RX. */
 	lck_mtx_lock(&sensors_lck);
-	if (strcmp(dtype, "ambient_light") == 0 && !ssc_als_suid.valid) {
-		ssc_als_suid = first;
-		ssc_als_sub_pending = true;
-	} else if (strcmp(dtype, "proximity") == 0 && !ssc_prox_suid.valid) {
-		ssc_prox_suid = first;
-		ssc_prox_sub_pending = true;
-	} else if (strcmp(dtype, "accel") == 0 && !ssc_accel.suid.valid) {
-		ssc_accel.suid = first;
-		ssc_accel.sub_pending = true;
-	} else if (gyro_diag_enabled == 1 && strcmp(dtype, "gyro") == 0 && !ssc_gyro.suid.valid) {
-		ssc_gyro.suid = first;
-		ssc_gyro.sub_pending = true;
+	for (unsigned i = 0; i < SSC_SENSOR_COUNT; i++) {
+		struct ssc_suid *suid = ssc_sensors[i].suid;
+		if (suid != NULL && !suid->valid && (i != SSC_GYRO || gyro_diag_enabled == 1) &&
+		    strcmp(dtype, ssc_sensors[i].name) == 0) {
+			*suid = first;
+			ssc_pending_configs |= 1u << i;
+			break;
+		}
 	}
 	lck_mtx_unlock(&sensors_lck);
 }
@@ -774,7 +784,9 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 	/* A replacement service owns a new set of SUIDs even if its predecessor has not left yet. */
 	ssc_accel.sample.received_at = ssc_gyro.sample.received_at = 0;
 	ssc_als_suid.valid = ssc_prox_suid.valid = ssc_accel.suid.valid = ssc_gyro.suid.valid = false;
-	ssc_als_sub_pending = ssc_prox_sub_pending = ssc_accel.sub_pending = ssc_gyro.sub_pending = false;
+	ssc_pending_configs = 0;
+	ssc_pending_lookups = 0;
+	ssc_service_generation++;
 	if (!arrived) {
 		ssc_srv_up = false;
 		lck_mtx_unlock(&sensors_lck);
@@ -783,73 +795,95 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 	ssc_srv_node = node;
 	ssc_srv_port = port;
 	ssc_srv_up = true;
-	ssc_need_suid_lookup = true;
+	ssc_pending_lookups = (1u << SSC_SENSOR_COUNT) - 1;
+	if (gyro_diag_enabled != 1) {
+		ssc_pending_lookups &= ~(1u << SSC_GYRO);
+	}
 	lck_mtx_unlock(&sensors_lck);
 	say("sensors-ssc: SNS_CLIENT online at node %u port %u\n", node, port);
 }
 
-static void
-ssc_subscribe_motion(const char *name, const struct ssc_suid *suid)
+static int
+ssc_send_config(uint32_t node, uint32_t port, unsigned sensor, const struct ssc_suid *suid)
 {
-	uint8_t cfg[8];
-	struct pb_writer w = { cfg, sizeof(cfg), 0, false };
-	pb_put_fixed32(&w, 1u, SSC_MOTION_RATE_F32);
-	int err = ssc_send_pb(suid->low, suid->high, SNS_STD_SENSOR_MSGID_CONFIG, cfg, w.pos);
-	say("sensors-ssc: subscribed %s (stream %u Hz) err=%d\n", name, ssc_f32_bits_to_u32(SSC_MOTION_RATE_F32, 1000u), err);
+	if (sensor == SSC_ACCEL || sensor == SSC_GYRO) {
+		uint8_t cfg[8];
+		struct pb_writer w = { cfg, sizeof(cfg), 0, false };
+		pb_put_fixed32(&w, 1u, SSC_MOTION_RATE_F32);
+		return ssc_send_pb(node, port, suid->low, suid->high, SNS_STD_SENSOR_MSGID_CONFIG, cfg, w.pos);
+	}
+	return ssc_send_pb(node, port, suid->low, suid->high, SNS_STD_SENSOR_MSGID_ON_CHANGE, NULL, 0);
+}
+
+static void
+ssc_run_request(unsigned sensor, bool lookup, uint64_t generation)
+{
+	uint32_t *pending = lookup ? &ssc_pending_lookups : &ssc_pending_configs;
+	uint32_t bit = 1u << sensor;
+	struct ssc_suid suid = { 0 };
+
+	lck_mtx_lock(&sensors_lck);
+	if (ssc_service_generation != generation || (*pending & bit) == 0) {
+		lck_mtx_unlock(&sensors_lck);
+		return;
+	}
+	uint32_t node = ssc_srv_node;
+	uint32_t port = ssc_srv_port;
+	if (!lookup) {
+		suid = *ssc_sensors[sensor].suid;
+	}
+	lck_mtx_unlock(&sensors_lck);
+
+	const char *name = ssc_sensors[sensor].name;
+	int err = lookup ? ssc_send_suid_lookup(node, port, name) : ssc_send_config(node, port, sensor, &suid);
+	/* The ADSP transport returned before publishing the datagram. Try on the next worker tick. */
+	if (err == EAGAIN || err == ENOMEM || err == ENOTCONN || err == EIO) {
+		return;
+	}
+	lck_mtx_lock(&sensors_lck);
+	if (ssc_service_generation == generation) {
+		*pending &= ~bit;
+	}
+	lck_mtx_unlock(&sensors_lck);
+	if (err != 0) {
+		say("sensors-ssc: %s %s failed err=%d\n", lookup ? "SUID lookup" : "subscription", name, err);
+	} else if (lookup) {
+		say("sensors-ssc: SUID lookup \"%s\" -> err=%d\n", name, err);
+	} else if (sensor == SSC_ACCEL || sensor == SSC_GYRO) {
+		say("sensors-ssc: subscribed %s (stream %u Hz) err=%d\n", name,
+		    ssc_f32_bits_to_u32(SSC_MOTION_RATE_F32, 1000u), err);
+	} else {
+		say("sensors-ssc: subscribed %s (on-change) err=%d\n", name, err);
+	}
 }
 
 static void
 sensors_ssc_tick(void)
 {
-	bool up, do_lookup, do_als, do_prox, do_accel, do_gyro;
-	struct ssc_suid als_suid, prox_suid, accel_suid, gyro_suid;
-
 	if (ssc_port == NULL) {
 		return;
 	}
 	lck_mtx_lock(&sensors_lck);
-	up = ssc_srv_up;
+	bool up = ssc_srv_up;
 	lck_mtx_unlock(&sensors_lck);
 	if (!up) {
 		annibale_qrtr_fresh();
 	}
 
 	lck_mtx_lock(&sensors_lck);
-	do_lookup = ssc_srv_up && ssc_need_suid_lookup;
-	ssc_need_suid_lookup = false;
-	do_als = ssc_srv_up && ssc_als_sub_pending && ssc_als_suid.valid;
-	ssc_als_sub_pending = false;
-	als_suid = ssc_als_suid;
-	do_prox = ssc_srv_up && ssc_prox_sub_pending && ssc_prox_suid.valid;
-	ssc_prox_sub_pending = false;
-	prox_suid = ssc_prox_suid;
-	do_accel = ssc_srv_up && ssc_accel.sub_pending && ssc_accel.suid.valid;
-	ssc_accel.sub_pending = false;
-	accel_suid = ssc_accel.suid;
-	do_gyro = ssc_srv_up && ssc_gyro.sub_pending && ssc_gyro.suid.valid;
-	ssc_gyro.sub_pending = false;
-	gyro_suid = ssc_gyro.suid;
+	uint64_t generation = ssc_service_generation;
+	uint32_t lookups = ssc_pending_lookups;
+	uint32_t configs = ssc_pending_configs;
 	lck_mtx_unlock(&sensors_lck);
-
-	if (do_lookup) {
-		ssc_send_suid_lookup("ambient_light");
-		ssc_send_suid_lookup("proximity");
-		ssc_send_suid_lookup("registry");
-		ssc_send_suid_lookup("accel");
-		if (gyro_diag_enabled == 1) {
-			ssc_send_suid_lookup("gyro");
+	for (unsigned i = 0; i < SSC_SENSOR_COUNT; i++) {
+		uint32_t bit = 1u << i;
+		if (lookups & bit) {
+			ssc_run_request(i, true, generation);
+		}
+		if (configs & bit) {
+			ssc_run_request(i, false, generation);
 		}
 	}
-	if (do_als) {
-		int err = ssc_send_pb(als_suid.low, als_suid.high, SNS_STD_SENSOR_MSGID_ON_CHANGE, NULL, 0);
-		say("sensors-ssc: subscribed ambient_light (on-change) err=%d\n", err);
-	}
-	if (do_prox) {
-		int err = ssc_send_pb(prox_suid.low, prox_suid.high, SNS_STD_SENSOR_MSGID_ON_CHANGE, NULL, 0);
-		say("sensors-ssc: subscribed proximity (on-change) err=%d\n", err);
-	}
-	if (do_accel) ssc_subscribe_motion("accel", &accel_suid);
-	if (do_gyro) ssc_subscribe_motion("gyro", &gyro_suid);
 }
 
 static void
