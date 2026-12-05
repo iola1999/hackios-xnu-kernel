@@ -318,7 +318,8 @@ static void test_relocation_setup(const char *prefix, uint32_t pas, uint64_t phy
 }}
 
 static void test_unaligned_relocation_padding(void) {{
-    const uint32_t setup_size = 0xeddu;
+    const uint64_t region = 0x4000u;
+    const uint32_t span = 0x1000u;
     const uint8_t segment[32] = {{ 0x12, 0x34, 0x56, 0x78 }};
     struct ipa_elf32_phdr phs[2] = {{
         {{ .type = 1, .paddr = 0x123u, .filesz = sizeof(segment), .memsz = 0x100u, .flags = 1u << 27 }},
@@ -334,15 +335,15 @@ static void test_unaligned_relocation_padding(void) {{
     mock_files[1] = (struct mock_file){{ "modem.b00", segment, sizeof(segment), false }};
     mock_file_count = 2;
 
-    assert(annibale_load_mdt_image("modem", 4, 0, mock_base, 0x4000u, &used_pas));
+    assert(annibale_load_mdt_image("modem", 4, 0, mock_base, region, &used_pas));
     assert(pas_init_calls == 1 && mock_setup.calls == 1 && used_pas == 4);
-    assert(mock_setup.phys == mock_base && mock_setup.size == setup_size);
+    assert(mock_setup.phys == mock_base && mock_setup.size == region);
     assert(map_calls != 0 && map_calls == unmap_calls && !map_open);
     assert(memcmp(mock_carveout, segment, sizeof(segment)) == 0);
-    for (uint32_t offset = sizeof(segment); offset < setup_size; offset++) {{
+    for (uint32_t offset = sizeof(segment); offset < span; offset++) {{
         assert(mock_carveout[offset] == 0);
     }}
-    for (uint32_t offset = setup_size; offset < 0x4000u; offset++) {{
+    for (uint32_t offset = span; offset < region; offset++) {{
         assert(mock_carveout[offset] == 0x5a);
     }}
     phs[0].paddr = 0xfffu;
@@ -352,21 +353,42 @@ static void test_unaligned_relocation_padding(void) {{
     mock_files[0] = (struct mock_file){{ "modem.mdt", mdt, sizeof(mdt), false }};
     mock_files[1] = (struct mock_file){{ "modem.b00", segment, 1, false }};
     mock_file_count = 2;
-    assert(annibale_load_mdt_image("modem", 4, 0, mock_base, 0x4000u, &used_pas));
-    assert(mock_setup.size == 1 && map_calls == 1 && unmap_calls == 1);
-    assert(mock_carveout[0] == segment[0] && mock_carveout[1] == 0x5a);
+    assert(annibale_load_mdt_image("modem", 4, 0, mock_base, region, &used_pas));
+    assert(mock_setup.size == region && map_calls >= 1 && map_calls == unmap_calls && !map_open);
+    assert(mock_carveout[0] == segment[0] && mock_carveout[1] == 0);
+    for (uint32_t offset = span; offset < region; offset++) {{
+        assert(mock_carveout[offset] == 0x5a);
+    }}
     puts("PASS: unaligned relocated MDT copy, padding, and diagnostic reads stay within the PAS window");
 }}
 
 static void test_k90_modem_mdt(const char *path, const char *prefix, uint32_t pas,
-    uint64_t phys, uint64_t region, uint32_t size, uint64_t expected)
+    uint64_t phys, uint64_t region, uint32_t size, uint64_t image_span)
 {{
     FILE *file = fopen(path, "rb");
     uint8_t *mdt = malloc(size);
+    uint32_t used_pas = 0;
     assert(file != NULL && mdt != NULL);
     assert(fread(mdt, 1, size, file) == size && fgetc(file) == EOF && !ferror(file));
     assert(fclose(file) == 0);
-    test_relocation_setup(prefix, pas, phys, region, mdt, size, expected);
+
+    /* A carveout smaller than the loaded image fails before PAS init. */
+    reset_env();
+    snprintf(mock_files[0].name, sizeof(mock_files[0].name), "%s.mdt", prefix);
+    mock_files[0].data = mdt; mock_files[0].size = size; mock_files[0].is_override = false;
+    mock_file_count = 1;
+    assert(!annibale_load_mdt_image(prefix, pas, 0, phys, image_span - 1, &used_pas));
+    assert(pas_init_calls == 0 && mock_setup.calls == 0 && map_calls == 0);
+
+    /* MPSS and its DTB assign the full carveout to the MSA VMID, not just the ELF span: the
+     * modem heap lives beyond the image, and sizing setup to the span stalled USIM app init at
+     * DETECTED with the gateway unprovisioned (P13 reg-rerun 28abbda2). GSI keeps the span window
+     * (test_k90_gsi_image), which is the negative control for this full-carveout requirement. */
+    mock_setup.reject = true;
+    assert(!annibale_load_mdt_image(prefix, pas, 0, phys, region, &used_pas));
+    assert(pas_init_calls == 1 && mock_setup.calls == 1 && map_calls == 0);
+    assert(used_pas == pas && mock_setup.pas == pas && mock_setup.phys == phys);
+    assert(mock_setup.size == region);
     free(mdt);
 }}
 

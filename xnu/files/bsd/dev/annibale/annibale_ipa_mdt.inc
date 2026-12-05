@@ -75,11 +75,21 @@ annibale_load_mdt_image(const char *prefix, uint32_t pas_id, uint32_t alt_pas_id
 	if (reloc) {
 		/* Round the ELF physical end before subtracting the relocation base. */
 		uint64_t end = ((uint64_t)base_paddr + highest_off + 0xfffULL) & ~0xfffULL;
-		setup_size = end - base_paddr;
-		if (setup_size > region_size) {
+		uint64_t image_span = end - base_paddr;
+		if (image_span > region_size) {
 			printf("annibale-ipa: %s PAS span exceeds region (%#llx vs %#llx)\n",
-			    mdt_name, setup_size, region_size);
+			    mdt_name, image_span, region_size);
 			goto out;
+		}
+		/*
+		 * Only the relocated GSI firmware is sized to its image span. MPSS and its DTB keep the
+		 * full carveout: the modem firmware places heap and runtime data beyond the loaded ELF
+		 * span, and PAS_MEM_SETUP must cover that tail as well. Sizing the modem
+		 * setup to the image span left the heap tail uncovered and stalled USIM app init at DETECTED
+		 * with the gateway unprovisioned, while MPSS still reached READY (P13 reg-rerun 28abbda2).
+		 */
+		if (ipa_gsi) {
+			setup_size = image_span;
 		}
 		if (span > setup_size) {
 			span = setup_size;
