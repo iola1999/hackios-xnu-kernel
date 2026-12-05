@@ -609,6 +609,7 @@ static void glink_poll_rx(void);
 #include "annibale_adsp_intents.inc"
 #include "annibale_adsp_ipcrtr.inc"
 #include "annibale_tftp.inc"
+#include "annibale_apps_smmu_private.h"
 #include "annibale_adsp_fastrpc.inc"
 
 static int adsp_pmic_glink_tx(const void *data, uint32_t len)

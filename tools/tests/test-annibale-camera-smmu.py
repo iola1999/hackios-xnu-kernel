@@ -88,6 +88,12 @@ def main():
                         "/* omitted FSR clear */"),
         "stop-ownership": ("done = cam_smmu_bank_valid(CAM_SMMU_S1_BYPASS_SCTLR);", "done = true;"),
         "capture-fault": ("cam_capture.error = EIO;", "cam_capture.error = 0;"),
+        "configure-lock": ("annibale_apps_smmu_lock();\n\tbool ready = cam_smmu_configure_bypass_locked();\n\tannibale_apps_smmu_unlock();",
+                           "bool ready = cam_smmu_configure_bypass_locked();"),
+        "route-lock": ("annibale_apps_smmu_lock();\n\tbool done = cam_smmu_route_locked(allow);\n\tannibale_apps_smmu_unlock();",
+                       "bool done = cam_smmu_route_locked(allow);"),
+        "release-lock": ("annibale_apps_smmu_lock();\n\tbool released = cam_smmu_release_locked();\n\tannibale_apps_smmu_unlock();",
+                         "bool released = cam_smmu_release_locked();"),
     }
     with tempfile.TemporaryDirectory(prefix="annibale-camera-smmu-") as temp:
         directory = Path(temp)
@@ -114,7 +120,7 @@ def main():
             result = run(directory, smmu.replace(old, new), name)
             if result.returncode == 0:
                 raise AssertionError("mutation was accepted: " + name)
-        print(str(len(mutations)) + " SMMU permission/ownership/sync mutations rejected")
+        print(str(len(mutations)) + " SMMU permission/ownership/sync/lock mutations rejected")
         if args.reject_old:
             old_hw = subprocess.check_output(["git", "show", args.reject_old + ":xnu/files/bsd/dev/annibale/annibale_camera_hw.inc"], cwd=ROOT, text=True)
             old_defines = "\n".join(line for line in old_hw.splitlines() if line.startswith("#define CAM_SMMU_"))

@@ -1,6 +1,8 @@
 #ifndef _ANNIBALE_IPA_DATA_INC_
 #define _ANNIBALE_IPA_DATA_INC_
 
+#include "annibale_apps_smmu_private.h"
+
 /*
  * Device wiring for the IPA/GSI data path: the bring-up ops, the runtime preflight gather, the
  * receive ring, and the entry point. Included after the PAS staging so annibale_load_mdt_image()
@@ -83,6 +85,49 @@ ipa_data_smmu_map(void)
 		    IPA_SMMU_AP_SID, m.slot, m.bank, m.already_matched);
 	}
 	return rc;
+}
+
+/*
+ * Register the apps_smmu route ops for the IPA AP SID mapping. lock/unlock and the camera
+ * bank-retained query come from the apps_smmu routing-serialization candidate; rd/wr access the
+ * apps SMMU window mapped here outside the route mutex (ml_io_map is a page mapping, no register
+ * access). On map failure the ops stay NULL and ipa_data_smmu_map returns EIO. Registration only
+ * readies the mapping mechanism: ipa_data_preflight still holds smmu_sid_owned false until AP SID
+ * 0x4a0 is device-confirmed, so the bring-up stops at IPA_STOP_SMMU_SID before any SMMU write.
+ */
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+static vm_offset_t ipa_smmu_vbase;
+
+static uint32_t
+ipa_smmu_rd(uint32_t off)
+{
+	return *(volatile uint32_t *)(ipa_smmu_vbase + off);
+}
+
+static void
+ipa_smmu_wr(uint32_t off, uint32_t val)
+{
+	*(volatile uint32_t *)(ipa_smmu_vbase + off) = val;
+	__builtin_arm_dsb(0xf);
+}
+
+void
+annibale_ipa_smmu_register(void)
+{
+	if (ipa_smmu_vbase == 0) {
+		ipa_smmu_vbase = ml_io_map(IPA_SMMU_PHYS, IPA_SMMU_SIZE);
+	}
+	if (ipa_smmu_vbase == 0) {
+		return;
+	}
+	static const struct ipa_smmu_ops ops = {
+		.lock = annibale_apps_smmu_lock,
+		.unlock = annibale_apps_smmu_unlock,
+		.bank_retained = annibale_camera_smmu_bank_retained,
+		.rd = ipa_smmu_rd,
+		.wr = ipa_smmu_wr,
+	};
+	annibale_ipa_smmu_set_ops(&ops);
 }
 
 /*
@@ -377,6 +422,7 @@ ipa_data_bringup(void)
 {
 	struct ipa_bringup_preflight p;
 
+	annibale_ipa_smmu_register();
 	ipa_data_preflight(&p);
 	for (unsigned i = 0; i < 16 && ipa_bringup_state.stage != IPA_BRINGUP_READY &&
 	    ipa_bringup_state.stage != IPA_BRINGUP_FAILED; i++) {

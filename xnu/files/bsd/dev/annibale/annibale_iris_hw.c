@@ -7,6 +7,7 @@
  *   - VPU35 register presets, HFI queue table setup, and CTRL_INIT handshake
  */
 #include "annibale_iris_private.h"
+#include "annibale_apps_smmu_private.h"
 
 #define IRIS_MBN_META_MAX       0x4000u
 #define IRIS_MBN_MAX_SEGS       32u
@@ -414,33 +415,8 @@ iris_dma_free_unmap(struct iris_dma_buf *buf)
 }
 
 static bool
-iris_smmu_setup(void)
+iris_smmu_setup_routes(uint32_t page, uint32_t pages, uint32_t streams, uint32_t banks, uint64_t root_pa)
 {
-	if (g_iris.smmu_ready) {
-		return true;
-	}
-	if (g_iris.smmu == 0) {
-		g_iris.smmu = ml_io_map(IRIS_APPS_SMMU_PHYS, IRIS_APPS_SMMU_SIZE);
-		if (g_iris.smmu == 0) {
-			return false;
-		}
-	}
-
-	uint32_t idr0 = mmio_r32(g_iris.smmu, IRIS_SMMU_IDR0);
-	uint32_t idr1 = mmio_r32(g_iris.smmu, IRIS_SMMU_IDR1);
-	if (idr0 == ~0u || idr1 == ~0u) {
-		return false;
-	}
-	uint32_t page = (idr1 >> 31) ? 0x10000u : 0x1000u;
-	uint32_t pages = 2u << ((idr1 >> 28) & 7u);
-	uint32_t streams = idr0 & 0xffu;
-	uint32_t banks = idr1 & 0xffu;
-	if (banks < 4 || streams < 8 || (pages + 1u) * page > IRIS_APPS_SMMU_SIZE) {
-		return false;
-	}
-	g_iris.smmu_page = page;
-	g_iris.smmu_pages = pages;
-
 	/* Locate existing or free SMR slots for SID 0x1940 and SID 0x1947. */
 	int smr_non_pix = -1, smr_pix = -1;
 	uint64_t used_cbs[2] = { 0, 0 };
@@ -484,7 +460,8 @@ iris_smmu_setup(void)
 	int chosen_cb = -1;
 	for (uint32_t idx = banks - 1u; idx > 1u; idx--) {
 		uint32_t cb = idx - 1u;
-		if (cb >= 128u || (pages + cb + 1u) * page > IRIS_APPS_SMMU_SIZE ||
+		if (cb >= 128u || annibale_camera_smmu_bank_retained(cb) ||
+		    (pages + cb + 1u) * page > IRIS_APPS_SMMU_SIZE ||
 		    (used_cbs[cb >> 6] & (1ULL << (cb & 63u))) != 0) {
 			continue;
 		}
@@ -509,15 +486,6 @@ iris_smmu_setup(void)
 	}
 	if (chosen_cb < 0) {
 		iris_say("no free apps-smmu context bank for Iris\n");
-		return false;
-	}
-
-	uint64_t root_pa = 0;
-	if (iris_smmu_get_table(0, 0, &root_pa) == 0) {
-		return false;
-	}
-	if (!iris_smmu_map_page(IRIS_IOVA_DEV_QTIMER, IRIS_PHYS_DEV_QTIMER, IRIS_PTE_DEVICE_XN) ||
-	    !iris_smmu_map_page(IRIS_IOVA_DEV_QDSS, IRIS_PHYS_DEV_QDSS, IRIS_PTE_DEVICE_XN)) {
 		return false;
 	}
 
@@ -584,6 +552,52 @@ iris_smmu_setup(void)
 	iris_say("apps-smmu CB %u armed for SID 0x1940 (SMR %d) & 0x1947 (SMR %d)\n",
 	    cb, smr_non_pix, smr_pix);
 	return true;
+}
+
+static bool
+iris_smmu_setup(void)
+{
+	if (g_iris.smmu_ready) {
+		return true;
+	}
+	if (g_iris.smmu == 0) {
+		g_iris.smmu = ml_io_map(IRIS_APPS_SMMU_PHYS, IRIS_APPS_SMMU_SIZE);
+		if (g_iris.smmu == 0) {
+			return false;
+		}
+	}
+
+	uint32_t idr0 = mmio_r32(g_iris.smmu, IRIS_SMMU_IDR0);
+	uint32_t idr1 = mmio_r32(g_iris.smmu, IRIS_SMMU_IDR1);
+	if (idr0 == ~0u || idr1 == ~0u) {
+		return false;
+	}
+	uint32_t page = (idr1 >> 31) ? 0x10000u : 0x1000u;
+	uint32_t pages = 2u << ((idr1 >> 28) & 7u);
+	uint32_t streams = idr0 & 0xffu;
+	uint32_t banks = idr1 & 0xffu;
+	if (banks < 4 || streams < 8 || (pages + 1u) * page > IRIS_APPS_SMMU_SIZE) {
+		return false;
+	}
+	g_iris.smmu_page = page;
+	g_iris.smmu_pages = pages;
+
+	uint64_t root_pa = 0;
+	bool fresh_tables = g_iris.table_count == 0;
+	bool ready = iris_smmu_get_table(0, 0, &root_pa) != 0 &&
+	    iris_smmu_map_page(IRIS_IOVA_DEV_QTIMER, IRIS_PHYS_DEV_QTIMER, IRIS_PTE_DEVICE_XN) &&
+	    iris_smmu_map_page(IRIS_IOVA_DEV_QDSS, IRIS_PHYS_DEV_QDSS, IRIS_PTE_DEVICE_XN);
+	if (ready) {
+		annibale_apps_smmu_lock();
+		ready = iris_smmu_setup_routes(page, pages, streams, banks, root_pa);
+		annibale_apps_smmu_unlock();
+	}
+	if (!ready && !g_iris.smmu_owned && fresh_tables) {
+		while (g_iris.table_count != 0) {
+			kmem_free(kernel_map, g_iris.tables[--g_iris.table_count].kva, PAGE_SIZE);
+		}
+	}
+	return ready;
 }
 
 /* ---- Power, Clocks, PAS 9 Firmware Load, & Boot Handshake ------------------------------------ */

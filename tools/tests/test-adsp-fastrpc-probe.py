@@ -110,12 +110,23 @@ static bool log_since(uint32_t mark, const char *needle) {
     return false;
 }
 
-static bool adsp_smmu_map(void) { return true; }
+static bool g_smmu_locked;
+static uint32_t g_camera_bank = UINT32_MAX;
+static void annibale_apps_smmu_lock(void) { assert(!g_smmu_locked); g_smmu_locked = true; }
+static void annibale_apps_smmu_unlock(void) { assert(g_smmu_locked); g_smmu_locked = false; }
+static bool annibale_camera_smmu_bank_retained(uint32_t bank)
+{
+    assert(g_smmu_locked);
+    return bank == g_camera_bank;
+}
+static bool adsp_smmu_map(void) { assert(!g_smmu_locked); return true; }
 static uint32_t adsp_smmu_rd(uint32_t off) {
+    assert(g_smmu_locked);
     assert(off + 4u <= sizeof(g_smmu_regs) && (off & 3u) == 0);
     return g_smmu_regs[off / 4u];
 }
 static void adsp_smmu_wr(uint32_t off, uint32_t val) {
+    assert(g_smmu_locked);
     assert(off + 4u <= sizeof(g_smmu_regs) && (off & 3u) == 0);
     g_smmu_regs[off / 4u] = val;
 }
@@ -390,6 +401,18 @@ int main(void) {
     assert(g_smmu_regs[ADSP_SMMU_CBAR(0x1000u, 13u) / 4u] == 0u);
     assert(g_smmu_regs[ADSP_SMMU_SMR(0) / 4u] == (ADSP_SMMU_SMR_VALID | (0x0002u << 16) | 0x0800u));
     assert(g_smmu_regs[ADSP_SMMU_SMR(1) / 4u] == (ADSP_SMMU_SMR_VALID | 0x1001u));
+
+    /* The last CB belongs to the shared bypass even before AudioReach or PCIe starts. */
+    fresh();
+    g_smmu_regs[ADSP_SMMU_SMR(1) / 4u] = 0;
+    g_smmu_regs[ADSP_SMMU_CBAR(0x1000u, 15u) / 4u] = 0;
+    g_smmu_regs[ADSP_SMMU_CBA2R(0x1000u, 15u) / 4u] = 0;
+    g_camera_bank = 13u;
+    assert(adsp_fastrpc_smmu_configure() && adsp_fastrpc_smmu_bank == 12u);
+    adsp_fastrpc_smmu_teardown();
+    assert(!g_smmu_locked);
+    g_camera_bank = UINT32_MAX;
+    fresh();
 
     /* Conflict with existing overlapping stream rejects safely. */
     g_smmu_regs[ADSP_SMMU_SMR(5) / 4u] = ADSP_SMMU_SMR_VALID | 0x1084u;

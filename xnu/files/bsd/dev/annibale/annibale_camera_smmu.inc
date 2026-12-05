@@ -63,6 +63,12 @@ static uint32_t cam_smmu_page_size, cam_smmu_cb_offset, cam_smmu_stream_count;
 static uint32_t cam_smmu_cbar, cam_smmu_cba2r;
 static bool cam_smmu_ready, cam_smmu_sync_failed;
 
+bool
+annibale_camera_smmu_bank_retained(uint32_t bank)
+{
+	return cam_smmu_bank != 0xffu && cam_smmu_bank == bank;
+}
+
 static bool
 cam_smmu_sync(uint32_t cb)
 {
@@ -167,7 +173,7 @@ cam_smmu_bank_valid(uint32_t sctlr)
 }
 
 static bool
-cam_smmu_route(bool allow)
+cam_smmu_route_locked(bool allow)
 {
 	cam_smmu_ready = false;
 	if (cam_smmu_slot == 0xffu || (allow && cam_smmu_sync_failed) ||
@@ -201,14 +207,23 @@ cam_smmu_route(bool allow)
 	return done;
 }
 
+static bool
+cam_smmu_route(bool allow)
+{
+	annibale_apps_smmu_lock();
+	bool done = cam_smmu_route_locked(allow);
+	annibale_apps_smmu_unlock();
+	return done;
+}
+
 /* The caller has recovered its sole WM buffer before revoking this stream. */
 static bool
-cam_smmu_release(void)
+cam_smmu_release_locked(void)
 {
 	if (cam_smmu_bank == 0xffu && cam_smmu_slot == 0xffu) {
 		return true;
 	}
-	if (cam_smmu_slot != 0xffu && !cam_smmu_route(false)) {
+	if (cam_smmu_slot != 0xffu && !cam_smmu_route_locked(false)) {
 		return false;
 	}
 	bool referenced[128];
@@ -236,19 +251,22 @@ cam_smmu_release(void)
 }
 
 static bool
-cam_smmu_configure_bypass(void)
+cam_smmu_release(void)
+{
+	annibale_apps_smmu_lock();
+	bool released = cam_smmu_release_locked();
+	annibale_apps_smmu_unlock();
+	return released;
+}
+
+static bool
+cam_smmu_configure_bypass_locked(void)
 {
 	if (cam_smmu_slot != 0xffu) {
-		return cam_smmu_route(true);
+		return cam_smmu_route_locked(true);
 	}
 	cam_smmu_ready = false;
 	if (cam_smmu_sync_failed) {
-		return false;
-	}
-	if (cam_smmu_base == 0) {
-		cam_smmu_base = ml_io_map(APPS_SMMU_PHYS, APPS_SMMU_SIZE);
-	}
-	if (cam_smmu_base == 0) {
 		return false;
 	}
 	uint32_t idr0 = reg_rd(cam_smmu_base, CAM_SMMU_IDR0);
@@ -351,5 +369,20 @@ cam_smmu_configure_bypass(void)
 	    !cam_smmu_sync(0)) {
 		return false;
 	}
-	return cam_smmu_route(true);
+	return cam_smmu_route_locked(true);
+}
+
+static bool
+cam_smmu_configure_bypass(void)
+{
+	if (cam_smmu_base == 0 && !cam_smmu_sync_failed) {
+		cam_smmu_base = ml_io_map(APPS_SMMU_PHYS, APPS_SMMU_SIZE);
+	}
+	if (cam_smmu_base == 0) {
+		return false;
+	}
+	annibale_apps_smmu_lock();
+	bool ready = cam_smmu_configure_bypass_locked();
+	annibale_apps_smmu_unlock();
+	return ready;
 }

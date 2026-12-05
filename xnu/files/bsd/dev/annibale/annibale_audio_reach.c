@@ -24,6 +24,7 @@
 #include <sys/annibale_audio.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
+#include "annibale_apps_smmu_private.h"
 
 extern kern_return_t thread_terminate(thread_t thread);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -154,15 +155,8 @@ smmu_wr(vm_offset_t off, uint32_t val)
 
 /* SMMU stage-1 bypass configuration for LPASS audio stream IDs */
 static bool
-smmu_configure_bypass(uint16_t stream)
+smmu_configure_bypass_route(uint16_t stream)
 {
-	if (smmu_vbase == 0) {
-		smmu_vbase = ml_io_map(APPS_SMMU_PHYS, APPS_SMMU_SIZE);
-		if (smmu_vbase == 0) {
-			say("failed to map apps SMMU\n");
-			return false;
-		}
-	}
 	uint32_t idr0 = smmu_rd(SMMU_IDR0);
 	uint32_t idr1 = smmu_rd(SMMU_IDR1);
 	uint32_t count = MIN(idr0 & 0xffu, 128u);
@@ -208,6 +202,22 @@ smmu_configure_bypass(uint16_t stream)
 	}
 	say("stream %#x configured for SMMU bypass: slot %u, context bank %u\n", stream, slot, bank);
 	return true;
+}
+
+static bool
+smmu_configure_bypass(uint16_t stream)
+{
+	if (smmu_vbase == 0) {
+		smmu_vbase = ml_io_map(APPS_SMMU_PHYS, APPS_SMMU_SIZE);
+		if (smmu_vbase == 0) {
+			say("failed to map apps SMMU\n");
+			return false;
+		}
+	}
+	annibale_apps_smmu_lock();
+	bool configured = smmu_configure_bypass_route(stream);
+	annibale_apps_smmu_unlock();
+	return configured;
 }
 
 /* ---- GPR packet builder & command dispatcher ------------------------------------------------- */

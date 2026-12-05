@@ -21,6 +21,7 @@ HARNESS = r'''
 #include <string.h>
 #include "annibale_iris_private.h"
 typedef uintptr_t vm_size_t;
+#define PAGE_SIZE 16384u
 
 __PTE_DEFINES__
 
@@ -30,6 +31,25 @@ static unsigned reads, writes, maps, tables, device_maps, syncs;
 static unsigned cb_reads[128], cbar_writes[128], sctlr_writes[128];
 static uint32_t pages, page, banks, target, reject_cbar;
 static bool fail_mapping;
+static bool route_locked;
+#if __HAS_ROUTE_LOCK__
+static unsigned freed;
+static bool fail_device_map, fail_publish;
+static uint32_t camera_bank = UINT32_MAX;
+#define kernel_map 0
+static void kmem_free(int map, vm_offset_t kva, size_t size)
+{
+	assert(map == 0 && kva == 0x8000u && size == PAGE_SIZE && !route_locked);
+	freed++;
+}
+static void annibale_apps_smmu_lock(void) { assert(!route_locked); route_locked = true; }
+static void annibale_apps_smmu_unlock(void) { assert(route_locked); route_locked = false; }
+static bool annibale_camera_smmu_bank_retained(uint32_t bank)
+{
+	assert(route_locked);
+	return bank == camera_bank;
+}
+#endif
 
 static void address(vm_offset_t base, uint32_t offset)
 {
@@ -52,6 +72,7 @@ static uint32_t mmio_r32(vm_offset_t base, uint32_t offset)
 static void mmio_w32(vm_offset_t base, uint32_t offset, uint32_t value)
 {
 	address(base, offset);
+	assert(!__HAS_ROUTE_LOCK__ || route_locked);
 	writes++;
 	if (offset >= page && offset < page + 4u * banks) {
 		uint32_t cb = (offset - page) / 4u;
@@ -63,6 +84,9 @@ static void mmio_w32(vm_offset_t base, uint32_t offset, uint32_t value)
 		assert(cb < banks);
 		if (offset % page == 0) sctlr_writes[cb]++;
 	}
+#if __HAS_ROUTE_LOCK__
+	if (fail_publish && offset == IRIS_SMMU_SMR(0)) return;
+#endif
 	registers[offset / 4u] = value;
 }
 
@@ -76,7 +100,11 @@ static vm_offset_t ml_io_map(vm_offset_t physical, vm_size_t size)
 static vm_offset_t iris_smmu_get_table(uint8_t level, uint32_t key, uint64_t *physical)
 {
 	assert(level == 0 && key == 0);
+	assert(!route_locked);
 	tables++;
+#if __HAS_ROUTE_LOCK__
+	g_iris.tables[g_iris.table_count++].kva = 0x8000u;
+#endif
 	*physical = 0x9000u;
 	return 0x8000u;
 }
@@ -86,7 +114,11 @@ static bool iris_smmu_map_page(uint32_t iova, uint64_t physical, uint64_t attrib
 	(void)attributes;
 	assert((iova == 0xffade000u && physical == 0x17421000u) ||
 	    (iova == 0xffadf000u && physical == 0x00508000u));
+	assert(!route_locked);
 	device_maps++;
+#if __HAS_ROUTE_LOCK__
+	if (fail_device_map) return false;
+#endif
 	return true;
 }
 
@@ -121,6 +153,21 @@ int main(int argc, char **argv)
 	registers[(page + 4u * target) / 4u] = 0;
 	registers[((pages + target) * page) / 4u] = 0x3d22e706u;
 	bool expected = true, used_target = false;
+#if __HAS_ROUTE_LOCK__
+	if (!strcmp(name, "retained_camera")) {
+		camera_bank = target;
+		used_target = true;
+		expected = false;
+	}
+	if (!strcmp(name, "publish_failure")) {
+		fail_publish = true;
+		expected = false;
+	}
+	if (!strcmp(name, "page_prepare_failure")) {
+		fail_device_map = true;
+		expected = false;
+	}
+#endif
 	if (!strcmp(name, "zero")) registers[((pages + target) * page) / 4u] = 0;
 	if (!strcmp(name, "enabled") || !strcmp(name, "enabled_unrouted")) {
 		registers[((pages + target) * page) / 4u] = 0x27u;
@@ -182,6 +229,13 @@ int main(int argc, char **argv)
 		assert(reads == 0 && writes == 0 && maps == 0);
 		return 0;
 	}
+#if __HAS_ROUTE_LOCK__
+	if (fail_publish) {
+		assert(!ready && g_iris.smmu_owned && g_iris.table_count == 1);
+		assert(tables == 1 && freed == 0 && !route_locked);
+		return 0;
+	}
+#endif
 	if (used_target) assert(cbar_writes[target] == 0 && cb_reads[target] == 0);
 	if (ready) {
 		assert(g_iris.smmu_cb == target && tables == 1 && device_maps == 2 && syncs == 1);
@@ -194,7 +248,12 @@ int main(int argc, char **argv)
 		assert(registers[(0xc00u + 4u * non_pixel) / 4u] == (0x300u | target));
 		assert(registers[(0xc00u + 4u * pixel) / 4u] == (0x300u | target));
 	} else {
-		assert(tables == 0 && device_maps == 0 && syncs == 0);
+		assert(syncs == 0 && !route_locked);
+#if __HAS_ROUTE_LOCK__
+		assert(tables == freed && g_iris.table_count == 0);
+#else
+		assert(tables == 0 && device_maps == 0);
+#endif
 		for (unsigned cb = 0; cb < banks; cb++) assert(sctlr_writes[cb] == 0);
 		assert(memcmp(initial + 0x800 / 4, registers + 0x800 / 4, 0x800) == 0);
 	}
@@ -217,7 +276,9 @@ def setup(source):
     if not match:
         raise AssertionError('Iris SMMU source boundary changed')
     end = source.index('\n}\n', match.end()) + 3
-    return source[match.start():end].replace(
+    routes = re.search(r"static bool\niris_smmu_setup_routes\([^)]*\)\n\{", source)
+    start = routes.start() if routes else match.start()
+    return source[start:end].replace(
         '__asm__ volatile("dsb sy" ::: "memory");',
         '__atomic_thread_fence(__ATOMIC_SEQ_CST);')
 
@@ -228,6 +289,7 @@ def run_variant(root, source, directory):
     pte_defines = '\n'.join(line for line in source.splitlines()
                             if line.startswith('#define IRIS_PTE_'))
     path.write_text(HARNESS.replace('__PTE_DEFINES__', pte_defines)
+                          .replace('__HAS_ROUTE_LOCK__', str(int('iris_smmu_setup_routes' in source)))
                           .replace('__SETUP__', setup(source)))
     binary = directory / 'harness'
     compiled = subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
@@ -238,7 +300,8 @@ def run_variant(root, source, directory):
     if compiled.returncode:
         raise AssertionError('Actual SMMU setup did not compile; inspect compile.log')
     cases = []
-    for name in CASES:
+    cases_to_run = CASES + (['retained_camera', 'page_prepare_failure', 'publish_failure'] if 'iris_smmu_setup_routes' in source else [])
+    for name in cases_to_run:
         result = subprocess.run([str(binary), name], capture_output=True, text=True, timeout=5)
         (directory / (name + '.log')).write_text(result.stdout + result.stderr)
         cases.append({'name': name, 'rc': result.returncode, 'passed': result.returncode == 0})
@@ -274,7 +337,7 @@ def verify(args, directory):
             if all(case['passed'] for case in cases): failures.append(name + '_accepted')
     (directory / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
     if failures: raise AssertionError('Iris SMMU regression failed: ' + ', '.join(failures))
-    print(f'PASS: {len(CASES)} actual SMMU setup cases')
+    print(f"PASS: {len(results['variants']['candidate'])} actual SMMU setup cases")
     if args.baseline_ref:
         failed = sum(not c['passed'] for c in results['variants']['baseline'])
         print(f'PASS: original setup rejected in {failed} cases')

@@ -95,16 +95,8 @@ adsp_smmu_streams_overlap(uint16_t sid_a, uint16_t mask_a, uint16_t sid_b, uint1
 }
 
 static bool
-adsp_fastrpc_smmu_configure(void)
+adsp_fastrpc_smmu_configure_routes(void)
 {
-	if (adsp_fastrpc_smmu_ready) {
-		return true;
-	}
-	if (!adsp_smmu_map()) {
-		say("fastrpc: failed to map apps_smmu@%#lx\n", ADSP_APPS_SMMU_PHYS);
-		return false;
-	}
-
 	uint32_t idr0 = adsp_smmu_rd(ADSP_SMMU_IDR0);
 	uint32_t idr1 = adsp_smmu_rd(ADSP_SMMU_IDR1);
 	uint32_t smr_count = idr0 & 0xffu;
@@ -194,14 +186,15 @@ adsp_fastrpc_smmu_configure(void)
 
 	uint32_t chosen_bank = banks;
 	if (!all_reused) {
-		for (uint32_t b = banks; b > first_s1; b--) {
-			if (!bank_used[b - 1u]) {
+		/* AudioReach and PCIe share the last bank across their lifetimes. */
+		for (uint32_t b = banks - 1u; b > first_s1; b--) {
+			if (!bank_used[b - 1u] && !annibale_camera_smmu_bank_retained(b - 1u)) {
 				chosen_bank = b - 1u;
 				break;
 			}
 		}
 		if (chosen_bank >= banks) {
-			say("fastrpc: no free apps_smmu context bank among [%u,%u)\n", first_s1, banks);
+			say("fastrpc: no free apps_smmu context bank among [%u,%u)\n", first_s1, banks - 1u);
 			return false;
 		}
 	}
@@ -270,12 +263,29 @@ adsp_fastrpc_smmu_configure(void)
 	return true;
 }
 
+static bool
+adsp_fastrpc_smmu_configure(void)
+{
+	if (adsp_fastrpc_smmu_ready) {
+		return true;
+	}
+	if (!adsp_smmu_map()) {
+		say("fastrpc: failed to map apps_smmu@%#lx\n", ADSP_APPS_SMMU_PHYS);
+		return false;
+	}
+	annibale_apps_smmu_lock();
+	bool ready = adsp_fastrpc_smmu_configure_routes();
+	annibale_apps_smmu_unlock();
+	return ready;
+}
+
 static void
 adsp_fastrpc_smmu_teardown(void)
 {
 	if (!adsp_fastrpc_smmu_ready) {
 		return;
 	}
+	annibale_apps_smmu_lock();
 	for (uint32_t k = 0; k < ADSP_FASTRPC_STREAM_COUNT; k++) {
 		if (adsp_fastrpc_smmu_slot_owned[k] && adsp_fastrpc_smmu_slots[k] >= 0) {
 			uint32_t slot = (uint32_t)adsp_fastrpc_smmu_slots[k];
@@ -295,6 +305,7 @@ adsp_fastrpc_smmu_teardown(void)
 	adsp_fastrpc_smmu_bank_owned = false;
 	adsp_fastrpc_smmu_bank = 0;
 	adsp_fastrpc_smmu_ready = false;
+	annibale_apps_smmu_unlock();
 }
 
 #endif /* _ANNIBALE_ADSP_FASTRPC_SMMU_INC_ */

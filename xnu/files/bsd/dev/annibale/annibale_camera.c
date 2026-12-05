@@ -50,6 +50,7 @@ extern kern_return_t thread_terminate(thread_t thread);
 
 static struct annibale_camera_capture cam_capture;
 
+#include "annibale_apps_smmu_private.h"
 #include "annibale_camera_hw.inc"
 
 static lck_grp_t *cam_lock_grp;

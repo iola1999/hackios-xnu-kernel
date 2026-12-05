@@ -42,6 +42,7 @@
 #include <vm/memory_types.h>
 #include "mhi_boot.h"
 #include "mhi_pcie_private.h"
+#include "../annibale/annibale_apps_smmu_private.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
@@ -681,7 +682,13 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 	mhi_pcie_pause("step 7: the controller's BDF-to-SID table");
 	sid_table(card->parf);
 	mhi_pcie_pause("step 7: the apps SMMU's matches for streams 0x1400 and 0x1401");
-	if (!smmu_open() || !smmu_pass(0x1400) || !smmu_pass(0x1401)) {
+	bool streams_ready = false;
+	if (smmu_open()) {
+		annibale_apps_smmu_lock();
+		streams_ready = smmu_pass(0x1400) && smmu_pass(0x1401);
+		annibale_apps_smmu_unlock();
+	}
+	if (!streams_ready) {
 		printf("pcie: step 7: the card's streams cannot be passed through; stopped before its power-up\n");
 		return false;
 	}

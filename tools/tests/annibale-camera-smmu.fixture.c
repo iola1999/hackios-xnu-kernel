@@ -19,6 +19,7 @@ static bool smmu_fail_context_sync, smmu_fail_publish_sync, smmu_reject_disable;
 static bool smmu_reject_publish;
 static bool smmu_reject_initial_fault;
 static bool smmu_fault_on_stop, smmu_revoke_on_stop;
+static bool smmu_lock_held;
 
 static uint32_t reg_rd(vm_offset_t base, uint32_t offset);
 static void reg_wr(vm_offset_t base, uint32_t offset, uint32_t value);
@@ -38,6 +39,18 @@ static vm_offset_t ml_io_map(uint64_t pa, size_t bytes)
     return 6;
 }
 
+static void annibale_apps_smmu_lock(void)
+{
+    CHECK(!smmu_lock_held);
+    smmu_lock_held = true;
+}
+
+static void annibale_apps_smmu_unlock(void)
+{
+    CHECK(smmu_lock_held);
+    smmu_lock_held = false;
+}
+
 #include "annibale_camera_smmu.inc"
 
 static uint32_t smmu_page_size(void) { return (smmu_regs[0x024 / 4] >> 31) ? 0x10000u : 0x1000u; }
@@ -46,8 +59,13 @@ static uint32_t smmu_cb(uint32_t bank) { return (smmu_pages() + bank) * smmu_pag
 static uint32_t smmu_cbar(uint32_t bank) { return smmu_page_size() + 4u * bank; }
 static uint32_t smmu_cba2r(uint32_t bank) { return smmu_page_size() + 0x800u + 4u * bank; }
 
-static void smmu_context_permission(uint32_t offset)
+static void smmu_context_permission(uint32_t offset, bool read_access __unused)
 {
+#ifndef CAMERA_OLD_SMMU
+    /* Capture failure reporting only reads the camera's retained FSR. */
+    CHECK(smmu_lock_held || (read_access && cam_smmu_bank != 0xffu &&
+          offset == cam_smmu_cb_offset + CAM_SMMU_FSR));
+#endif
     if (offset < smmu_pages() * smmu_page_size()) return;
     uint32_t bank = offset / smmu_page_size() - smmu_pages();
     CHECK(bank < 128u);
@@ -62,7 +80,7 @@ static void smmu_context_permission(uint32_t offset)
 static uint32_t camera_smmu_read(uint32_t offset)
 {
     CHECK(offset < sizeof(smmu_regs) && offset % 4u == 0);
-    smmu_context_permission(offset);
+    smmu_context_permission(offset, true);
     if (offset >= smmu_pages() * smmu_page_size() && offset % smmu_page_size() == 0)
         smmu_sctlr_read[offset / smmu_page_size() - smmu_pages()] = true;
     if (offset == 0x074u &&
@@ -75,7 +93,7 @@ static uint32_t camera_smmu_read(uint32_t offset)
 static void camera_smmu_write(uint32_t offset, uint32_t value)
 {
     CHECK(offset < sizeof(smmu_regs) && offset % 4u == 0);
-    smmu_context_permission(offset);
+    smmu_context_permission(offset, false);
     smmu_writes++; smmu_serial++;
     uint32_t streams = smmu_regs[0x020 / 4u] & 0xffu;
     if (offset >= 0xc00u && offset < 0xc00u + 4u * streams) {
@@ -199,7 +217,7 @@ static void camera_smmu_write(uint32_t offset, uint32_t value)
 static void reg_wr64(vm_offset_t base, uint32_t offset, uint64_t value)
 {
     CHECK(base == 6 && offset % 8u == 0 && offset < sizeof(smmu_regs) - 4u);
-    smmu_context_permission(offset);
+    smmu_context_permission(offset, false);
     uint32_t bank = offset / smmu_page_size() - smmu_pages(), cb = smmu_cb(bank);
     CHECK(smmu_disable_serial[bank] > smmu_cbar_serial[bank]);
     CHECK(smmu_regs[(cb + 0x010u) / 4u] == 0x70u && smmu_regs[(cb + 0x030u) / 4u] == 0x800080u);
@@ -211,6 +229,7 @@ static void reg_wr64(vm_offset_t base, uint32_t offset, uint64_t value)
 
 static void camera_smmu_reset(void)
 {
+    CHECK(!smmu_lock_held);
     memset(smmu_regs, 0, sizeof(smmu_regs));
     memset(smmu_cb_sync_serial, 0, sizeof(smmu_cb_sync_serial));
     memset(smmu_actlr_serial, 0, sizeof(smmu_actlr_serial));
@@ -271,15 +290,22 @@ static unsigned camera_smmu_cases(void)
     CHECK(smmu_regs[smmu_cb(5u) / 4u] == 0 && smmu_restores == 1u); cases++;
     reset_fixture(); cam_native_capture(); check_success();
     uint32_t bank = smmu_model_bank;
-    CHECK(bank == 2u && smmu_bank_claims == 1u && smmu_bypass_writes == 0);
+    CHECK(!smmu_lock_held && bank == 2u && smmu_bank_claims == 1u && smmu_bypass_writes == 0);
     CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 0 && smmu_bank_claims == 1);
+    CHECK(!smmu_lock_held);
     CHECK(smmu_regs[(0xc00u + 4u * 12u) / 4u] == 0x20300u && smmu_regs[(0x800u + 4u * 12u) / 4u] == 0);
     CHECK(smmu_regs[smmu_cb(bank) / 4u] == 0); cases++;
+#ifndef CAMERA_OLD_SMMU
+    annibale_apps_smmu_lock();
+    CHECK(annibale_camera_smmu_bank_retained(bank));
+    CHECK(!annibale_camera_smmu_bank_retained(bank + 1u));
+    annibale_apps_smmu_unlock();
+#endif
     cam_profile = &profile_data; cam_region_vbase = (vm_offset_t)region; delivered = false;
     completed_frames = cache_flushes = 0;
     CHECK(annibale_cam_open(0, 0, 0, NULL) == 0);
     cam_native_capture(); check_success();
-    CHECK(smmu_model_bank == bank && smmu_bank_claims == 1u && smmu_cbar_touches == 2u);
+    CHECK(!smmu_lock_held && smmu_model_bank == bank && smmu_bank_claims == 1u && smmu_cbar_touches == 2u);
     CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 0); cases++;
 
     for (unsigned kind = 0; kind < 3; kind++) {
@@ -389,7 +415,9 @@ static unsigned camera_smmu_cases(void)
     unsigned syncs = smmu_global_syncs, writes = smmu_writes;
     CHECK(!cam_smmu_configure_bypass() && smmu_global_syncs == syncs && smmu_writes == writes);
 #ifndef CAMERA_OLD_SMMU
+    annibale_apps_smmu_lock();
     CHECK(!cam_smmu_sync(0) && smmu_global_syncs == syncs);
+    annibale_apps_smmu_unlock();
 #endif
     cases++;
     /* A changed TCR2 field must retain the assigned domain and DMA resources. */
@@ -397,7 +425,11 @@ static unsigned camera_smmu_cases(void)
     for (unsigned i = 0; i < sizeof(tcr2_bits) / sizeof(tcr2_bits[0]); i++) {
         reset_fixture(); cam_native_capture(); check_success(); bank = smmu_model_bank;
         smmu_regs[(smmu_cb(bank) + 0x010u) / 4u] ^= 1u << tcr2_bits[i];
+#ifndef CAMERA_OLD_SMMU
+        annibale_apps_smmu_lock();
         CHECK(!cam_smmu_bank_valid(CAM_SMMU_S1_BYPASS_SCTLR));
+        annibale_apps_smmu_unlock();
+#endif
         CHECK(annibale_cam_close(0, 0, 0, NULL) == 0);
         CHECK(cam_capture.state == ANNIBALE_CAM_CAPTURE_HELD && region_frees == 0 && profile_frees == 0);
         memset(output, 0xcc, sizeof(output));
@@ -421,6 +453,7 @@ static unsigned camera_smmu_cases(void)
         }
         CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 0); cases++;
     }
+    CHECK(!smmu_lock_held);
     printf("%u production SMMU configuration/route/release scenarios passed\n", cases);
     return cases;
 }
