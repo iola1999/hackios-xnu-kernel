@@ -15,8 +15,15 @@ _Static_assert(sizeof(struct annibale_accel_snapshot_v1) == 32, "snapshot ABI");
 int main(int argc, char **argv)
 {
     unsigned samples = 12;
-    bool gyro = argc > 1 && strcmp(argv[1], "--gyro") == 0;
-    if (gyro) {
+    bool gyro = false, timing = false;
+    while (argc > 1 && argv[1][0] == '-') {
+        if (strcmp(argv[1], "--gyro") == 0) {
+            gyro = true;
+        } else if (strcmp(argv[1], "--timing") == 0) {
+            timing = true;
+        } else {
+            return 2;
+        }
         argc--;
         argv++;
     }
@@ -33,14 +40,26 @@ int main(int argc, char **argv)
     unsigned seen = 0;
     annibale_motion_snapshot_v1 previous = {0};
     unsigned long command = gyro ? ANNIBALE_SENSORS_GET_GYRO_V1 : ANNIBALE_SENSORS_GET_ACCEL_V1;
+    if (timing) {
+        command = gyro ? ANNIBALE_SENSORS_GET_GYRO_V2 : ANNIBALE_SENSORS_GET_ACCEL_V2;
+    }
     const char *unit = gyro ? "mrad_s" : "mm_s2";
-    printf("sequence,ap_mach_ticks,ssc_x_%s,ssc_y_%s,ssc_z_%s,ssc_status\n", unit, unit, unit);
+    printf("sequence,ap_mach_ticks,ssc_x_%s,ssc_y_%s,ssc_z_%s,ssc_status%s\n", unit, unit, unit,
+        timing ? ",ssc_ticks" : "");
     for (unsigned attempt = 0; attempt < 300 && seen < samples; attempt++) {
-        annibale_motion_snapshot_v1 s;
-        if (ioctl(fd, command, &s) == 0) {
+        struct annibale_motion_snapshot_v2 snapshot = {0};
+        if (ioctl(fd, command, &snapshot) == 0) {
+            annibale_motion_snapshot_v1 s = snapshot.sample;
             if (!seen || s.sequence != previous.sequence) {
-                printf("%" PRIu32 ",%" PRIu64 ",%" PRId32 ",%" PRId32 ",%" PRId32 ",%" PRIu64 "\n",
+                printf("%" PRIu32 ",%" PRIu64 ",%" PRId32 ",%" PRId32 ",%" PRId32 ",%" PRIu64,
                     s.sequence, s.received_at, s.sensor_xyz_milli[0], s.sensor_xyz_milli[1], s.sensor_xyz_milli[2], s.ssc_status);
+                if (timing) {
+                    putchar(',');
+                    if (snapshot.flags & ANNIBALE_MOTION_HAS_SSC_TICKS) {
+                        printf("%" PRIu64, snapshot.ssc_ticks);
+                    }
+                }
+                putchar('\n');
                 previous = s;
                 seen++;
             }

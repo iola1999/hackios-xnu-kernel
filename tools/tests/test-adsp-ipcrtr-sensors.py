@@ -50,6 +50,8 @@ __SENSORS_H__
 _Static_assert(sizeof(struct annibale_sensor_sample) == 32, "original ALS/prox sample ABI");
 _Static_assert(sizeof(struct annibale_sensors_state) == 64, "original state ABI");
 _Static_assert(sizeof(struct annibale_accel_snapshot_v1) == 32, "accelerometer snapshot ABI");
+_Static_assert(sizeof(struct annibale_motion_snapshot_v2) == 48, "timed snapshot ABI");
+_Static_assert(ANNIBALE_SENSORS_GET_ACCEL_V2 != ANNIBALE_SENSORS_GET_ACCEL_V1, "distinct ioctl");
 static struct annibale_sensors_state sensor_state;
 
 /* ---- annibale_qrtr mock for annibale_sensors_ssc.inc ---- */
@@ -483,7 +485,7 @@ int main(void) {
     }
     {
         struct annibale_accel_snapshot_v1 before = {0}, after = {0};
-        assert(ssc_motion_snapshot(&ssc_accel, &before) == EAGAIN);
+        assert(ssc_motion_snapshot(&ssc_accel, &before, false) == EAGAIN);
         uint32_t vals[3] = { 0u, 0xc11ce80au, 0x3f000000u };
         struct pb_writer ew = { ep, sizeof(ep), 0, false };
         pb_put_len_delim(&ew, 1u, vals, sizeof(vals));
@@ -503,14 +505,18 @@ int main(void) {
         assert(before.sequence == 0);
         mock_euid = 0;
         assert(accel_ioctl(ANNIBALE_SENSORS_GET_ACCEL_V1, &before) == 0);
+        struct annibale_motion_snapshot_v2 timed_acc;
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_ACCEL_V2, &timed_acc) == 0);
+        assert(!memcmp(&timed_acc.sample, &before, sizeof(before)) &&
+               timed_acc.flags == ANNIBALE_MOTION_HAS_SSC_TICKS && timed_acc.ssc_ticks == 999999);
         assert(before.sequence == 1 && before.received_at == mach_absolute_time() && before.ssc_status == 3);
         const uint32_t nan_xyz[3] = { 0x7fc00000u, 0u, 0u };
         const uint32_t inf_xyz[3] = { 0u, 0xff800000u, 0u };
-        ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, nan_xyz, 3u, 1u);
-        ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, inf_xyz, 3u, 1u);
+        ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, nan_xyz, 3u, 1u, NULL);
+        ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, inf_xyz, 3u, 1u, NULL);
         assert(ssc_accel.sample.sequence == 1);
         assert(before.sensor_xyz_milli[0] == 0 && before.sensor_xyz_milli[1] == -9806 && before.sensor_xyz_milli[2] == 500);
-        assert(ssc_motion_snapshot(&ssc_accel, &after) == 0 && memcmp(&before, &after, sizeof(before)) == 0);
+        assert(ssc_motion_snapshot(&ssc_accel, &after, false) == 0 && memcmp(&before, &after, sizeof(before)) == 0);
     }
     {
         ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 19u);
@@ -525,19 +531,19 @@ int main(void) {
         assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
         assert(env.als_received_at == clock_ticks && env.prox_received_at == 0 && env.sample.als_lux == 220);
         struct annibale_accel_snapshot_v1 snap = {0};
-        assert(ssc_motion_snapshot(&ssc_accel, &snap) == EAGAIN && snap.sequence == 0);
+        assert(ssc_motion_snapshot(&ssc_accel, &snap, false) == EAGAIN && snap.sequence == 0);
         ssc_qrtr_server(NULL, true, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 18u);
         uint32_t tx_before = g_qrtr_tx_count;
         sensors_ssc_tick();
         assert(g_qrtr_tx_count == tx_before + 4u);
         struct ssc_suid accel = { .low = acc_lo, .high = acc_hi, .valid = true };
         uint32_t xyz[3] = { 0x3f000000u, 0u, 0xc11ce80au };
-        ssc_handle_motion_sample(&ssc_accel, &accel, xyz, 3u, 3u);
-        assert(ssc_motion_snapshot(&ssc_accel, &snap) == EAGAIN && ssc_accel.sample.sequence == 1);
+        ssc_handle_motion_sample(&ssc_accel, &accel, xyz, 3u, 3u, NULL);
+        assert(ssc_motion_snapshot(&ssc_accel, &snap, false) == EAGAIN && ssc_accel.sample.sequence == 1);
         ssc_accel.suid = accel;
-        assert(ssc_motion_snapshot(&ssc_accel, &snap) == EAGAIN);
-        ssc_handle_motion_sample(&ssc_accel, &accel, xyz, 3u, 3u);
-        assert(ssc_motion_snapshot(&ssc_accel, &snap) == 0 && snap.sequence == 2);
+        assert(ssc_motion_snapshot(&ssc_accel, &snap, false) == EAGAIN);
+        ssc_handle_motion_sample(&ssc_accel, &accel, xyz, 3u, 3u, NULL);
+        assert(ssc_motion_snapshot(&ssc_accel, &snap, false) == 0 && snap.sequence == 2);
         assert(snap.sensor_xyz_milli[0] == 500 && snap.sensor_xyz_milli[2] == -9806);
     }
 
@@ -614,7 +620,41 @@ int main(void) {
         assert(snap.sequence == 1 && snap.received_at == mach_absolute_time() && snap.ssc_status == 3);
         assert(snap.sensor_xyz_milli[0] == 500 && snap.sensor_xyz_milli[1] == -1000 && snap.sensor_xyz_milli[2] == 0);
         assert(ssc_accel.sample.sequence == 2);
+        struct annibale_motion_snapshot_v2 timed;
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_GYRO_V2, &timed) == 0);
+        assert(!memcmp(&snap, &timed.sample, sizeof(snap)) && timed.ssc_ticks == 999999 &&
+               timed.flags == ANNIBALE_MOTION_HAS_SSC_TICKS);
+        uint32_t seq = snap.sequence;
+        uint8_t timed_event[128];
+        struct pb_writer outer = {pb, sizeof(pb), len, false};
+        struct pb_writer inner = {timed_event, sizeof(timed_event), 0, false};
+        pb_put_fixed32(&inner, 1, SNS_STD_SENSOR_MSGID_EVENT);
+        pb_put_len_delim(&inner, 3, ep, ew.pos);
+        size_t without_time = inner.pos;
+        pb_put_fixed64(&inner, 2, 0);
+        pb_put_len_delim(&outer, 2, timed_event, inner.pos);
+        assert(!inner.overflow && !outer.overflow);
+        qlen = build_qmi_ind(qmi, pb, outer.pos);
+        ssc_qrtr_rx(NULL, 5, 19, qmi, qlen);
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_GYRO_V2, &timed) == 0);
+        assert(timed.sample.sequence == seq + 2 && timed.ssc_ticks == 0 &&
+               timed.flags == ANNIBALE_MOTION_HAS_SSC_TICKS);
+        outer.pos = len;
+        pb_put_len_delim(&outer, 2, timed_event, without_time);
+        qlen = build_qmi_ind(qmi, pb, outer.pos);
+        ssc_qrtr_rx(NULL, 5, 19, qmi, qlen);
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_GYRO_V2, &timed) == 0);
+        assert(timed.sample.sequence == seq + 4 && timed.ssc_ticks == 0 && timed.flags == 0);
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_GYRO_V1, &snap) == 0 &&
+               !memcmp(&snap, &timed.sample, sizeof(snap)));
+        mock_euid = 501;
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_GYRO_V2, &timed) == EPERM);
+        mock_euid = 0;
+        gyro_diag_enabled = 0;
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_GYRO_V2, &timed) == ENOTTY);
+        gyro_diag_enabled = 1;
         ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1, 0, 5, 19);
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_GYRO_V2, &timed) == EAGAIN);
         assert(accel_ioctl(ANNIBALE_SENSORS_GET_GYRO_V1, &snap) == EAGAIN);
     }
 

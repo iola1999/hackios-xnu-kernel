@@ -83,6 +83,16 @@ struct annibale_environment_snapshot_v1 {
 };
 #define ANNIBALE_SENSORS_GET_ENVIRONMENT_V1 _IOR('S', 6, struct annibale_environment_snapshot_v1)
 
+/* Each timestamp belongs to this sample. The SSC clock has not been aligned to Mach time. */
+struct annibale_motion_snapshot_v2 {
+	annibale_motion_snapshot_v1 sample;
+	uint64_t ssc_ticks;
+	uint64_t flags;
+};
+#define ANNIBALE_MOTION_HAS_SSC_TICKS  (1ULL << 0)
+#define ANNIBALE_SENSORS_GET_ACCEL_V2  _IOR('S', 4, struct annibale_motion_snapshot_v2)
+#define ANNIBALE_SENSORS_GET_GYRO_V2   _IOR('S', 5, struct annibale_motion_snapshot_v2)
+
 #ifdef KERNEL
 void annibale_sensors_init(void);
 void annibale_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_raw,

@@ -64,6 +64,8 @@ static uint32_t ssc_cfg_logs;
 static struct ssc_motion_stream {
 	struct ssc_suid suid;
 	annibale_motion_snapshot_v1 sample;
+	uint64_t ssc_ticks;
+	bool has_ssc_ticks;
 } ssc_accel, ssc_gyro;
 
 enum ssc_sensor_id {
@@ -82,14 +84,21 @@ static const struct {
 };
 
 static int
-ssc_motion_snapshot(const struct ssc_motion_stream *stream, annibale_motion_snapshot_v1 *out)
+ssc_motion_snapshot(const struct ssc_motion_stream *stream, void *data, bool timed)
 {
 	lck_mtx_lock(&sensors_lck);
 	if (!ssc_srv_up || !stream->suid.valid || !stream->sample.received_at) {
 		lck_mtx_unlock(&sensors_lck);
 		return EAGAIN;
 	}
-	*out = stream->sample;
+	if (timed) {
+		struct annibale_motion_snapshot_v2 *out = data;
+		out->sample = stream->sample;
+		out->ssc_ticks = stream->ssc_ticks;
+		out->flags = stream->has_ssc_ticks ? ANNIBALE_MOTION_HAS_SSC_TICKS : 0;
+	} else {
+		*(annibale_motion_snapshot_v1 *)data = stream->sample;
+	}
 	lck_mtx_unlock(&sensors_lck);
 	return 0;
 }
@@ -506,7 +515,8 @@ ssc_handle_physical_config(const struct ssc_suid *uid, const uint8_t *buf, size_
 
 /* QSH sns_std_sensor_event axes are m/s² for accel and rad/s for gyro. */
 static void
-ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid *uid, const uint32_t *f32, uint32_t n, uint64_t status)
+ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid *uid, const uint32_t *f32,
+    uint32_t n, uint64_t status, const uint64_t *ssc_ticks)
 {
 	if (n < 3u) {
 		return;
@@ -522,6 +532,8 @@ ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid
 	for (uint32_t i = 0; i < 3u; i++) {
 		stream->sample.sensor_xyz_milli[i] = ssc_f32_bits_to_milli(f32[i]);
 	}
+	stream->ssc_ticks = ssc_ticks ? *ssc_ticks : 0;
+	stream->has_ssc_ticks = ssc_ticks != NULL;
 	stream->sample.received_at = mach_absolute_time();
 	stream->sample.ssc_status = status;
 	uint32_t count = ++stream->sample.sequence;
@@ -536,7 +548,7 @@ ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid
 }
 
 static void
-ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size_t len)
+ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size_t len, const uint64_t *ssc_ticks)
 {
 	struct pb_reader r = { buf, len, 0 };
 	uint32_t f32[4] = { 0 };
@@ -570,9 +582,9 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 		return;
 	}
 	if (ssc_suid_is(uid, &ssc_accel.suid)) {
-		ssc_handle_motion_sample(&ssc_accel, uid, f32, n, status);
+		ssc_handle_motion_sample(&ssc_accel, uid, f32, n, status, ssc_ticks);
 	} else if (ssc_suid_is(uid, &ssc_gyro.suid)) {
-		ssc_handle_motion_sample(&ssc_gyro, uid, f32, n, status);
+		ssc_handle_motion_sample(&ssc_gyro, uid, f32, n, status, ssc_ticks);
 	} else if (ssc_suid_is(uid, &ssc_als_suid)) {
 		uint32_t lux = ssc_f32_bits_to_u32(f32[0], 100000u);
 		uint32_t raw = n >= 2u ? ssc_f32_bits_to_u32(f32[1], 1000000u) : lux * 4u;
@@ -655,6 +667,8 @@ ssc_decode_event_msg(const uint8_t *pb, size_t pb_len)
 			if (!pb_get_varint(&r, &flen) || flen > r.len - r.pos) break;
 			struct pb_reader er = { r.buf + r.pos, (size_t)flen, 0 };
 			uint32_t msg_id = 0;
+			uint64_t ssc_ticks = 0;
+			bool has_ssc_ticks = false;
 			const uint8_t *epayload = NULL;
 			size_t epayload_len = 0;
 			while (er.pos < er.len) {
@@ -666,6 +680,11 @@ ssc_decode_event_msg(const uint8_t *pb, size_t pb_len)
 				} else if (ef == 1u && ew == 0u) {
 					if (!pb_get_varint(&er, &ev)) break;
 					msg_id = (uint32_t)ev;
+				} else if (ef == 2u && ew == 1u) {
+					has_ssc_ticks = pb_get_fixed64(&er, &ssc_ticks);
+					if (!has_ssc_ticks) {
+						break;
+					}
 				} else if (ef == 3u && ew == 2u) {
 					if (!pb_get_varint(&er, &ev) || ev > er.len - er.pos) break;
 					epayload = er.buf + er.pos;
@@ -682,7 +701,7 @@ ssc_decode_event_msg(const uint8_t *pb, size_t pb_len)
 				} else if (msg_id == SNS_STD_SENSOR_MSGID_PHYS_CFG) {
 					ssc_handle_physical_config(&uid, epayload, epayload_len);
 				} else if (msg_id == SNS_STD_SENSOR_MSGID_EVENT) {
-					ssc_handle_std_sensor_event(&uid, epayload, epayload_len);
+					ssc_handle_std_sensor_event(&uid, epayload, epayload_len, has_ssc_ticks ? &ssc_ticks : NULL);
 				} else if (msg_id == SNS_PROXIMITY_MSGID_EVENT) {
 					ssc_handle_prox_event(&uid, epayload, epayload_len);
 				} else if (ssc_rx_diag_logs < 16u) {
