@@ -348,9 +348,10 @@ stop_uart_commands(void)
 	return true;
 }
 
-/* geni_se_config_packing(8 bits, 4 per word, LSB first): FIFO words carry the bytes in order */
+/* geni_se_config_packing vectors for 8-bit characters, LSB first. At 3 Mbaud the
+ * last 1-3 bytes can stay in a four-character RX word until another event arrives. */
 static void
-packing(void)
+packing(uint32_t baud)
 {
 	uint32_t cfg[4];
 
@@ -360,8 +361,8 @@ packing(void)
 	cfg[3] |= 1;
 	wr(se + SE_GENI_TX_PACK0, cfg[0] | cfg[1] << 10);
 	wr(se + SE_GENI_TX_PACK1, cfg[2] | cfg[3] << 10);
-	wr(se + SE_GENI_RX_PACK0, cfg[0] | cfg[1] << 10);
-	wr(se + SE_GENI_RX_PACK1, cfg[2] | cfg[3] << 10);
+	wr(se + SE_GENI_RX_PACK0, baud == BT_BAUD_HIGH ? cfg[0] | 1u : cfg[0] | cfg[1] << 10);
+	wr(se + SE_GENI_RX_PACK1, baud == BT_BAUD_HIGH ? 0 : cfg[2] | cfg[3] << 10);
 	wr(se + SE_GENI_BYTE_GRAN, 0);
 }
 
@@ -388,7 +389,7 @@ annibale_bt_uart_config(uint32_t oversampling)
 	wr(se + SE_GENI_S_IRQ_EN, 0);
 	wr(se + SE_GENI_M_IRQ_EN, 0);
 	wr(se + SE_GENI_DMA_MODE, rd(se + SE_GENI_DMA_MODE) & ~1u);
-	packing();
+	packing(BT_BAUD);
 	wr(se + SE_GENI_RX_WATERMARK, 2);
 	wr(se + SE_GENI_RX_RFR_WM, rx_depth - 2);
 	/* set_termios: 8N1, the chip's CTS honoured, RFR automatic, stale after 16 characters' time */
@@ -479,6 +480,7 @@ annibale_bt_uart_set_baud(uint32_t baud)
 	uint32_t rx_depth = rd(se + SE_HW_PARAM_1) >> 16 & 0x3f;
 	rx_depth = rx_depth ? rx_depth : 16;
 
+	packing(baud);
 	wr(se + SE_GENI_CLK_SEL, select);
 	wr(se + SE_GENI_M_CLK_CFG, divider << 4 | 1);
 	wr(se + SE_GENI_S_CLK_CFG, divider << 4 | 1);
@@ -543,9 +545,9 @@ annibale_bt_uart_poll(void)
 
 	/* words left in the FIFO when the buffer is full hold RFR, so the chip waits rather than loses bytes */
 	for (uint32_t i = 0; i < words; i++) {
-		uint32_t bytes = 4;
+		uint32_t bytes = current_baud == BT_BAUD_HIGH ? 1 : 4;
 
-		if (i + 1 == words && (status & (1u << 31))) {
+		if (bytes == 4 && i + 1 == words && (status & (1u << 31))) {
 			bytes = status >> 28 & 7;
 			bytes = bytes ? bytes : 4;
 		}

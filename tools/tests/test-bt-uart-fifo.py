@@ -76,6 +76,10 @@ static void wr(uintptr_t addr, uint32_t value) {
         reg[off / 4] = value;
         clock_writes++;
     }
+    if (off == SE_GENI_RX_PACK0 || off == SE_GENI_RX_PACK1 || off == SE_GENI_TX_PACK0 || off == SE_GENI_TX_PACK1) {
+        assert(!(reg[SE_GENI_STATUS / 4] & (GENI_M_ACTIVE | GENI_S_ACTIVE)));
+        reg[off / 4] = value;
+    }
     if (off == SE_GSI_EVENT_EN || off == SE_GENI_FORCE_DEFAULT) {
         config_writes++;
     }
@@ -160,6 +164,17 @@ static void check_baud(uint32_t baud, bool dfs, enum baud_case status, unsigned 
         uint32_t clock = ((hz / (baud * oversampling)) << 4) | 1u;
         assert(reg[SE_GENI_M_CLK_CFG / 4] == clock && reg[SE_GENI_S_CLK_CFG / 4] == clock);
         assert(reg[SE_GENI_CLK_SEL / 4] == se_clock_select);
+        assert((reg[SE_GENI_TX_PACK1 / 4] >> 10) & 1u);
+        if (baud == BT_BAUD_HIGH) {
+            assert(reg[SE_GENI_RX_PACK0 / 4] == 15 && reg[SE_GENI_RX_PACK1 / 4] == 0);
+            fifo_word = 0x44332211;
+            reg[SE_GENI_RX_FIFO_STATUS / 4] = 7;
+            assert(annibale_bt_uart_poll() == 7 && pops == 7 && rx_len == 9);
+            for (unsigned i = 2; i < 9; i++) assert(rx_buf[i] == 0x11);
+        } else {
+            assert(reg[SE_GENI_RX_PACK0 / 4] == reg[SE_GENI_TX_PACK0 / 4]);
+            assert(reg[SE_GENI_RX_PACK1 / 4] == reg[SE_GENI_TX_PACK1 / 4]);
+        }
     }
 }
 
