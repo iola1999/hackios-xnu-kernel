@@ -109,6 +109,32 @@ static bool front_online, back_online;
 static bool front_reg16, back_reg16;
 static bool hw_refused;         /* SE clock activity seen: another master may own the buses */
 
+enum environment_channel {
+	ENV_ALS = 1,
+	ENV_PROX = 2
+};
+
+static uint64_t als_received_at, prox_received_at;
+static unsigned ssc_channels;
+
+/* Call under sensors_lck after a producer supplies a sample for the named channels. */
+static void
+record_environment_locked(unsigned channels, bool from_ssc)
+{
+	uint64_t now = mach_absolute_time();
+	if (channels & ENV_ALS) {
+		als_received_at = now;
+	}
+	if (channels & ENV_PROX) {
+		prox_received_at = now;
+	}
+	if (from_ssc) {
+		ssc_channels |= channels;
+	} else {
+		ssc_channels &= ~channels;
+	}
+}
+
 static struct annibale_sensors_state sensor_state = {
 	.sample = {
 		.timestamp = 0,
@@ -331,6 +357,7 @@ poll_hardware_sensors(void)
 		sensor_state.sample.ir_raw = ir;
 		sensor_state.sample.als_lux = lux;
 		update_proximity_from_raw_locked(ps, ANNIBALE_SENSOR_SRC_HW_I2C | ANNIBALE_SENSOR_SRC_FRONT_OK);
+		record_environment_locked(ENV_ALS | ENV_PROX, false);
 		lck_mtx_unlock(&sensors_lck);
 	}
 	if (back_online && sns_read_regs(SNS_BACK_SDA_GPIO, SNS_BACK_SCL_GPIO,
@@ -361,6 +388,7 @@ annibale_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_raw,
 		sensor_state.sample.source_flags |= source_flags;
 		sensor_state.sample.timestamp = mach_absolute_time();
 	}
+	record_environment_locked(ENV_ALS | ENV_PROX, (source_flags & ANNIBALE_SENSOR_SRC_ADSP_SSC) != 0);
 	lck_mtx_unlock(&sensors_lck);
 }
 
@@ -387,6 +415,7 @@ sysctl_als_lux(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 	sensor_state.sample.clear_raw = (uint32_t)value * 4;
 	sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_INJECTED;
 	sensor_state.sample.timestamp = mach_absolute_time();
+	record_environment_locked(ENV_ALS, false);
 	lck_mtx_unlock(&sensors_lck);
 	say("sensors: sysctl kern.annibale.als_lux set to %d lux\n", value);
 	return 0;
@@ -411,6 +440,7 @@ sysctl_prox_near(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused
 	sensor_state.sample.prox_raw = value ? (sensor_state.prox_near_thresh + 200) : sensor_state.prox_crosstalk;
 	/* INJECTED stays clear: it covers ALS data only (annibale_sensors.h). */
 	sensor_state.sample.timestamp = mach_absolute_time();
+	record_environment_locked(ENV_PROX, false);
 	lck_mtx_unlock(&sensors_lck);
 	say("sensors: sysctl kern.annibale.prox_near set to %d\n", value ? 1 : 0);
 	return 0;
@@ -491,6 +521,7 @@ sensors_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			sensor_state.sample.timestamp = mach_absolute_time();
 		}
 		sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_INJECTED;
+		record_environment_locked(ENV_ALS | ENV_PROX, false);
 		lck_mtx_unlock(&sensors_lck);
 		return 0;
 	}
@@ -505,13 +536,16 @@ sensors_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		sensor_state.sample.prox_near = 1;
 		sensor_state.sample.prox_distance_mm = 0;
 		sensor_state.sample.prox_raw = sensor_state.prox_near_thresh + 200;
+		record_environment_locked(ENV_PROX, false);
 	} else if (strncmp(buf, "far", 3) == 0) {
 		sensor_state.sample.prox_near = 0;
 		sensor_state.sample.prox_distance_mm = 50;
 		sensor_state.sample.prox_raw = sensor_state.prox_crosstalk;
+		record_environment_locked(ENV_PROX, false);
 	} else if (strncmp(buf, "prox", 4) == 0) {
 		uint32_t v = 0;
 		if (parse_uint(buf + 4, &v)) {
+			record_environment_locked(ENV_PROX, false);
 			if (v <= 1) {
 				sensor_state.sample.prox_near = (uint8_t)v;
 				sensor_state.sample.prox_distance_mm = v ? 0 : 50;
@@ -523,6 +557,7 @@ sensors_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	} else if (strncmp(buf, "raw", 3) == 0) {
 		uint32_t v = 0;
 		if (parse_uint(buf + 3, &v)) {
+			record_environment_locked(ENV_PROX, false);
 			update_proximity_from_raw_locked(v, 0);
 		}
 	} else if (strncmp(buf, "lux", 3) == 0) {
@@ -531,6 +566,7 @@ sensors_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			sensor_state.sample.als_lux = v;
 			sensor_state.sample.clear_raw = v * 4;
 			sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_INJECTED;
+			record_environment_locked(ENV_ALS, false);
 		}
 	} else {
 		uint32_t v = 0;
@@ -538,6 +574,7 @@ sensors_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			sensor_state.sample.als_lux = v;
 			sensor_state.sample.clear_raw = v * 4;
 			sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_INJECTED;
+			record_environment_locked(ENV_ALS, false);
 		}
 	}
 	/* INJECTED is asserted inside the lux-carrying branches only (annibale_sensors.h):
@@ -559,6 +596,15 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 		if (gyro_diag_enabled != 1) return ENOTTY;
 		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
 		return ssc_motion_snapshot(&ssc_gyro, (annibale_motion_snapshot_v1 *)data);
+	case ANNIBALE_SENSORS_GET_ENVIRONMENT_V1: {
+		struct annibale_environment_snapshot_v1 *out = (struct annibale_environment_snapshot_v1 *)data;
+		lck_mtx_lock(&sensors_lck);
+		out->sample = sensor_state.sample;
+		out->als_received_at = als_received_at;
+		out->prox_received_at = prox_received_at;
+		lck_mtx_unlock(&sensors_lck);
+		return 0;
+	}
 	case ANNIBALE_SENSORS_GET_STATE:
 		lck_mtx_lock(&sensors_lck);
 		if (sensor_state.sample.timestamp == 0) {
@@ -574,6 +620,7 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 			sensor_state.sample.timestamp = mach_absolute_time();
 		}
 		sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_INJECTED;
+		record_environment_locked(ENV_ALS | ENV_PROX, false);
 		lck_mtx_unlock(&sensors_lck);
 		return 0;
 	case ANNIBALE_SENSORS_CALIBRATE: {
@@ -702,17 +749,21 @@ annibale_sensors_init(void)
 	}
 	initialized = true;
 
+	lck_mtx_lock(&sensors_lck);
 	if (PE_parse_boot_argn("als_lux", &boot_lux, sizeof(boot_lux)) && boot_lux <= 100000) {
 		sensor_state.sample.als_lux = boot_lux;
 		sensor_state.sample.clear_raw = boot_lux * 4;
 		sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_INJECTED;
+		record_environment_locked(ENV_ALS, false);
 	}
 	if (PE_parse_boot_argn("prox_near", &boot_prox, sizeof(boot_prox))) {
 		sensor_state.sample.prox_near = boot_prox ? 1 : 0;
 		sensor_state.sample.prox_distance_mm = boot_prox ? 0 : 50;
 		sensor_state.sample.prox_raw = boot_prox ? (ANNIBALE_GLS6151_PROX_NEAR + 200) : ANNIBALE_GLS6151_PROX_OFFSET;
+		record_environment_locked(ENV_PROX, false);
 		/* INJECTED stays clear: it covers ALS data only (annibale_sensors.h). */
 	}
+	lck_mtx_unlock(&sensors_lck);
 	PE_parse_boot_argn("sensors_gyro_diag", &gyro_diag_enabled, sizeof(gyro_diag_enabled));
 	PE_parse_boot_argn("sensors_accel_diag", &accel_diag_enabled, sizeof(accel_diag_enabled));
 	PE_parse_boot_argn("sensors_hw_i2c", &hw_i2c_mode, sizeof(hw_i2c_mode));

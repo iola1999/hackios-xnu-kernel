@@ -37,7 +37,8 @@ HARNESS = r"""
 
 static void *kalloc_data(size_t n, int flags) { (void)flags; return malloc(n); }
 static void kfree_data(void *p, size_t n) { (void)n; free(p); }
-static uint64_t mach_absolute_time(void) { return 12345678ULL; }
+static uint64_t clock_ticks = 12345678ULL;
+static uint64_t mach_absolute_time(void) { return clock_ticks; }
 
 typedef int lck_mtx_t;
 static lck_mtx_t sensors_lck;
@@ -157,6 +158,37 @@ void annibale_qrtr_input(const void *data, uint32_t length) { (void)data; (void)
 __INTENTS_INC__
 __IPCRTR_INC__
 __SCAN_FORBIDDEN__
+__ENV_CHANNELS__
+static uintptr_t tlmm_base;
+static int hw_i2c_mode;
+static bool hw_refused, front_online, back_online;
+static bool front_ok, back_ok;
+#define TLMM_GPIO_IN_OUT(pin) (pin)
+#define rd(addr) ((void)(addr), 1u)
+#define sns_bring_up(...) false
+#define sns_read_regs(sda, scl, addr, reg16, reg, raw, len) env_read_regs(addr, raw, len)
+static bool env_read_regs(unsigned addr, uint8_t *raw, size_t len) {
+    memset(raw, 0, len);
+    if (addr == ANNIBALE_GLS6151_I2C_ADDR) {
+        assert(len == 6);
+        raw[0] = 7;
+        raw[2] = 64;
+        return front_ok;
+    }
+    assert(addr == ANNIBALE_STK6A2X_I2C_ADDR && len == 2);
+    raw[1] = 100;
+    return back_ok;
+}
+__ENV_POLL__
+struct sysctl_oid;
+struct sysctl_req { int *newptr; };
+static int sysctl_io_number(struct sysctl_req *req, int old, size_t size, int *out, void *changed) {
+    (void)changed;
+    assert(size == sizeof(int));
+    *out = req->newptr ? *req->newptr : old;
+    return 0;
+}
+__SYSCTL_ALS__
 static uint32_t gyro_diag_enabled;
 __SSC_INC__
 
@@ -271,6 +303,15 @@ int main(void) {
     assert(ssc_f32_bits_to_u32(0x7f800000u, 100000u) == 100000u); /* +Inf */
     assert(ssc_f32_bits_to_u32(0x7fc00000u, 100000u) == 0u);      /* NaN */
 
+    _Static_assert(sizeof(struct annibale_environment_snapshot_v1) == 48, "environment snapshot ABI");
+    struct annibale_environment_snapshot_v1 env = {0};
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
+    assert(env.als_received_at == 0 && env.prox_received_at == 0);
+    struct annibale_sensors_state cal = { .prox_near_thresh = 1041 };
+    assert(accel_ioctl(ANNIBALE_SENSORS_CALIBRATE, &cal) == 0);
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
+    assert(env.als_received_at == 0 && env.prox_received_at == 0);
+
     /* 6. QMI SNS_CLIENT discovery -> deferred send in sensors_ssc_tick() (zero send inside QRTR callbacks) */
     sensors_ssc_init();
     assert(g_qrtr_lookup_svc == QMI_SVC_SNS_CLIENT && g_qrtr_fresh_calls == 1u && g_qrtr_tx_count == 0u);
@@ -324,11 +365,15 @@ int main(void) {
         assert((sensor_state.sample.source_flags & ANNIBALE_SENSOR_SRC_ADSP_SSC) != 0);
     }
 
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
+    assert(env.als_received_at == clock_ticks && env.prox_received_at == 0);
+    uint64_t als_time = clock_ticks++;
     /* Deliver proximity SNS_PROXIMITY_EVENT (NEAR=1, raw_adc=1200 -> FAR=0) */
     {
         struct pb_writer ew = { ep, sizeof(ep), 0, false };
         pb_put_tag(&ew, 1u, 0u); pb_put_varint(&ew, 1u);
         pb_put_tag(&ew, 2u, 0u); pb_put_varint(&ew, 1200u);
+        pb_put_tag(&ew, 3u, 0u); pb_put_varint(&ew, 3u);
         size_t plen = build_event_msg(pb, sizeof(pb), prox_lo, prox_hi, SNS_PROXIMITY_MSGID_EVENT, ep, ew.pos);
         size_t qlen = build_qmi_ind(qmi, pb, plen);
         uint32_t previous_raw = sensor_state.sample.prox_raw;
@@ -343,14 +388,49 @@ int main(void) {
         ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
         assert(sensor_state.sample.prox_near == 1u && sensor_state.sample.prox_distance_mm == 0u && sensor_state.sample.prox_raw == 1200u);
 
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
+        assert(env.als_received_at == als_time && env.prox_received_at == clock_ticks);
+        uint64_t near_time = clock_ticks++;
         struct pb_writer ew2 = { ep, sizeof(ep), 0, false };
         pb_put_tag(&ew2, 1u, 0u); pb_put_varint(&ew2, 0u);
+        pb_put_tag(&ew2, 3u, 0u); pb_put_varint(&ew2, 3u);
         plen = build_event_msg(pb, sizeof(pb), prox_lo, prox_hi, SNS_PROXIMITY_MSGID_EVENT, ep, ew2.pos);
         qlen = build_qmi_ind(qmi, pb, plen);
         ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
-        assert(sensor_state.sample.prox_near == 0u && sensor_state.sample.prox_distance_mm == 50u);
+        assert(sensor_state.sample.prox_near == 1u && sensor_state.sample.prox_raw == 1200u);
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
+        assert(env.prox_received_at == near_time);
+        pb_put_tag(&ew2, 2u, 0u); pb_put_varint(&ew2, 0u);
+        plen = build_event_msg(pb, sizeof(pb), prox_lo, prox_hi, SNS_PROXIMITY_MSGID_EVENT, ep, ew2.pos);
+        qlen = build_qmi_ind(qmi, pb, plen);
+        ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
+        assert(sensor_state.sample.prox_near == 0u && sensor_state.sample.prox_distance_mm == 50u && sensor_state.sample.prox_raw == 0u);
     }
 
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
+    assert(env.als_received_at == als_time && env.prox_received_at == clock_ticks && env.sample.prox_raw == 0);
+    /* A missing type/status or an unknown near/far value does not advance the snapshot. */
+    {
+        uint64_t previous = prox_received_at;
+        clock_ticks++;
+        for (unsigned variant = 0; variant < 3; variant++) {
+            struct pb_writer ew = { ep, sizeof(ep), 0, false };
+            if (variant != 0) {
+                pb_put_tag(&ew, 1, 0);
+                pb_put_varint(&ew, variant == 2 ? 2u : 1u);
+            }
+            pb_put_tag(&ew, 2, 0);
+            pb_put_varint(&ew, 470);
+            if (variant != 1) {
+                pb_put_tag(&ew, 3, 0);
+                pb_put_varint(&ew, 3);
+            }
+            size_t len = build_event_msg(pb, sizeof(pb), prox_lo, prox_hi, SNS_PROXIMITY_MSGID_EVENT, ep, ew.pos);
+            size_t qlen = build_qmi_ind(qmi, pb, len);
+            ssc_qrtr_rx(NULL, 5, 18, qmi, qlen);
+            assert(prox_received_at == previous && sensor_state.sample.prox_raw == 0);
+        }
+    }
     /* Verify QMI_SNS_CLIENT_REPORT_IND is 0x0021 and client_proc_type=1 (APSS) */
     assert(QMI_SNS_CLIENT_REPORT_IND == 0x0021u && QMI_SNS_CLIENT_JUMBO_IND == 0x0022u);
     assert(g_qrtr_tx_lens[0] >= 12u);
@@ -435,9 +515,15 @@ int main(void) {
     {
         ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 19u);
         assert(ssc_srv_up && ssc_als_suid.valid && ssc_prox_suid.valid && ssc_accel.suid.valid);
+        clock_ticks++;
+        int injected_lux = 220;
+        struct sysctl_req request = { .newptr = &injected_lux };
+        assert(sysctl_als_lux(NULL, NULL, 0, &request) == 0);
         /* SSC restart: SUIDs are dropped, the next arrival looks everything up again. */
         ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 18u);
         assert(!ssc_als_suid.valid && !ssc_prox_suid.valid && !ssc_accel.suid.valid);
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
+        assert(env.als_received_at == clock_ticks && env.prox_received_at == 0 && env.sample.als_lux == 220);
         struct annibale_accel_snapshot_v1 snap = {0};
         assert(ssc_motion_snapshot(&ssc_accel, &snap) == EAGAIN && snap.sequence == 0);
         ssc_qrtr_server(NULL, true, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 18u);
@@ -557,6 +643,28 @@ int main(void) {
     sensors_ssc_tick();
     assert(send_attempts == attempts_after_error);
 
+    /* Polling with no front sample must not publish the last SSC or calibration values. */
+    uint64_t prev_als = als_received_at, prev_prox = prox_received_at;
+    hw_i2c_mode = 1;
+    sensor_state.als_scale_milli = 1000;
+    front_online = back_online = true;
+    back_ok = true;
+    clock_ticks++;
+    poll_hardware_sensors();
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
+    assert(sensor_state.back_als_lux > 0 && env.als_received_at == prev_als && env.prox_received_at == prev_prox);
+    front_ok = true;
+    poll_hardware_sensors();
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
+    assert(env.als_received_at == clock_ticks && env.prox_received_at == clock_ticks);
+    assert(env.sample.als_lux == 16 && env.sample.prox_raw == 7);
+
+    struct annibale_sensor_sample injected = {.timestamp = 42, .als_lux = 40};
+    clock_ticks++;
+    assert(accel_ioctl(ANNIBALE_SENSORS_SET_STATE, &injected) == 0);
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
+    assert(env.als_received_at == clock_ticks && env.prox_received_at == clock_ticks);
+    assert(env.sample.timestamp == 42 && env.sample.als_lux == 40);
     /* Truncated / malformed QMI & protobuf fuzzing */
     uint8_t bad[16] = { QMI_HDR_TYPE_IND, 1, 0, 0x21, 0, 9, 0, 0x02, 6, 0, 4, 0, 0xff, 0xff, 0xff, 0xff };
     for (size_t n = 0; n <= sizeof(bad); n++) {
@@ -580,9 +688,10 @@ def main() -> None:
     sensor_abi = SENSORS_H.read_text().replace("#include <sys/ioccom.h>", "#include <sys/ioctl.h>")
     sensor_c = SENSORS_C.read_text()
     begin = sensor_c.index("\tcase ANNIBALE_SENSORS_GET_ACCEL_V1:")
-    end = sensor_c.index("\tcase ANNIBALE_SENSORS_GET_STATE:", begin)
+    end = sensor_c.index("\tdefault:", begin)
+    env_state = sensor_c[sensor_c.index("enum environment_channel {"):sensor_c.index("static struct annibale_sensors_state sensor_state")]
     code = (
-        HARNESS.replace("__SENSORS_H__", sensor_abi).replace("__INTENTS_INC__", INTENTS_INC.read_text())
+        HARNESS.replace("__ENV_CHANNELS__", env_state).replace("__ENV_POLL__", sensor_c[sensor_c.index("static void\nupdate_proximity_from_raw_locked("):sensor_c.index("void\nannibale_sensors_report(")]).replace("__SYSCTL_ALS__", sensor_c[sensor_c.index("static int\nsysctl_als_lux("):sensor_c.index("static int\nsysctl_prox_near(")]).replace("__SENSORS_H__", sensor_abi).replace("__INTENTS_INC__", INTENTS_INC.read_text())
         .replace("__IPCRTR_INC__", IPCRTR_INC.read_text())
         .replace("__SCAN_FORBIDDEN__", extract_scan_forbidden(SCAN_INC.read_text()))
         .replace("__SSC_INC__", ssc_text)

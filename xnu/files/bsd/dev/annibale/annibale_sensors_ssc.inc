@@ -580,6 +580,7 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 		sensor_state.sample.als_lux = lux;
 		sensor_state.sample.clear_raw = raw;
 		sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_ADSP_SSC | ANNIBALE_SENSOR_SRC_FRONT_OK;
+		record_environment_locked(ENV_ALS, true);
 		sensor_state.sample.timestamp = mach_absolute_time();
 		lck_mtx_unlock(&sensors_lck);
 		if (ssc_als_logs < 8u) {
@@ -595,24 +596,26 @@ ssc_handle_prox_event(const struct ssc_suid *uid, const uint8_t *buf, size_t len
 {
 	struct pb_reader r = { buf, len, 0 };
 	uint64_t ptype = 0, raw_adc = 0, status = 0;
-	bool has_type = false;
+	bool has_type = false, has_adc = false, has_status = false;
 
 	while (r.pos < r.len) {
 		uint64_t tag = 0;
-		if (!pb_get_varint(&r, &tag)) break;
+		if (!pb_get_varint(&r, &tag)) return;
 		uint32_t field = (uint32_t)(tag >> 3), wire = (uint32_t)(tag & 7u);
 		if (field == 1u && wire == 0u) {
-			if (!pb_get_varint(&r, &ptype)) break;
+			if (!pb_get_varint(&r, &ptype)) return;
 			has_type = true;
 		} else if (field == 2u && wire == 0u) {
-			if (!pb_get_varint(&r, &raw_adc)) break;
+			if (!pb_get_varint(&r, &raw_adc)) return;
+			has_adc = true;
 		} else if (field == 3u && wire == 0u) {
-			if (!pb_get_varint(&r, &status)) break;
+			if (!pb_get_varint(&r, &status)) return;
+			has_status = true;
 		} else if (!pb_skip_field(&r, wire)) {
-			break;
+			return;
 		}
 	}
-	if (!has_type) {
+	if (!has_type || ptype > 1u || !has_adc || raw_adc > UINT32_MAX || !has_status) {
 		return;
 	}
 	uint8_t near = ptype == 1u ? 1u : 0u;
@@ -623,9 +626,8 @@ ssc_handle_prox_event(const struct ssc_suid *uid, const uint8_t *buf, size_t len
 	}
 	sensor_state.sample.prox_near = near;
 	sensor_state.sample.prox_distance_mm = near ? 0u : 50u;
-	if (raw_adc != 0) {
-		sensor_state.sample.prox_raw = (uint32_t)raw_adc;
-	}
+	sensor_state.sample.prox_raw = (uint32_t)raw_adc;
+	record_environment_locked(ENV_PROX, true);
 	sensor_state.sample.timestamp = mach_absolute_time();
 	lck_mtx_unlock(&sensors_lck);
 	if (ssc_prox_logs < 8u) {
@@ -782,6 +784,9 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 		return;
 	}
 	/* A replacement service owns a new set of SUIDs even if its predecessor has not left yet. */
+	if (ssc_channels & ENV_ALS) als_received_at = 0;
+	if (ssc_channels & ENV_PROX) prox_received_at = 0;
+	ssc_channels = 0;
 	ssc_accel.sample.received_at = ssc_gyro.sample.received_at = 0;
 	ssc_als_suid.valid = ssc_prox_suid.valid = ssc_accel.suid.valid = ssc_gyro.suid.valid = false;
 	ssc_pending_configs = 0;

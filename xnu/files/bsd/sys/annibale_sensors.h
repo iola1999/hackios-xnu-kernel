@@ -75,6 +75,14 @@ struct annibale_accel_snapshot_v1 {
 typedef struct annibale_accel_snapshot_v1 annibale_motion_snapshot_v1;
 #define ANNIBALE_SENSORS_GET_GYRO_V1     _IOR('S', 5, annibale_motion_snapshot_v1)
 
+/* Per-channel AP receive times are zero until that channel has a valid sample. */
+struct annibale_environment_snapshot_v1 {
+	struct annibale_sensor_sample sample;
+	uint64_t als_received_at;
+	uint64_t prox_received_at;
+};
+#define ANNIBALE_SENSORS_GET_ENVIRONMENT_V1 _IOR('S', 6, struct annibale_environment_snapshot_v1)
+
 #ifdef KERNEL
 void annibale_sensors_init(void);
 void annibale_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_raw,
