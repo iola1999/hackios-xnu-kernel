@@ -15,7 +15,8 @@
  * slot->buffer association mirrors the vendor user_data[] so a completion resolves to the buffer
  * posted at that TRE slot regardless of order. Actual packet steering still depends on the IPA
  * endpoint/filter/routing and modem IPA-QMI handshake above this transport; until those land the
- * ring is supplied but idle.
+ * ring is supplied but idle. The shared event-ring poll also dispatches AP transmit
+ * completions to the TX transport (annibale_ipa_tx.inc) via ipa_evt_dispatch.
  */
 
 #define IPA_GSI_RE_XFER         0x2u
@@ -146,8 +147,20 @@ ipa_rx_post_initial(struct ipa_rx_ring *r)
  * re-posted so the pipe stays supplied. Returns the number of buffers delivered. The event-ring
  * recycle doorbell and the channel doorbell are each rung once per round.
  */
+/*
+ * Completion dispatch for the shared event ring. The AP transmit and receive channels bind the
+ * same event ring; a TX completion recycles its transport buffer instead of feeding the parser.
+ * disp may be NULL for a receive-only ring.
+ */
+struct ipa_evt_dispatch {
+	unsigned tx_chid;
+	void (*tx_complete)(void *ctx, uint64_t xfer_ptr);
+	void *tx_ctx;
+};
+
 static unsigned
-ipa_rx_poll(struct ipa_rx_ring *r, int (*feed)(const uint8_t *, size_t))
+ipa_gsi_evt_poll(struct ipa_rx_ring *r, int (*feed)(const uint8_t *, size_t),
+    const struct ipa_evt_dispatch *disp)
 {
 	uint64_t boundary = ipa_gsi_rd(GSI_REG_EV_CNTXT_4(r->evt_id)) |
 	    ((uint64_t)ipa_gsi_rd(GSI_REG_EV_CNTXT_5(r->evt_id)) << 32);
@@ -181,7 +194,16 @@ ipa_rx_poll(struct ipa_rx_ring *r, int (*feed)(const uint8_t *, size_t))
 		}
 		recycled = true;
 
-		if (type == IPA_GSI_COMPL_TYPE_GCI || chid != r->ch_id) {
+		if (type == IPA_GSI_COMPL_TYPE_GCI) {
+			continue;
+		}
+		if (disp != NULL && chid == disp->tx_chid) {
+			if (disp->tx_complete != NULL) {
+				disp->tx_complete(disp->tx_ctx, xfer_ptr);
+			}
+			continue;
+		}
+		if (chid != r->ch_id) {
 			continue;
 		}
 		if (code != IPA_GSI_EVT_SUCCESS && code != IPA_GSI_EVT_EOT && code != IPA_GSI_EVT_EOB) {

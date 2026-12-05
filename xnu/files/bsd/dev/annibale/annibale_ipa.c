@@ -109,8 +109,8 @@ SYSCTL_STRING(_kern_annibale, OID_AUTO, cellular_dns, CTLFLAG_RD | CTLFLAG_LOCKE
 
 /* Defined in annibale_ipa_data.inc, included after the PAS staging at the end of this file. */
 static void ipa_data_bringup(void);
-static unsigned ipa_data_rx_poll(void);
-static void ipa_data_rx_stop(void);
+static unsigned ipa_data_poll(void);
+static void ipa_data_stop(void);
 
 static int
 cellular_rx_poll_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
@@ -121,9 +121,9 @@ cellular_rx_poll_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 
 	if (error == 0 && changed) {
 		if (value != 0) {
-			value = (int)ipa_data_rx_poll();
+			value = (int)ipa_data_poll();
 		} else {
-			ipa_data_rx_stop();
+			ipa_data_stop();
 		}
 	}
 	return error;
@@ -1097,7 +1097,10 @@ annibale_tz_assign_mem(uint64_t region_pa, uint64_t region_sz, uint32_t peer_vmi
 #include "annibale_ipa_mdt.inc"
 #include "annibale_ipa_rx_status.inc"
 #include "annibale_ipa_gsi.inc"
+#include "annibale_ipa_ep.inc"
+#include "annibale_ipa_tx.inc"
 #include "annibale_ipa_dpm.inc"
 #include "annibale_ipa_rx_poll.inc"
+#include "annibale_ipa_smmu.inc"
 #include "annibale_ipa_bringup.inc"
 #include "annibale_ipa_data.inc"

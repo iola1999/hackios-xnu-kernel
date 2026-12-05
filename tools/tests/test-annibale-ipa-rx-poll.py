@@ -140,13 +140,13 @@ static void test_poll_empty(void)
     ipa_rx_post_initial(&ring);
     wr_n = 0;
     set_boundary(EVT_PA);                 /* hardware has produced nothing */
-    assert(ipa_rx_poll(&ring, feed) == 0);
+    assert(ipa_gsi_evt_poll(&ring, feed, NULL) == 0);
     assert(fed == 0 && wr_n == 0);
     /* An out-of-range or misaligned boundary is rejected without consuming. */
     set_boundary(EVT_PA + EVT_LEN);
-    assert(ipa_rx_poll(&ring, feed) == 0);
+    assert(ipa_gsi_evt_poll(&ring, feed, NULL) == 0);
     set_boundary(EVT_PA + 3);
-    assert(ipa_rx_poll(&ring, feed) == 0);
+    assert(ipa_gsi_evt_poll(&ring, feed, NULL) == 0);
 }
 
 static void test_poll_one(void)
@@ -158,7 +158,7 @@ static void test_poll_one(void)
     put_evt(0, XFER_PA, 64, IPA_GSI_EVT_EOT, 0x2, IPA_GSI_WAN_RX_CH);
     set_boundary(EVT_PA + IPA_RX_ELEM);
     wr_n = 0;
-    assert(ipa_rx_poll(&ring, feed) == 1);
+    assert(ipa_gsi_evt_poll(&ring, feed, NULL) == 1);
     assert(fed == 1 && fed_len == 64 && !memcmp(fed_buf, pool_mem, 64));
     assert(ring.evt_rp == EVT_PA + IPA_RX_ELEM);
     assert(ring.posted == BUF_COUNT);     /* buffer 0 re-posted */
@@ -169,7 +169,7 @@ static void test_poll_one(void)
     assert(find_wr(GSI_REG_EV_DOORBELL_0(0)) >= 0);
     assert(find_wr(GSI_REG_CH_DOORBELL_0(IPA_GSI_WAN_RX_CH)) >= 0);
     /* A second poll with no new production delivers nothing. */
-    assert(ipa_rx_poll(&ring, feed) == 0 && fed == 1);
+    assert(ipa_gsi_evt_poll(&ring, feed, NULL) == 0 && fed == 1);
 }
 
 static void test_poll_multi_and_wrap(void)
@@ -182,7 +182,7 @@ static void test_poll_multi_and_wrap(void)
             0x2, IPA_GSI_WAN_RX_CH);
     }
     set_boundary(EVT_PA + 3 * IPA_RX_ELEM);
-    assert(ipa_rx_poll(&ring, feed) == 3);
+    assert(ipa_gsi_evt_poll(&ring, feed, NULL) == 3);
     assert(fed == 3 && fed_len == 48);
     assert(ring.evt_rp == EVT_PA + 3 * IPA_RX_ELEM);
     assert(ring.posted == BUF_COUNT);
@@ -191,7 +191,7 @@ static void test_poll_multi_and_wrap(void)
     ring.evt_wp = EVT_PA + EVT_LEN - IPA_RX_ELEM;
     put_evt(EVT_LEN - IPA_RX_ELEM, XFER_PA, 32, IPA_GSI_EVT_SUCCESS, 0x2, IPA_GSI_WAN_RX_CH);
     set_boundary(EVT_PA);                 /* boundary wrapped past the end to the base */
-    assert(ipa_rx_poll(&ring, feed) == 1);
+    assert(ipa_gsi_evt_poll(&ring, feed, NULL) == 1);
     assert(ring.evt_rp == EVT_PA && ring.evt_wp == EVT_PA);
 }
 
@@ -214,7 +214,7 @@ static void test_poll_rejects(void)
         put_evt(i * IPA_RX_ELEM, cases[i].ptr, cases[i].len, cases[i].code,
             cases[i].type, cases[i].chid);
     set_boundary(EVT_PA + (sizeof(cases) / sizeof(cases[0])) * IPA_RX_ELEM);
-    assert(ipa_rx_poll(&ring, feed) == 0);
+    assert(ipa_gsi_evt_poll(&ring, feed, NULL) == 0);
     assert(fed == 0);
     /* Every element is still recycled even though none carried a usable WAN buffer. */
     assert(ring.evt_rp == EVT_PA + (sizeof(cases) / sizeof(cases[0])) * IPA_RX_ELEM);

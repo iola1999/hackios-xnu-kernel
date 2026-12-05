@@ -10,22 +10,28 @@
  * apps_smmu routing serialization (not yet in this tree), and the DPM Open Port needs the MPSS DPM
  * announcement plus a QRTR client wait. Until the SMMU domain ownership and AP EE GSI state are
  * confirmed on device the preflight stops the sequence before any power is committed. The IPA
- * endpoint/filter/routing configuration and the modem IPA-QMI handshake that steer packets between
- * the Q6 and AP WAN pipes are a further stage beyond this transport bring-up.
+ * endpoint init register mechanics (annibale_ipa_ep.inc) are ready and host-tested; the WAN
+ * endpoint configuration values, filter/routing tables and the modem IPA-QMI handshake that steer
+ * packets between the Q6 and AP WAN pipes are a further stage, gated until the IPA register base
+ * and the negotiated RX format are confirmed.
  */
 
 #define IPA_GSI_REG_SIZE        0x000fc000ULL
-#define IPA_GSI_RING_MEM_SIZE   0x00010000u     /* event ring + TX/RX transfer rings + RX pool */
+#define IPA_GSI_RING_MEM_SIZE   0x00020000u     /* shared event ring + TX/RX transfer rings + pools */
 #define IPA_GSI_EVT_RING_LEN    0x00001000u
 #define IPA_GSI_XFER_RING_LEN   0x00004000u
 #define IPA_GSI_WAN_EVT_RING    0u              /* first free AP ring; reserved ranges confirmed at runtime */
 #define IPA_GSI_EVT_RING_OFF    0x0000u
-#define IPA_GSI_TX_RING_OFF     0x1000u
-#define IPA_GSI_RX_RING_OFF     0x5000u
+#define IPA_GSI_RX_RING_OFF     0x1000u
+#define IPA_GSI_TX_RING_OFF     0x5000u
 #define IPA_GSI_RX_POOL_OFF     0x9000u
+#define IPA_GSI_TX_POOL_OFF     0x10000u
 #define IPA_RX_BUF_COUNT        8u
 #define IPA_RX_BUF_CAP          (IPA_FRAME_MAX + IPA_WAN_STATUS_55_LEN)
 #define IPA_RX_BUF_STRIDE       0x840u          /* 2112: 64-byte aligned, >= IPA_RX_BUF_CAP */
+#define IPA_TX_BUF_COUNT        16u
+#define IPA_TX_BUF_CAP          (IPA_FRAME_MAX + QMAP_HDR_LEN + 4u)
+#define IPA_TX_BUF_STRIDE       0x840u
 
 static struct ipa_bringup ipa_bringup_state;
 static vm_offset_t ipa_gsi_ring_va;
@@ -37,6 +43,9 @@ static uint8_t ipa_wan_rx_frame[IPA_FRAME_MAX];
 static struct ipa_rx_ring ipa_rx_ring;
 static uint16_t ipa_rx_slot_buf[IPA_GSI_XFER_RING_LEN / IPA_RX_ELEM];
 static bool ipa_rx_buf_busy[IPA_RX_BUF_COUNT];
+static struct ipa_tx_ring ipa_tx_ring;
+static uint16_t ipa_tx_slot_buf[IPA_GSI_XFER_RING_LEN / IPA_TX_ELEM];
+static bool ipa_tx_buf_busy[IPA_TX_BUF_COUNT];
 
 static int
 ipa_data_icc_acquire(void)
@@ -44,11 +53,81 @@ ipa_data_icc_acquire(void)
 	return annibale_rpmh_ipa_icc_active(true) == ANNIBALE_RPMH_IPA_ICC_COMPLETED ? 0 : EIO;
 }
 
-/* AP SID 0x4a0 S1 bypass: pending the shared apps_smmu routing lock and domain-ownership confirmation. */
+/*
+ * AP SID 0x4a0 S1 bypass. The mapping logic (ipa_smmu_map_sid) is ready and host-tested; it runs
+ * under the shared apps_smmu route mutex and skips camera-retained banks. Those ops come from the
+ * apps_smmu routing-serialization candidate via annibale_ipa_smmu_set_ops(), which is not yet
+ * committed. Until the candidate registers its ops AND the P13 §8 recovery conditions (stop-timeout
+ * lockless reclaim, camera context-bank ownership) are confirmed, the op stays gated and the
+ * preflight keeps smmu_sid_owned false.
+ */
+static const struct ipa_smmu_ops *ipa_smmu_ops;
+
+void
+annibale_ipa_smmu_set_ops(const struct ipa_smmu_ops *ops)
+{
+	ipa_smmu_ops = ops;
+}
+
 static int
 ipa_data_smmu_map(void)
 {
-	return EIO;
+	struct ipa_smmu_map m;
+
+	if (ipa_smmu_ops == NULL) {
+		return EIO;
+	}
+	int rc = ipa_smmu_map_sid(ipa_smmu_ops, IPA_SMMU_AP_SID, &m);
+	if (rc == 0) {
+		printf("annibale-ipa: AP SID %#x SMMU S1 bypass slot=%u bank=%u matched=%d\n",
+		    IPA_SMMU_AP_SID, m.slot, m.bank, m.already_matched);
+	}
+	return rc;
+}
+
+/*
+ * IPA endpoint init integration point. The register mechanics (ipa_ep_apply) are ready and
+ * host-tested; the device op stays gated until the IPA register base (ipa_mem_base +
+ * ipa_reg_base_ofst, distinct from the GSI base) is confirmed and the modem IPA-QMI handshake
+ * supplies the WAN endpoint configuration (mode destination, QMAP header format, routing/filter).
+ * The QMI/format stage registers its ops and per-endpoint configs here; until then setup is a
+ * no-op and the rings carry no steered frames. Configs are stored, not guessed: hdr_len 8 vs 4
+ * depends on the negotiated DL checksum length, which the gsi_ee_confirmed gate still holds open.
+ */
+#define IPA_EP_WAN_CFG_MAX 4u
+static const struct ipa_ep_ops *ipa_ep_ops;
+static struct ipa_ep_cfg ipa_ep_wan_cfg[IPA_EP_WAN_CFG_MAX];
+static unsigned ipa_ep_wan_cfg_n;
+
+void
+annibale_ipa_ep_set_ops(const struct ipa_ep_ops *ops, const struct ipa_ep_cfg *cfgs, unsigned n)
+{
+	ipa_ep_ops = ops;
+	ipa_ep_wan_cfg_n = 0;
+	if (ops == NULL || cfgs == NULL) {
+		return;
+	}
+	for (unsigned i = 0; i < n && i < IPA_EP_WAN_CFG_MAX; i++) {
+		ipa_ep_wan_cfg[i] = cfgs[i];
+		ipa_ep_wan_cfg_n++;
+	}
+}
+
+static int
+ipa_data_ep_setup(void)
+{
+	if (ipa_ep_ops == NULL) {
+		return 0;
+	}
+	for (unsigned i = 0; i < ipa_ep_wan_cfg_n; i++) {
+		int rc = ipa_ep_apply(ipa_ep_ops, &ipa_ep_wan_cfg[i]);
+		if (rc != 0) {
+			printf("annibale-ipa: endpoint %u init failed rc=%d\n",
+			    ipa_ep_wan_cfg[i].ep, rc);
+			return rc;
+		}
+	}
+	return 0;
 }
 
 static int
@@ -132,6 +211,19 @@ ipa_data_gsi_setup(void)
 		return EIO;
 	}
 	ipa_rx_post_initial(&ipa_rx_ring);
+	ipa_tx_ring = (struct ipa_tx_ring){
+		.xfer_va = (uint8_t *)ipa_gsi_ring_va + IPA_GSI_TX_RING_OFF,
+		.xfer_pa = ipa_gsi_ring_pa + IPA_GSI_TX_RING_OFF,
+		.xfer_len = IPA_GSI_XFER_RING_LEN, .ch_id = IPA_GSI_WAN_TX_CH,
+		.pool_va = (uint8_t *)ipa_gsi_ring_va + IPA_GSI_TX_POOL_OFF,
+		.pool_pa = ipa_gsi_ring_pa + IPA_GSI_TX_POOL_OFF,
+		.buf_stride = IPA_TX_BUF_STRIDE, .buf_cap = IPA_TX_BUF_CAP,
+		.buf_count = IPA_TX_BUF_COUNT,
+		.slot_buf = ipa_tx_slot_buf, .buf_busy = ipa_tx_buf_busy,
+	};
+	if (ipa_tx_ring_reset(&ipa_tx_ring) != 0) {
+		return EIO;
+	}
 	return 0;
 }
 
@@ -198,20 +290,54 @@ ipa_data_rx_feed(const uint8_t *data, size_t len)
 	return ipa_wan_rx_feed(&ipa_wan_rx, data, len);
 }
 
-/* One receive poll round; only runs once the transport bring-up reached READY. */
+/* GSI transmit callback: copy the borrowed QMAP frame into transport DMA storage and post it. */
+static int
+ipa_gsi_tx_submit(const uint8_t *frame, size_t len)
+{
+	return ipa_tx_submit(&ipa_tx_ring, frame, len);
+}
+
+/* Shared event-ring dispatch: a TX completion recycles its transport buffer. */
+static void
+ipa_data_tx_complete(void *ctx, uint64_t xfer_ptr)
+{
+	(void)ctx;
+	ipa_tx_complete(&ipa_tx_ring, xfer_ptr);
+}
+
+static const struct ipa_evt_dispatch ipa_data_dispatch = {
+	IPA_GSI_WAN_TX_CH, ipa_data_tx_complete, NULL,
+};
+
+/* One event-ring poll round (RX delivery + TX recycle); only runs once bring-up reached READY. */
 static unsigned
-ipa_data_rx_poll(void)
+ipa_data_poll(void)
 {
 	if (ipa_bringup_state.stage != IPA_BRINGUP_READY) {
 		return 0;
 	}
-	return ipa_rx_poll(&ipa_rx_ring, ipa_data_rx_feed);
+	return ipa_gsi_evt_poll(&ipa_rx_ring, ipa_data_rx_feed, &ipa_data_dispatch);
 }
 
-/* Stop the receive stream: discard any retained partial frame so it is not delivered after a stop. */
+/*
+ * Stop the data path: unregister the transmit callback (draining in-flight callers), forbid new
+ * submit, wait for outstanding TX DMA to complete, then discard any retained RX fragment.
+ */
 static void
-ipa_data_rx_stop(void)
+ipa_data_stop(void)
 {
+	annibale_ipa_set_tx_handler(NULL, 0);
+	unsigned left = ipa_tx_stop(&ipa_tx_ring);
+	for (unsigned i = 0; i < 2000u && left != 0; i++) {
+		ipa_gsi_evt_poll(&ipa_rx_ring, ipa_data_rx_feed, &ipa_data_dispatch);
+		left = ipa_tx_ring.inflight;
+		if (left != 0) {
+			delay_for_interval(1, NSEC_PER_MSEC);
+		}
+	}
+	if (left != 0) {
+		printf("annibale-ipa: stop left %u TX buffers in flight\n", left);
+	}
 	if (ipa_wan_rx_finish(&ipa_wan_rx) != 0) {
 		printf("annibale-ipa: rx stop discarded a retained fragment\n");
 	}
@@ -260,13 +386,20 @@ ipa_data_bringup(void)
 	    (int)ipa_bringup_state.stage, (int)ipa_bringup_state.stop,
 	    ipa_bringup_state.icc_acquired, ipa_bringup_state.pas_loaded,
 	    ipa_bringup_state.gsi_ready, ipa_bringup_state.dpm_opened);
+	if (ipa_bringup_state.stage == IPA_BRINGUP_READY) {
+		annibale_ipa_set_tx_handler(ipa_gsi_tx_submit, 0);
+		/* Endpoint init runs after the DPM/QMI stage supplies the WAN config; gated no-op until
+		 * the IPA register base and modem IPA-QMI handshake are confirmed. */
+		(void)ipa_data_ep_setup();
+	}
 }
 
 /*
- * The receive transport (buffer posting + event-ring poll) is wired above; ipa_data_rx_poll() is
- * exposed through a sysctl for the device observation round. The IPA endpoint/filter/routing and
- * modem IPA-QMI handshake that steer packets into the WAN pipe, and the transmit TRE submit path,
- * are the next stage; until they land the receive ring is supplied but carries no live frames.
+ * The receive transport (buffer posting + event-ring poll) and the transmit transport (frame copy
+ * into DMA storage, TRE submit, completion recycle, stop drain) are wired above; ipa_data_poll()
+ * and ipa_data_stop() are exposed through a sysctl for the device observation round. The IPA
+ * endpoint/filter/routing and modem IPA-QMI handshake that steer packets into the WAN pipe are the
+ * next stage; until they land the rings are supplied but carry no live frames.
  */
 
 #endif /* _ANNIBALE_IPA_DATA_INC_ */
