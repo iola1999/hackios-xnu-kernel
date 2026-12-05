@@ -228,9 +228,8 @@ AnnibaleBattery::report(const struct annibale_battery_state * b)
 	}
 	if (b->cycles > 0) {
 		setCycleCount((unsigned) b->cycles);
+		dicts(b->cycles);
 	}
-
-	dicts(b->cycles);
 
 	if (b->external) {
 		OSDictionary * adapter = OSDictionary::withCapacity(6);

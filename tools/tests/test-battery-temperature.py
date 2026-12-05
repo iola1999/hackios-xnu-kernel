@@ -191,15 +191,27 @@ static bool read_word(uint8_t reg, uint16_t *value) {
         i = reads - 1;                  /* the same word again */
     } else {
         assert(reads < 8 && reg == expected[reads]);
-        if (reads == completed) return false;
+        if (reads == completed) { *value = 0xffff; return false; }
         reads++;
     }
     word_reads++;
     if (glitch[i]) { glitch[i]--; *value = 0xffff; } else { *value = readings[i]; }
     return true;
 }
-static bool qbg_read_fallback(uint16_t *soc, uint16_t *mv, int16_t *ma) {
-    *soc = qbg_soc; *mv = qbg_mv; *ma = -250; return qbg_ok;
+static struct QbgModule { bool found; } qbg_mod = {true};
+static bool spmi_read_reg(QbgModule *, unsigned reg, uint8_t *byte) {
+    if (!qbg_ok) return false;
+    uint16_t voltage = (qbg_mv * 10000000ULL + 1953124) / 1953125;
+    uint16_t current = static_cast<uint16_t>(-4097);
+    switch (reg) {
+    case 0xa0: *byte = voltage; break;
+    case 0xa1: *byte = voltage >> 8; break;
+    case 0xa4: *byte = current; break;
+    case 0xa5: *byte = current >> 8; break;
+    case 0xb0: *byte = qbg_soc; break;
+    default: assert(false);
+    }
+    return true;
 }
 static charge_limits last_limits;
 static bool last_limits_given;
@@ -236,6 +248,7 @@ static int record_tx(const void *data, uint32_t len) {
     code += "\nvoid\n" + function(battery, "annibale_pmic_glink_rx")
     code += "\nstatic bool\n" + function(battery, "mca_since")
     code += "\nstatic bool\n" + function(battery, "mca_recent")
+    code += "\nstatic bool\n" + function(battery, "qbg_read_fallback")
     code += "\nstatic int\n" + function(battery, "shown_percent")
     code += "\nstatic bool\n" + function(battery, "usb_host_link")
     code += "\nstatic bool\n" + function(battery, "external_power")
@@ -371,7 +384,15 @@ int main(int argc, char **argv) {
     } else if (which == 13 || which == 14) {
         completed = which == 13 ? 4 : 6; qbg_ok = true;
         readings[3] = 2681; check_sample(-505, -5);
-        assert(published.percent_hundredths == 6800 && published.voltage_uv == 4100000);
+        assert(published.percent_hundredths == (which == 13 ? 6800 : 6200));
+        assert(published.voltage_uv == 4100000 && published.cycles == 0 && published.design_uah == 0);
+        assert(published.full_uah == (which == 13 ? 0 : 6000000));
+        assert(published.charge_uah == (which == 13 ? 0 : 3600000));
+        completed = 8; check_sample(-505, -5);
+        assert(dict_properties["BatteryData"].numbers["CycleCount"] == 10);
+        completed = 4; check_sample(-505, -5);
+        assert(properties["DesignCapacity"] == readings[6]);
+        assert(dict_properties["BatteryData"].numbers["CycleCount"] == 10);
     } else if (which == 15) {
         completed = 4; readings[3] = 3187; check_failure();
         assert(properties.count("Temperature") == 0);

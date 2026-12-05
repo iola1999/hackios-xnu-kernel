@@ -795,7 +795,7 @@ qbg_read_fallback(uint16_t *soc_pct, uint16_t *vbat_mv, int16_t *ibat_ma)
 	}
 	*vbat_mv = (uint16_t)mv;
 	*ibat_ma = (int16_t)(((int64_t)i_raw * 61035LL) / 1000000LL);
-	*soc_pct = soc_raw <= 100 ? soc_raw : 50;
+	*soc_pct = soc_raw;
 	return true;
 }
 
@@ -944,7 +944,10 @@ sample(void)
 	/* Only take an idle bus; the charge pump at 0x6e shares these pins. */
 	if ((rd(SDA, 4) & 1) && (rd(SCL, 4) & 1)) {
 		for (; count < sizeof(registers); count++) {
-			if (!gauge_word(registers[count], &values[count])) { break; }
+			if (!gauge_word(registers[count], &values[count])) {
+				values[count] = 0;
+				break;
+			}
 		}
 		if (count == sizeof(registers) && battery_trace) {
 			traced_ok = true;
@@ -967,10 +970,7 @@ sample(void)
 			values[0] = fb_soc;
 			values[1] = fb_mv;
 			values[2] = (uint16_t)fb_ma;
-			values[4] = fb_soc * 60;
-			values[5] = 6000;
-			values[6] = 6000;
-			values[7] = 1;
+			/* QBG supplies only these three fields. Retain completed BQ words. */
 		} else {
 			printf("battery: BQ27Z561 read failed at command %#x (%u completed)\n", registers[count], count);
 			return false;

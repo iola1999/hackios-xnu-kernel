@@ -63,7 +63,7 @@ void annibale_ufs_report(const char *when); /* where reading the storage has spe
 bool annibale_ufs_dev(dev_t dev);           /* one of the storage's devices */
 int annibale_battery_temperature(void);  /* the battery's temperature in C, -273 while it is not known */
 /*
- * How the battery is, as the audio DSP's battery manager says (bsd/dev/annibale_adsp.c, with adsp=1):
+ * Gauge readings and charger state from bsd/dev/annibale/annibale_battery.c:
  * handed to bsd/dev/annibale/annibale_battery_state.c, which keeps it for the sysctls kern.annibale.battery_* and
  * passes it on to iokit/Kernel/AnnibaleBattery.cpp, the power source that iOS reads. The structure
  * is repeated there (this header is not seen from iokit/), and `size` tells whether the two agree.
