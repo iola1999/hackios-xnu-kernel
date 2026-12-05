@@ -750,8 +750,8 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 				step = step < 0 ? -step : step;
 				pd->step_max = MAX(pd->step_max, step);
 				pd->steps += step >= STEP_TENTHS;
-				pd->prev = t;
 			}
+			pd->prev = valid ? t : NO_READING;
 			if (!governing || pd->refused) {
 				pd->at[pd->now] += now - level_since[d];
 				level_since[d] = now;

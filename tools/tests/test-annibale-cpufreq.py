@@ -313,6 +313,18 @@ int main(void)
     run(700);
     assert(strstr(last_line, "cluster 1 45.0 C") != NULL);
 
+    /* Accumulate only adjacent valid ticks, including the first pair after expiry. */
+    reset(1);
+    annibale_cpufreq_init();
+    temp_now = 450;
+    script[0] = (temp_step){ 4, -2000, 0 };
+    script[1] = (temp_step){ 14, 690, 0 };
+    script[2] = (temp_step){ 15, 750, 0 };
+    nscript = 3;
+    run(16);
+    assert(perf_domain[1].hot_by_no_reading == 1);
+    assert(perf_domain[1].step_max == 60 && perf_domain[1].steps == 1);
+
     /* a window of its own, so its figures come from one run(): the cap goes on by temperature at tick
        100 and off 500 ms later; the readings disappear at tick 300, the cap goes on without one 250 ms
        after that, and the readings come back at tick 320 */
