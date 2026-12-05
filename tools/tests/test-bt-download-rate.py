@@ -14,7 +14,7 @@ def function(name):
 
 
 constants = [line for line in source.splitlines()
-             if line.startswith(("#define OP_QCA_SET_BAUDRATE", "#define QCA_BAUDRATE_", "#define NVM_TAG_"))]
+             if line.startswith(("#define OP_QCA_SET_BAUDRATE", "#define QCA_BAUDRATE_", "#define NVM_TAG_", "#define OP_EDL ", "#define EV_COMMAND_"))]
 stubs = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -36,7 +36,25 @@ static void annibale_bt_uart_flow_control(bool value) {
     assert(value != enabled);
     enabled = value;
 }
+static bool testing_edl;
+static unsigned reply_index;
+static uint32_t hci_event(uint8_t *out, uint32_t cap, uint32_t wait_ms) {
+    static const uint8_t late_board[] = {4, 14, 8, 1, 0, 252, 0, 35, 2, 0, 0};
+    static const uint8_t nvm_reply[] = {4, 14, 5, 1, 0, 252, 0, 30};
+    assert(cap >= sizeof(late_board) && wait_ms > 0);
+    if (reply_index++ == 0) {
+        memcpy(out, late_board, sizeof(late_board));
+        return sizeof(late_board);
+    }
+    assert(reply_index == 2);
+    memcpy(out, nvm_reply, sizeof(nvm_reply));
+    return sizeof(nvm_reply);
+}
 static bool hci_send(uint16_t op, const uint8_t *p, unsigned n) {
+    if (testing_edl) {
+        assert(op == 0xfc00 && p[0] == 30 && n == 1);
+        return true;
+    }
     assert(!enabled && step++ == 0 && host_baud == 115200);
     assert(op == 0xfc48 && n == 1 && p[0] == 0x0e);
     return tx_ok;
@@ -64,6 +82,11 @@ static void AnnibaleBTGetAddress(uint8_t out[6]) { memset(out, 0, 6); }
 """
 cases = r"""
 int main(void) {
+    testing_edl = true;
+    uint8_t cmd = 30, event[24];
+    assert(hci_cmd(0xfc00, &cmd, 1, event, sizeof(event), 2000) == 8);
+    assert(event[7] == 30 && reply_index == 2);
+    testing_edl = false;
     uint8_t tag[18] = {2, 14, 0, 0, 17, 0, 2, 0};
     tag[16] = 0x81;
     tag[17] = 0x11;
@@ -93,7 +116,8 @@ with tempfile.TemporaryDirectory() as tmp:
     binary = unit.with_suffix("")
     edit = source[source.index("struct edit {"):source.index("};", source.index("struct edit {")) + 2]
     unit.write_text("\n".join([stubs, *constants, edit, function("nvm_edits"),
-                               function("select_download_rate"), cases]))
+                               function("select_download_rate"),
+                               source[source.index("static uint32_t\nhci_cmd("):source.index("/* status 0 in a Command Complete")], cases]))
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
                     str(unit), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

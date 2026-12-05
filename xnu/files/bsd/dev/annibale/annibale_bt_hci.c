@@ -189,8 +189,13 @@ hci_cmd(uint16_t op, const uint8_t *param, uint32_t n, uint8_t *ev, uint32_t max
 			bt_say("bt: command %#06x: no answer in %u ms\n", op, wait_ms);
 			return 0;
 		}
-		if ((ev[1] == EV_COMMAND_COMPLETE && got >= 6 && (ev[4] | ev[5] << 8) == op) ||
-		    (ev[1] == EV_COMMAND_STATUS && got >= 7 && (ev[5] | ev[6] << 8) == op)) {
+		if (ev[1] == EV_COMMAND_COMPLETE && got >= 6 && (ev[4] | ev[5] << 8) == op) {
+			/* All EDL requests use 0xfc00. A late board-ID reply can arrive during NVM download. */
+			if (op != OP_EDL || n == 0 || got < 8 || ev[7] == param[0]) {
+				return got;
+			}
+		}
+		if (ev[1] == EV_COMMAND_STATUS && got >= 7 && (ev[5] | ev[6] << 8) == op) {
 			return got;
 		}
 		bt_say("bt: command %#06x: other event %#x, %u parameter bytes\n", op, ev[1], ev[2]);
@@ -235,7 +240,7 @@ static void
 board_id(void)
 {
 	uint8_t cmd = EDL_BOARD_ID, ev[64];
-	uint32_t n = hci_cmd(OP_EDL, &cmd, 1, ev, sizeof(ev), 500);
+	uint32_t n = hci_cmd(OP_EDL, &cmd, 1, ev, sizeof(ev), 10000);
 
 	if (n >= 11 && ev[1] == EV_COMMAND_COMPLETE && ev[6] == 0 && ev[7] == EDL_BOARD_ID) {
 		chip.board = (uint16_t)(ev[9] << 8 | ev[10]);
