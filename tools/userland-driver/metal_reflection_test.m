@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <time.h>
 
 #include "air_metal_reflection.h"
 /* Keep the fixture subclasses distinct from the classes in a dynamically loaded driver. */
@@ -299,7 +300,7 @@ slm_declarations(MTLComputePipelineReflection *reflection, NSString *entry)
 }
 
 static int
-pipeline_check(const char *path, const char *function_name)
+pipeline_check(const char *path, const char *function_name, uint64_t begin, uint64_t constructors)
 {
    unsetenv("RWA_SOFTWARE");
    if (!dlopen("/annibale/lib/libannibalemetal.dylib", RTLD_NOW | RTLD_LOCAL)) {
@@ -318,8 +319,10 @@ pipeline_check(const char *path, const char *function_name)
    const char *backend = device_name(((void *(*)(id, SEL))objc_msgSend)(device, mesa));
    CHECK(backend && strstr(backend, "softpipe") == NULL);
    printf("reflection pipeline: backend=%s entry=%s\n", backend, function_name);
+   uint64_t device_ready = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
    NSData *data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path]];
    CHECK(data.length);
+   uint64_t file_read = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
    dispatch_data_t wrapped = dispatch_data_create(data.bytes, data.length, NULL,
                                                   DISPATCH_DATA_DESTRUCTOR_DEFAULT);
    NSError *error = nil;
@@ -329,9 +332,11 @@ pipeline_check(const char *path, const char *function_name)
       fprintf(stderr, "reflection library: %s\n", error.localizedDescription.UTF8String);
       return 1;
    }
+   uint64_t library_ready = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
    NSString *entry = [NSString stringWithUTF8String:function_name];
    id<MTLFunction> function = [library newFunctionWithName:entry];
    CHECK(function);
+   uint64_t function_ready = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
    MTLComputePipelineReflection *reflection = nil;
    id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:function
       options:MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo
@@ -340,17 +345,26 @@ pipeline_check(const char *path, const char *function_name)
       fprintf(stderr, "reflection pipeline: %s\n", error.localizedDescription.UTF8String);
       return 1;
    }
+   uint64_t pipeline_ready = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
    CHECK(pipeline.maxTotalThreadsPerThreadgroup && pipeline.threadExecutionWidth);
    CHECK(!slm_declarations(reflection, entry));
-   printf("PASS original SLM pipeline: %s arguments=%lu bindings=%lu maxThreads=%lu simd=%lu\n",
-          function_name, (unsigned long)reflection.arguments.count,
-          (unsigned long)reflection.bindings.count,
-          (unsigned long)pipeline.maxTotalThreadsPerThreadgroup,
-          (unsigned long)pipeline.threadExecutionWidth);
+   uint64_t checked = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+   NSUInteger arguments = reflection.arguments.count, bindings = reflection.bindings.count;
+   NSUInteger max_threads = pipeline.maxTotalThreadsPerThreadgroup, simd = pipeline.threadExecutionWidth;
    [pipeline release];
    [function release];
    [library release];
    [device release];
+   uint64_t released = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+   printf("PASS original SLM pipeline: %s arguments=%lu bindings=%lu maxThreads=%lu simd=%lu\n",
+          function_name, (unsigned long)arguments, (unsigned long)bindings,
+          (unsigned long)max_threads, (unsigned long)simd);
+   printf("reflection timing us: entry=%s constructors=%llu device=%llu read=%llu library=%llu "
+          "function=%llu pipeline=%llu reflection=%llu cleanup=%llu\n",
+          function_name, (constructors - begin) / 1000, (device_ready - constructors) / 1000,
+          (file_read - device_ready) / 1000, (library_ready - file_read) / 1000,
+          (function_ready - library_ready) / 1000, (pipeline_ready - function_ready) / 1000,
+          (checked - pipeline_ready) / 1000, (released - checked) / 1000);
    return 0;
 }
 
@@ -371,9 +385,11 @@ main(int argc, char **argv)
       }
    }
    @autoreleasepool {
+      uint64_t begin = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
       int result = constructor_checks();
+      uint64_t constructors = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
       if (result || argc == 1)
          return result;
-      return pipeline_check(argv[1], argv[2]);
+      return pipeline_check(argv[1], argv[2], begin, constructors);
    }
 }
