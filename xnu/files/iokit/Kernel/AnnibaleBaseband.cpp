@@ -64,6 +64,7 @@ struct bb_read {
 	OSAsyncReference64 reference;
 	IOMemoryDescriptor *memory;
 	uint32_t len;
+	void *owner;                       /* the user client that posted it, for cancel on its close */
 };
 struct bb_channel {
 	bb_frame frames[BB_QUEUE];
@@ -71,8 +72,9 @@ struct bb_channel {
 	bb_read reads[BB_READS];
 	uint32_t reads_waiting;
 	uint64_t read_epoch;
-	void *owner;
+	uint32_t openers;                  /* clients holding the channel open; stock shares it across pci_client and pci_bh */
 	uint32_t opens, frames_in, frames_out, dropped, bytes_in, bytes_out;
+	uint32_t reads_posted, rd_notopen, rd_badarg, rd_nores, rd_vm, rd_aborted, start_calls;
 };
 struct bb_tx {
 	uint32_t slot, node, port, len, tries;
@@ -87,6 +89,8 @@ static int bb_published;
 static struct bbq_bridge bb_qmux;
 static struct bbb_control bb_board;
 static struct bbs_dev bb_sahara;                             /* the sahara device side, one channel */
+static void bb_sahara_stage_complete(void);                  /* SBL->AMSS when the image transfer completes */
+static void bb_enter_sbl(void);                              /* PBL->SBL on the first BHI image push, publish sahara */
 static bb_channel bb_ch[BBB_CHANNEL_COUNT];
 static bb_tx bb_txq[BB_TX];
 static uint32_t bb_tx_head, bb_tx_count, bb_tx_dropped, bb_polls;
@@ -240,12 +244,17 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
 	}
 }
 
-/* The sahara device side: on open, reset and queue Hello; the host's first posted read completes with it (bb_lock held). */
+/* The sahara device side: on the first open of an exchange, reset and queue Hello; the host's first posted read completes with it (bb_lock held). */
 static void
 bb_sahara_open(uint32_t channel)
 {
 	if (channel != BBB_SAHARA) {
 		return;
+	}
+	/* BBUpdater can reopen after abandoning a transfer with a reply still queued. */
+	while (bb_ch[channel].count != 0) {
+		bb_frame stale = bb_pop(channel);
+		IOFreeData(stale.data, stale.len);
 	}
 	bbs_init(&bb_sahara);
 	uint32_t n = bbs_hello(bb_out, sizeof(bb_out));
@@ -271,6 +280,9 @@ bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
 		struct bbs_result r = bbs_host_write(&bb_sahara, data, len, bb_out, sizeof(bb_out));
 		if (r.action == BBS_SEND) {
 			bb_push(channel, bb_out, r.len);
+		}
+		if (bb_sahara.state == BBS_COMPLETE) {
+			bb_sahara_stage_complete();   /* image transfer done: SBL->AMSS */
 		}
 	}
 	/* The other channels have no device side yet. SAHARA packets start with command and length words; their first writes are logged. */
@@ -453,8 +465,10 @@ annibale_bb_report(void)
 	for (unsigned c = 0; c < BBB_CHANNEL_COUNT; c++) {
 		const bb_channel *ch = &bb_ch[c];
 		if (ch->opens != 0) {
-			IOLog("annibale-bb: %s: opens %u, in %u/%u B, out %u/%u B, dropped %u, queued %u, reads %u\n", bbb_channels[c].name,
-			    ch->opens, ch->frames_in, ch->bytes_in, ch->frames_out, ch->bytes_out, ch->dropped, ch->count, ch->reads_waiting);
+			IOLog("annibale-bb: %s: opens %u, openers %u, in %u/%u B, out %u/%u B, dropped %u, queued %u, reads %u\n", bbb_channels[c].name,
+			    ch->opens, ch->openers, ch->frames_in, ch->bytes_in, ch->frames_out, ch->bytes_out, ch->dropped, ch->count, ch->reads_waiting);
+			IOLog("annibale-bb: %s: read posted %u, rej notopen %u badarg %u nores %u vm %u aborted %u, start %u\n", bbb_channels[c].name,
+			    ch->reads_posted, ch->rd_notopen, ch->rd_badarg, ch->rd_nores, ch->rd_vm, ch->rd_aborted, ch->start_calls);
 		}
 	}
 	IOLockUnlock(bb_lock);
@@ -550,30 +564,22 @@ bb_complete(thread_call_param_t, thread_call_param_t)
 	}
 }
 
-/* Dequeued completions already own their frames. Detach only the reads still waiting under bb_lock. */
-static void
-bb_cancel_reads(uint32_t channel, void *owner, bool close)
+/* Detach the waiting reads owned by uc (every read when uc is NULL) into ended; bb_lock held. */
+static uint32_t
+bb_detach_reads(bb_channel *ch, void *uc, bb_read *ended)
 {
-	bb_read ended[BB_READS];
-	bb_channel *ch = &bb_ch[channel];
+	uint32_t n = 0;
 
-	IOLockLock(bb_lock);
-	if (ch->owner != owner) {
-		IOLockUnlock(bb_lock);
-		return;
+	for (uint32_t i = 0; i < ch->reads_waiting;) {
+		if (uc == NULL || ch->reads[i].owner == uc) {
+			ended[n++] = ch->reads[i];
+			memmove(&ch->reads[i], &ch->reads[i + 1], (ch->reads_waiting - i - 1) * sizeof(ch->reads[0]));
+			ch->reads_waiting--;
+		} else {
+			i++;
+		}
 	}
-	if (close) {
-		ch->owner = NULL;
-	}
-	ch->read_epoch++;
-	uint32_t n = ch->reads_waiting;
-	memcpy(ended, ch->reads, n * sizeof(ended[0]));
-	ch->reads_waiting = 0;
-	IOLockWakeup(bb_lock, ch, false);
-	IOLockUnlock(bb_lock);
-	for (uint32_t i = 0; i < n; i++) {
-		bb_finish_read(&ended[i], kIOReturnAborted, NULL, 0);
-	}
+	return n;
 }
 
 /* ------------------------------------------------------------------ user memory */

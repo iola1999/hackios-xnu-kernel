@@ -20,6 +20,10 @@ enum { kIOReturnSuccess, kIOReturnBadArgument, kIOReturnVMError, kIOReturnOverru
        kIOReturnAborted, kIOReturnNoResources, kIOReturnNotOpen, kIOReturnTimeout, kIOReturnIPCError };
 enum { THREAD_AWAKENED, THREAD_TIMED_OUT, THREAD_INTERRUPTIBLE, kSecondScale, kIODirectionIn };
 constexpr uint32_t BBB_CHANNEL_COUNT = 1;
+constexpr uint32_t BBB_SAHARA = 1;
+static const struct { const char *name; } bbb_channels[] = {{"test"}};
+static void IOLog(const char *, ...) {}
+static void bb_sahara_open(uint32_t) { assert(false); }
 static bool held;
 static void (*on_sleep)(), (*on_prepare)();
 static unsigned sleep_calls, live_memory, pending_completions;
@@ -113,7 +117,10 @@ class AppleBasebandPCIUserClient {
     uint32_t fChannel = 0;
     void *fTask = nullptr;
 public:
-    void closeChannel();
+    bool fOpen = false;
+    uint64_t fReadEpoch = 0;
+    void cancelReads(bool);
+    IOReturn openChannel();
     IOReturn read(IOExternalMethodArguments *args);
 };
 '''
@@ -142,37 +149,50 @@ static void enqueue_frame() {
     *data = 0x5a;
     channel.frames[(channel.head + channel.count++) % BB_QUEUE] = {1, data};
 }
-static void abort_first() { bb_cancel_reads(0, &first, false); }
+static void abort_first() { first.cancelReads(false); }
 
 int main() {
-    channel.owner = &first;
     enqueue_frame();
     assert(second.read(&sync_read) == kIOReturnNotOpen && channel.count == 1);
     assert(submit_async_read(second) == kIOReturnNotOpen && live_memory == 0);
-    assert(first.read(&sync_read) == kIOReturnSuccess && channel.count == 0 && output[0] == 0x5a);
+    assert(first.openChannel() == kIOReturnSuccess);
+    assert(second.read(&sync_read) == kIOReturnSuccess && channel.count == 0 && output[0] == 0x5a);
 
     sleep_calls = 0;
     on_sleep = abort_first;
-    assert(first.read(&sync_read) == kIOReturnAborted && sleep_calls == 1 && channel.owner == &first);
+    assert(first.read(&sync_read) == kIOReturnAborted && sleep_calls == 1 && channel.openers == 1);
     assert(first.read(&sync_read) == kIOReturnTimeout);
 
-    on_sleep = [] { first.closeChannel(); channel.owner = &second; enqueue_frame(); };
+    on_sleep = [] {
+        first.cancelReads(true);
+        assert(second.openChannel() == kIOReturnSuccess);
+        enqueue_frame();
+    };
     assert(first.read(&sync_read) == kIOReturnAborted && channel.count == 1);
     assert(second.read(&sync_read) == kIOReturnSuccess && channel.count == 0);
-    second.closeChannel();
+    second.cancelReads(true);
 
-    channel.owner = &first;
-    on_prepare = [] { first.closeChannel(); channel.owner = &first; };
+    assert(first.openChannel() == kIOReturnSuccess);
+    assert(second.openChannel() == kIOReturnSuccess);
+    on_prepare = [] {
+        first.cancelReads(true);
+        assert(first.openChannel() == kIOReturnSuccess);
+    };
     assert(submit_async_read(first) == kIOReturnAborted);
     assert(channel.reads_waiting == 0 && live_memory == 0 && pending_completions == 0);
     assert(mig_releases == 2 && driver_releases == 0);
 
+    on_sleep = [] {
+        second.cancelReads(false);
+        enqueue_frame();
+    };
+    assert(first.read(&sync_read) == kIOReturnSuccess);
     assert(submit_async_read(first) == kIOReturnSuccess && channel.reads_waiting == 1);
-    second.closeChannel();
-    assert(channel.reads_waiting == 1 && channel.owner == &first);
+    second.cancelReads(true);
+    assert(channel.reads_waiting == 1 && channel.openers == 1);
     abort_first();
     assert(pending_completions == 1 && async_status == kIOReturnAborted && async_length == 0);
-    assert(channel.owner == &first && live_memory == 0);
+    assert(channel.openers == 1 && live_memory == 0);
     assert(driver_releases == 1 && mig_releases == 2);
     enqueue_frame();
     assert(submit_async_read(first) == kIOReturnSuccess && scheduled == 1);
@@ -182,9 +202,9 @@ int main() {
     assert(driver_releases == 2 && mig_releases == 2);
 
     assert(submit_async_read(first) == kIOReturnSuccess);
-    first.closeChannel();
-    assert(channel.owner == nullptr && driver_releases == 3 && async_status == kIOReturnAborted);
-    channel.owner = &first;
+    first.cancelReads(true);
+    assert(channel.openers == 0 && driver_releases == 3 && async_status == kIOReturnAborted);
+    assert(first.openChannel() == kIOReturnSuccess);
     enqueue_frame();
     assert(submit_async_read(first) == kIOReturnSuccess);
     fail_async_send = true;
@@ -196,22 +216,29 @@ int main() {
     assert(submit_async_read(first) == kIOReturnSuccess);
     on_async_send = [] {
         assert(submit_async_read(first) == kIOReturnSuccess);
-        first.closeChannel();
+        first.cancelReads(true);
     };
     bb_complete(nullptr, nullptr);
     assert(driver_releases == 6 && mig_releases == 2 && pending_completions == 6);
-    assert(channel.owner == nullptr && channel.reads_waiting == 0 && live_memory == 0);
+    assert(channel.openers == 0 && channel.reads_waiting == 0 && live_memory == 0);
+    assert(first.openChannel() == kIOReturnSuccess);
+    on_prepare = [] {
+        first.cancelReads(true);
+        assert(first.openChannel() == kIOReturnSuccess);
+    };
+    assert(submit_async_read(second) == kIOReturnAborted);
+    assert(channel.reads_waiting == 0 && live_memory == 0);
     for (const bool outstanding : outstanding_wake_rights) assert(!outstanding);
-    channel.owner = &first;
+    assert(first.openChannel() == kIOReturnSuccess);
 
     enqueue_frame();
     abort_first();
     assert(channel.count == 1);
-    first.closeChannel();
-    assert(channel.count == 1 && channel.owner == nullptr);
-    channel.owner = &second;
+    first.cancelReads(true);
+    assert(channel.count == 1 && channel.openers == 0);
+    assert(second.openChannel() == kIOReturnSuccess);
     assert(second.read(&sync_read) == kIOReturnSuccess && channel.count == 0 && output[0] == 0x5a);
-    second.closeChannel();
+    second.cancelReads(true);
 }
 '''
 
@@ -230,8 +257,10 @@ def main():
                       "static bb_channel bb_ch[BBB_CHANNEL_COUNT];",
                       excerpt(bridge, "static bb_frame\nbb_pop", "static uint32_t\nbb_qmux_channel"),
                       excerpt(bridge, "static void\nbb_finish_read", "/* ------------------------------------------------------------------ user memory"),
-                      excerpt(clients, "void\nAppleBasebandPCIUserClient::closeChannel", "IOReturn\nAppleBasebandPCIUserClient::clientClose"),
+                      excerpt(clients, "void\nAppleBasebandPCIUserClient::cancelReads", "IOReturn\nAppleBasebandPCIUserClient::clientClose"),
                       excerpt(clients, "IOReturn\nAppleBasebandPCIUserClient::read(", "/* IOABPClass::readRegister"),
+                      "IOReturn AppleBasebandPCIUserClient::openChannel()\n" +
+                      excerpt(clients, "case BBB_IF_OPEN: {", "case BBB_IF_CLOSE:").split(": ", 1)[1],
                       CASES))
     with tempfile.TemporaryDirectory() as tmp:
         unit = Path(tmp) / "bridge-read.cpp"
@@ -249,7 +278,7 @@ def main():
         print("baseband read lifecycle: passed")
         if "--mutations" in sys.argv:
             for old, new in (("ch->read_epoch++;", "(void)ch->read_epoch;"),
-                             ("if (ch->read_epoch != epoch)", "if (ch->owner != this)")):
+                             ("fReadEpoch++;", "(void)fReadEpoch;")):
                 assert old in code
                 result = run(code.replace(old, new, 1))
                 assert result.returncode != 0 and "assertion failed" in result.stderr.lower(), result.stderr

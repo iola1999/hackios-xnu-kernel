@@ -8,7 +8,7 @@ K=$ROOT/xnu/files
 B=$ROOT/xnu-deps/build/qmi-test
 rm -rf "$B"
 mkdir -p "$B/inc/sys" "$B/qrtr-inc/kern" "$B/qrtr-inc/libkern" "$B/qrtr-inc/pexpert" "$B/qrtr-inc/sys"
-ln -s "$K/bsd/sys/annibale_qmi.h" "$K/bsd/sys/annibale_qrtr.h" "$B/inc/sys/"
+ln -s "$K/bsd/sys/annibale_qmi.h" "$K/bsd/sys/annibale_qrtr.h" "$K/bsd/sys/annibale_mpss_discovery.h" "$B/inc/sys/"
 cat > "$B/qrtr-inc/kern/kalloc.h" <<'EOF'
 #pragma once
 #include <stdlib.h>

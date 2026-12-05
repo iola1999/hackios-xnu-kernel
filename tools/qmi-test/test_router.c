@@ -4,6 +4,15 @@
  */
 
 #include "test_qmi.h"
+#include <sys/annibale_mpss_discovery.h>
+
+static uint32_t discovery[MPSS_DISCOVERY_COUNTERS];
+
+void
+annibale_mpss_discovery_add(enum annibale_mpss_discovery_counter counter, uint32_t amount)
+{
+	discovery[counter] += amount;
+}
 
 /* ---- 3. the helpers, over a router made up here ------------------------------------------------------ */
 
@@ -694,7 +703,9 @@ test_qrtr_multilink(void)
 	check(link0_tx.count == 2, "idempotent attach_node(0) after HELLO must not resend HELLO");
 
 	/* Advertise UIM-like service on node 0 and lookup on node 0. */
+	uint32_t uim_before = discovery[MPSS_DISCOVERY_NS_UIM];
 	inject_qrtr_ctrl(0u, 0xfffffffeu, 4u /* NEW_SERVER */, 0x0bu, 0x101u, 0u, 11u);
+	check(discovery[MPSS_DISCOVERY_NS_UIM] == uim_before + 1, "node 0 UIM discovery counter");
 	inject_qrtr_ctrl(3u, 0xfffffffeu, 4u /* NEW_SERVER */, 0x45u, 0x301u, 3u, 22u);
 
 	p0 = annibale_qrtr.open(on_qrtr_rx, on_qrtr_srv, &srv0);

@@ -25,9 +25,13 @@
  *      rejects the short transfer, the fallback is to request the image in successive ReadData segments (offset advancing by the
  *      bytes taken, each at most 1 MiB) until the cumulative length reaches the image size, then End. The image size is the
  *      first-stage sendImage length, which the bridge currently drops; recording it gives the segment loop its bound.
- *   2. whether publishing sahara at boot (the bridge publishes pbl and sahara together, while the stock kernel publishes sahara
- *      only after the SBL execenv is entered) makes BBUpdater open the channel early. The Hello is queued when the host posts its
- *      first read on the opened channel, so an early open only waits; the device verification confirms the open/read order.
+ *   2. the stock kernel publishes the sahara interface only at SBL (execenv=1), after the host scans the PBL->SBL migration the
+ *      first-stage BHI image push triggers (createSetupInterfaces(execEnv); 2026-11-30-ro-baseband-pci-kernel.md §6/§11). The
+ *      bridge used to publish pbl and sahara together at boot, so BBUpdater matched and opened sahara during the PBL stage and
+ *      never posted the Hello read (round 1: sahara opens 16, Hello queued 16 unconsumed, in 0 B). The bridge now holds the sahara
+ *      interface until the first BHI sendImage advances the exec stage to SBL (bbs_stage_on_image), then registers it; bootstage
+ *      on AppleBasebandPCIControl is the IOABPControlClass exec window. The open->read->Hello order is host-tested; the device
+ *      round confirms BBUpdater matches the late-published sahara and reads Hello.
  */
 #ifndef ANNIBALE_BB_SAHARA_H
 #define ANNIBALE_BB_SAHARA_H
@@ -45,6 +49,37 @@
 #define BBS_CHUNK               4096u   /* one payload chunk, within the 1 MiB protocol cap */
 #define BBS_MODE_PENDING        0u
 #define BBS_MODE_COMPLETE       1u
+
+/*
+ * Exec-stage gate for the sahara publish. Stock AppleBasebandPCIMHIDevice::createSetupInterfaces(abpMAVDeviceExecEnv) creates the
+ * sahara interface only at SBL (execenv=1) and the qmux/diag interfaces only at AMSS (execenv=2); the host scans the device state
+ * and migrates PBL->SBL->AMSS, terminating and recreating interfaces on each switch. The bridge's modem already runs its firmware,
+ * so the first-stage BHI image push (sendImage on pbl) is the simulated PBL->SBL trigger and the completed image transfer is the
+ * SBL->AMSS trigger. The sahara interface stays unregistered (unmatchable) until SBL, so BBUpdater cannot open it during PBL.
+ * Source: docs/analysis/2026-11-30-ro-baseband-pci-kernel.md §6 (execenv 1=sahara, 2=qmux) and §11 (interface publish).
+ */
+enum bbs_exec_stage { BBS_EXEC_PBL = 0, BBS_EXEC_SBL = 1, BBS_EXEC_AMSS = 2 };
+
+/* The sahara interface is matchable only from SBL on. */
+static inline int
+bbs_sahara_published(uint32_t stage)
+{
+	return stage >= (uint32_t)BBS_EXEC_SBL;
+}
+
+/* A first-stage BHI image push moves PBL to SBL; later pushes leave the stage unchanged. */
+static inline uint32_t
+bbs_stage_on_image(uint32_t stage)
+{
+	return stage < (uint32_t)BBS_EXEC_SBL ? (uint32_t)BBS_EXEC_SBL : stage;
+}
+
+/* The completed image transfer moves SBL to AMSS. */
+static inline uint32_t
+bbs_stage_on_complete(uint32_t stage)
+{
+	return stage < (uint32_t)BBS_EXEC_AMSS ? (uint32_t)BBS_EXEC_AMSS : stage;
+}
 
 enum bbs_state {
 	BBS_IDLE = 0,           /* channel opened, Hello not sent yet */

@@ -27,6 +27,7 @@ harness = """
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "annibale_apps_smmu_private.h"
 
 typedef uintptr_t vm_offset_t;
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -38,17 +39,22 @@ static pthread_mutex_t route_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local bool owns_lock;
 static vm_offset_t smmu, smmu_vbase;
 
-static void annibale_apps_smmu_lock(void)
+void annibale_apps_smmu_lock(void)
 {
     assert(!owns_lock && pthread_mutex_lock(&route_lock) == 0);
     owns_lock = true;
 }
 
-static void annibale_apps_smmu_unlock(void)
+void annibale_apps_smmu_unlock(void)
 {
     assert(owns_lock);
     owns_lock = false;
     assert(pthread_mutex_unlock(&route_lock) == 0);
+}
+
+void annibale_dpa_record_smrs(const uint32_t *smrs, uint32_t count)
+{
+    assert(!owns_lock && smrs != NULL && count == 4);
 }
 
 static vm_offset_t ml_io_map(uintptr_t phys, size_t size)
@@ -118,7 +124,8 @@ with tempfile.TemporaryDirectory(prefix="annibale-apps-smmu-") as scratch:
     source = Path(scratch) / "route-writers.c"
     binary = source.with_suffix("")
     source.write_text(harness)
-    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread", str(source),
+    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    "-I", str(ROOT / "annibale"), str(source),
                     "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=5)
 print("PASS: AudioReach and PCIe publish distinct SMR slots through the shared mutex")

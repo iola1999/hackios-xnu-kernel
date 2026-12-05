@@ -243,6 +243,7 @@ static bool
 smmu_open(void)
 {
 	uint32_t idr0, idr1, banks, pages, used = 0;
+	uint32_t smrs[ANNIBALE_APPS_SMMU_MAX_SMRS];
 
 	smmu = ml_io_map(APPS_SMMU_PHYS, APPS_SMMU_SIZE);
 	if (smmu == 0) {
@@ -250,7 +251,7 @@ smmu_open(void)
 	}
 	idr0 = rd(smmu + 0x20);
 	idr1 = rd(smmu + 0x24);
-	smmu_streams = MIN(idr0 & 0xff, 128u);
+	smmu_streams = MIN(idr0 & 0xff, ANNIBALE_APPS_SMMU_MAX_SMRS);
 	banks = idr1 & 0xff;
 	pages = 1u << (((idr1 >> 28) & 7) + 1);
 	printf("pcie: step 7: apps SMMU SCR0 %#x IDR0 %#x IDR1 %#x: %u stream matches, %u context banks, %u pages\n",
@@ -264,6 +265,7 @@ smmu_open(void)
 	for (uint32_t i = 0; i < smmu_streams; i++) {
 		uint32_t smr = rd(smmu + SMMU_SMR(i));
 
+		smrs[i] = smr;
 		if (!(smr & SMR_VALID)) {
 			continue;
 		}
@@ -272,6 +274,7 @@ smmu_open(void)
 			printf("pcie: step 7: match %u: SMR %#x S2CR %#x\n", i, smr, rd(smmu + SMMU_S2CR(i)));
 		}
 	}
+	annibale_dpa_record_smrs(smrs, smmu_streams);
 	printf("pcie: step 7: %u of %u matches in use; bank %u: CBAR %#x CBA2R %#x SCTLR %#x\n", used, smmu_streams,
 	    smmu_bank, rd(smmu + SMMU_CBAR(smmu_bank)), rd(smmu + SMMU_CBA2R(smmu_bank)), rd(smmu + smmu_cb));
 	return true;

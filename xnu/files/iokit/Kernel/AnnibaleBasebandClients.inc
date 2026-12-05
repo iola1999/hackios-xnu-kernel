@@ -44,6 +44,8 @@ class AppleBasebandPCIUserClient : public IOUserClient
 	OSDeclareDefaultStructors(AppleBasebandPCIUserClient);
 	task_t fTask;
 	uint32_t fChannel;
+	uint64_t fReadEpoch;               /* cancels this connection's reads while another opener remains */
+	bool fOpen;                        /* this client holds the channel open (bb_lock) */
 public:
 	virtual bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -51,7 +53,7 @@ public:
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
 	    OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
 private:
-	void closeChannel(void);
+	void cancelReads(bool close);
 	IOReturn write(IOExternalMethodArguments *args);
 	IOReturn read(IOExternalMethodArguments *args);
 	IOReturn readRegister(IOExternalMethodArguments *args);
@@ -74,19 +76,39 @@ AppleBasebandPCIUserClient::start(IOService *provider)
 		return false;
 	}
 	fChannel = interface->channel();
+	fReadEpoch = 0;
+	fOpen = false;
 	return true;
 }
 
 void
-AppleBasebandPCIUserClient::closeChannel(void)
+AppleBasebandPCIUserClient::cancelReads(bool close)
 {
-	bb_cancel_reads(fChannel, this, true);
+	bb_channel *ch = &bb_ch[fChannel];
+	bb_read ended[BB_READS];
+	bool last = false;
+
+	IOLockLock(bb_lock);
+	fReadEpoch++;
+	if (close && fOpen) {
+		fOpen = false;
+		if (--ch->openers == 0) {
+			ch->read_epoch++;
+			last = true;
+		}
+	}
+	uint32_t n = bb_detach_reads(ch, last ? NULL : this, ended);
+	IOLockWakeup(bb_lock, ch, false);
+	IOLockUnlock(bb_lock);
+	for (uint32_t i = 0; i < n; i++) {
+		bb_finish_read(&ended[i], kIOReturnAborted, NULL, 0);
+	}
 }
 
 IOReturn
 AppleBasebandPCIUserClient::clientClose(void)
 {
-	closeChannel();
+	cancelReads(true);
 	terminate();
 	return kIOReturnSuccess;
 }
@@ -125,36 +147,56 @@ AppleBasebandPCIUserClient::read(IOExternalMethodArguments *args)
 	bb_channel *ch = &bb_ch[fChannel];
 
 	IOLockLock(bb_lock);
-	if (ch->owner != this) {
+	/*
+	 * Stock AppleBasebandPCI shares one channel across the pci_client and pci_bh connections: its read impl
+	 * (sub_FFFFFE000875EE3C) checks the channel is open and the client is live, with no opener identity check. The
+	 * bottom-half client opens and posts the Hello read separately from the top-half client, so gate on the channel
+	 * being open, not on this client being the opener.
+	 */
+	if (ch->openers == 0) {
+		if (ch->rd_notopen++ < 8u) {
+			IOLog("annibale-bb: %s read rejected: channel not open\n", bbb_channels[fChannel].name);
+		}
 		IOLockUnlock(bb_lock);
 		return kIOReturnNotOpen;
 	}
 	/* Close or abort can run while a read sleeps or prepares user memory. */
-	uint64_t epoch = ch->read_epoch;
+	const uint64_t epoch = ch->read_epoch;
+	const uint64_t clientEpoch = fReadEpoch;
 
 	if (bb_is_async(args)) {
 		IOLockUnlock(bb_lock);
 		bb_read r;
 
 		if (args->scalarInputCount < 2 || args->scalarInput[1] == 0 || args->scalarInput[1] > BB_FRAME_MAX) {
+			IOLockLock(bb_lock);
+			ch->rd_badarg++;
+			IOLockUnlock(bb_lock);
 			return kIOReturnBadArgument;
 		}
 		memset(&r, 0, sizeof(r));
 		bb_copy_reference(r.reference, args);
 		r.len = (uint32_t)args->scalarInput[1];
+		r.owner = this;
 		r.memory = IOMemoryDescriptor::withAddressRange(args->scalarInput[0], r.len, kIODirectionIn, fTask);
 		if (r.memory == NULL || r.memory->prepare() != kIOReturnSuccess) {
 			OSSafeReleaseNULL(r.memory);
+			IOLockLock(bb_lock);
+			ch->rd_vm++;
+			IOLockUnlock(bb_lock);
 			return kIOReturnVMError;
 		}
 		IOLockLock(bb_lock);
 		IOReturn result = kIOReturnSuccess;
-		if (ch->read_epoch != epoch) {
+		if (ch->read_epoch != epoch || fReadEpoch != clientEpoch) {
 			result = kIOReturnAborted;
+			ch->rd_aborted++;
 		} else if (ch->reads_waiting == BB_READS) {
 			result = kIOReturnNoResources;
+			ch->rd_nores++;
 		} else {
 			ch->reads[ch->reads_waiting++] = r;
+			ch->reads_posted++;
 			if (ch->count != 0) {
 				thread_call_enter(bb_complete_call);
 			}
@@ -170,10 +212,10 @@ AppleBasebandPCIUserClient::read(IOExternalMethodArguments *args)
 	int waited = THREAD_AWAKENED;
 
 	clock_interval_to_deadline(BB_SYNC_READ_SECONDS, kSecondScale, &deadline);
-	while (ch->count == 0 && ch->read_epoch == epoch && waited == THREAD_AWAKENED) {
+	while (ch->count == 0 && ch->read_epoch == epoch && fReadEpoch == clientEpoch && waited == THREAD_AWAKENED) {
 		waited = IOLockSleepDeadline(bb_lock, ch, deadline, THREAD_INTERRUPTIBLE);
 	}
-	if (ch->read_epoch != epoch) {
+	if (ch->read_epoch != epoch || fReadEpoch != clientEpoch) {
 		IOLockUnlock(bb_lock);
 		return kIOReturnAborted;
 	}
@@ -226,24 +268,28 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 	switch (selector) {
 	case BBB_IF_OPEN: {
 		bb_channel *ch = &bb_ch[fChannel];
-		bool free_channel;
 
 		IOLockLock(bb_lock);
-		free_channel = ch->owner == NULL || ch->owner == this;
-		if (free_channel) {
-			ch->owner = this;
-			if (fChannel == BBB_SAHARA) {
-				bb_sahara_open(fChannel);   /* a boot retry opens sahara again and waits for a fresh Hello */
+		/*
+		 * Shared open: stock lets the pci_client and pci_bh connections both open one channel. The bottom-half
+		 * treats kIOReturnExclusiveAccess as a failed open and then never arms its Hello read (libPCITransport bh
+		 * init_block_invoke sub_2A357AFB4), so a second opener must succeed. Only the first opener of a fresh
+		 * exchange queues a new Hello.
+		 */
+		if (!fOpen) {
+			fOpen = true;
+			if (ch->openers++ == 0 && fChannel == BBB_SAHARA) {
+				bb_sahara_open(fChannel);
 			}
 			if (ch->opens++ == 0) {
 				IOLog("annibale-bb: %s opened\n", bbb_channels[fChannel].name);
 			}
 		}
 		IOLockUnlock(bb_lock);
-		return free_channel ? kIOReturnSuccess : kIOReturnExclusiveAccess;
+		return kIOReturnSuccess;
 	}
 	case BBB_IF_CLOSE:
-		closeChannel();
+		cancelReads(true);
 		return kIOReturnSuccess;
 	case BBB_IF_WRITE:
 		return write(args);
@@ -257,6 +303,9 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 		bb_images++;
 		IOLockUnlock(bb_lock);
 		IOLog("annibale-bb: %s sendImage %llu bytes taken and dropped\n", bbb_channels[fChannel].name, len);
+		if (fChannel == BBB_PBL) {
+			bb_enter_sbl();   /* first-stage push complete: PBL->SBL, publish sahara */
+		}
 		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
 			args->scalarOutput[i] = 0;
 		}
@@ -268,12 +317,15 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 	case BBB_IF_READ_REGISTER:
 		return readRegister(args);
 	case BBB_IF_ABORT_CHANNEL:
-		bb_cancel_reads(fChannel, this, false);
+		cancelReads(false);
 		if (bb_is_async(args)) {
 			bb_reply(args, kIOReturnSuccess, 0);
 		}
 		return kIOReturnSuccess;
 	case BBB_IF_START_CHANNEL:
+		IOLockLock(bb_lock);
+		bb_ch[fChannel].start_calls++;
+		IOLockUnlock(bb_lock);
 		if (bb_is_async(args)) {
 			IOReturn result = bb_reply(args, kIOReturnSuccess, 0);
 			if (result != kIOReturnSuccess) {
@@ -498,8 +550,74 @@ OSDefineMetaClassAndStructors(AppleBasebandPCIMAVPDPManager, AppleBasebandPCIPDP
 
 /* ------------------------------------------------------------------ publication */
 
+/*
+ * Simulated exec stage. Stock createSetupInterfaces(execEnv) publishes sahara only at SBL (execenv=1); the bridge holds the sahara
+ * interface unregistered until the first-stage BHI image push advances PBL->SBL, then registers it so IOABPClass matches it at the
+ * right stage instead of during PBL. bootstage is the IOABPControlClass exec window (getLastKnownBootStage reads the property).
+ * Source: docs/analysis/2026-11-30-ro-baseband-pci-kernel.md §6/§11; annibale_bb_sahara.h bbs_exec_stage.
+ */
+static AppleBasebandPCIInterface *bb_sahara_if;   /* held at boot, registered at SBL */
+static IOService *bb_control_svc;                /* bootstage property window */
+static uint32_t bb_exec_stage;                   /* bbs_exec_stage: PBL at boot */
+
+static void
+bb_bootstage_prop(uint32_t stage)
+{
+	OSNumber *n;
+
+	if (bb_control_svc == NULL) {
+		return;
+	}
+	n = OSNumber::withNumber((unsigned long long)stage, 32);
+	if (n != NULL) {
+		bb_control_svc->setProperty("bootstage", n);
+		n->release();
+	}
+}
+
+/* First-stage BHI image push completed: advance PBL->SBL and register the held sahara interface (bb_lock not held across register). */
+static void
+bb_enter_sbl(void)
+{
+	AppleBasebandPCIInterface *ifp = NULL;
+
+	IOLockLock(bb_lock);
+	if (bb_exec_stage < (uint32_t)BBS_EXEC_SBL && bb_sahara_if != NULL) {
+		bb_exec_stage = bbs_stage_on_image(bb_exec_stage);
+		ifp = bb_sahara_if;
+		bb_sahara_if = NULL;
+	}
+	IOLockUnlock(bb_lock);
+	if (ifp != NULL) {
+		bb_bootstage_prop(bb_exec_stage);
+		ifp->registerService();
+		ifp->release();
+		IOLog("annibale-bb: SBL entered (bootstage %u), sahara interface published\n", bb_exec_stage);
+	}
+}
+
+/* Image transfer completed: advance SBL->AMSS (the qmux interfaces are already published). */
+static void
+bb_sahara_stage_complete(void)
+{
+	uint32_t next;
+
+	IOLockLock(bb_lock);
+	next = bbs_stage_on_complete(bb_exec_stage);
+	if (next != bb_exec_stage) {
+		bb_exec_stage = next;
+	} else {
+		next = 0;
+	}
+	IOLockUnlock(bb_lock);
+	if (next != 0) {
+		bb_bootstage_prop(next);
+		IOLog("annibale-bb: AMSS entered (bootstage %u)\n", next);
+	}
+}
+
 static bool
-bb_publish(IOService *service, IOService *provider, const char *user_client)
+bb_publish(IOService *service, IOService *provider, const char *user_client, IOService **keep = NULL)
 {
 	if (service == NULL || !service->init()) {
 		OSSafeReleaseNULL(service);
@@ -515,7 +633,11 @@ bb_publish(IOService *service, IOService *provider, const char *user_client)
 		return false;
 	}
 	service->registerService();
-	service->release();                     /* the registry holds it */
+	if (keep != NULL) {
+		*keep = service;                    /* caller keeps a reference (bootstage window) */
+	} else {
+		service->release();                 /* the registry holds it */
+	}
 	return true;
 }
 
@@ -587,13 +709,20 @@ annibale_bb_start(void)
 	bbq_init(&bb_qmux, bb_find_server, NULL);
 	bbb_control_init(&bb_board);
 	bbs_init(&bb_sahara);
+	bb_exec_stage = BBS_EXEC_PBL;
 	made += bb_publish(OSTypeAlloc(AppleBaseband), provider, "AppleBasebandUserClient");
-	made += bb_publish(OSTypeAlloc(AppleBasebandPCIControl), provider, "AppleBasebandPCIControlUserClient");
+	made += bb_publish(OSTypeAlloc(AppleBasebandPCIControl), provider, "AppleBasebandPCIControlUserClient", &bb_control_svc);
+	bb_bootstage_prop(bb_exec_stage);
 	for (uint32_t c = 0; c < BBB_CHANNEL_COUNT; c++) {
 		AppleBasebandPCIInterface *interface = OSTypeAlloc(AppleBasebandPCIInterface);
 		if (interface != NULL && interface->init() && interface->setup(c) && interface->attach(provider)) {
 			if (interface->start(provider)) {
-				interface->registerService();
+				if (c == BBB_SAHARA) {
+					bb_sahara_if = interface;   /* hold unregistered until SBL; counted so the node is made at boot */
+					interface = NULL;
+				} else {
+					interface->registerService();
+				}
 				made++;
 			} else {
 				interface->detach(provider);

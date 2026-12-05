@@ -368,11 +368,124 @@ static void test_sahara(void) {
     assert(bbs_done_resp(out, 8, BBS_MODE_COMPLETE) == 0);
 }
 
+
+/*
+ * Exec-stage publish gate + open->read->Hello consumption order. Confirmed contract: the device publishes sahara only at SBL
+ * (bbs_sahara_published), the host opens a matchable interface during its scan but runs the programmer connect (open then read
+ * Hello, sub_20E108444) only once the device has migrated to SBL. The fixed device holds sahara until the first BHI sendImage
+ * advances PBL->SBL; the de-fix variant publishes sahara at boot and never advances the stage, reproducing round 1 exactly
+ * (sahara opens 16, Hello queued 16 unconsumed, reads 0). The host SBL gating models the inferred bootstage window; the device
+ * round confirms the real BBUpdater trigger. The device gate and the exchange use the shipped bbs_* inlines.
+ */
+struct stage_dev {
+    uint32_t stage;            /* bbs_exec_stage */
+    int sahara_published;      /* registry matchable */
+    int hello_queued;          /* device frames waiting for a host read */
+    struct bbs_dev sah;
+    uint32_t opens, reads, hello_consumed;
+    int fixed;                 /* 1: hold until SBL + advance stage; 0: publish at boot, no advance */
+};
+
+static void stage_dev_init(struct stage_dev *d, int fixed) {
+    d->stage = BBS_EXEC_PBL;
+    d->fixed = fixed;
+    d->sahara_published = fixed ? 0 : 1;   /* de-fix publishes sahara at boot */
+    d->hello_queued = 0;
+    d->opens = d->reads = d->hello_consumed = 0;
+    bbs_init(&d->sah);
+}
+
+/* bb_sahara_open: reset the device side and queue one Hello per open. */
+static void stage_dev_open(struct stage_dev *d) {
+    uint8_t tmp[64];
+    d->opens++;
+    bbs_init(&d->sah);
+    if (bbs_hello(tmp, sizeof tmp) != 0) {
+        d->hello_queued++;
+        d->sah.state = BBS_WAIT_HELLO_RESP;
+    }
+}
+
+/* A host read drains one queued frame; with nothing queued the read stays pending (no data). */
+static uint32_t stage_dev_read(struct stage_dev *d, uint8_t *o, uint32_t room) {
+    if (d->hello_queued == 0) return 0;
+    d->reads++;
+    d->hello_queued--;
+    d->hello_consumed++;
+    return bbs_hello(o, room);
+}
+
+/* First-stage BHI image push on pbl: the fixed device advances PBL->SBL and publishes sahara. */
+static void stage_dev_send_image(struct stage_dev *d) {
+    if (d->fixed) {
+        d->stage = bbs_stage_on_image(d->stage);
+        if (bbs_sahara_published(d->stage)) d->sahara_published = 1;
+    }
+}
+
+/* Host: sendImage, then scan-open matchable sahara; programmer connect (read Hello + exchange) only at SBL. 16 attempts. */
+static int run_host(struct stage_dev *d) {
+    uint8_t host[8192], dev[8192];
+    uint32_t n, want;
+    struct bbs_result r;
+    stage_dev_send_image(d);
+    for (int attempt = 0; attempt < 16; attempt++) {
+        if (d->sahara_published) stage_dev_open(d);          /* scan opens matchable sahara, no read */
+        if (d->stage < BBS_EXEC_SBL || !d->sahara_published) continue;   /* programmer not reached: never reads */
+        n = stage_dev_read(d, dev, sizeof dev);              /* connect: read the queued Hello */
+        if (n != 48 || bbs_rd32(dev) != BBS_CMD_HELLO) continue;
+        n = sah_hello_resp(host);
+        r = bbs_host_write(&d->sah, host, n, dev, sizeof dev);
+        if (r.action != BBS_SEND || bbs_rd32(dev) != BBS_CMD_READ_DATA) continue;
+        want = bbs_rd32(dev + 16);
+        memset(host, 0xA5, want);
+        r = bbs_host_write(&d->sah, host, want, dev, sizeof dev);        /* payload -> End */
+        if (r.action != BBS_SEND || bbs_rd32(dev) != BBS_CMD_END_IMAGE) continue;
+        n = sah_done(host);
+        r = bbs_host_write(&d->sah, host, n, dev, sizeof dev);           /* Done -> DoneResponse */
+        if (r.action == BBS_SEND && bbs_rd32(dev) == BBS_CMD_DONE_RESP && bbs_rd32(dev + 8) == BBS_MODE_COMPLETE) {
+            d->stage = bbs_stage_on_complete(d->stage);                  /* SBL->AMSS */
+            return 1;
+        }
+    }
+    return 0;   /* stall: Hello never consumed */
+}
+
+static void test_sahara_staging(void) {
+    /* the shipped inline gate */
+    assert(bbs_sahara_published(BBS_EXEC_PBL) == 0);
+    assert(bbs_sahara_published(BBS_EXEC_SBL) == 1);
+    assert(bbs_sahara_published(BBS_EXEC_AMSS) == 1);
+    assert(bbs_stage_on_image(BBS_EXEC_PBL) == BBS_EXEC_SBL);
+    assert(bbs_stage_on_image(BBS_EXEC_SBL) == BBS_EXEC_SBL);
+    assert(bbs_stage_on_image(BBS_EXEC_AMSS) == BBS_EXEC_AMSS);
+    assert(bbs_stage_on_complete(BBS_EXEC_PBL) == BBS_EXEC_AMSS);
+    assert(bbs_stage_on_complete(BBS_EXEC_SBL) == BBS_EXEC_AMSS);
+    assert(bbs_stage_on_complete(BBS_EXEC_AMSS) == BBS_EXEC_AMSS);
+
+    /* fixed: sahara held at boot, published at SBL, host reads Hello, exchange completes, stage reaches AMSS */
+    struct stage_dev fix;
+    stage_dev_init(&fix, 1);
+    assert(fix.sahara_published == 0);
+    assert(run_host(&fix) == 1);
+    assert(fix.opens == 1 && fix.reads == 1 && fix.hello_consumed == 1 && fix.hello_queued == 0);
+    assert(fix.stage == BBS_EXEC_AMSS && fix.sah.state == BBS_COMPLETE);
+
+    /* de-fix sensitivity counter-proof: publish at boot + no stage advance reproduces round 1 (opens 16, queued 16, reads 0) */
+    struct stage_dev bug;
+    stage_dev_init(&bug, 0);
+    assert(bug.sahara_published == 1);
+    assert(run_host(&bug) == 0);
+    assert(bug.opens == 16 && bug.reads == 0 && bug.hello_consumed == 0 && bug.hello_queued == 16);
+    assert(bug.stage == BBS_EXEC_PBL);
+}
+
 int main(void) {
     test_qmux();
     test_board();
     test_device_tree_node();
     test_sahara();
+    test_sahara_staging();
     puts("bb bridge host test: PASS");
     return 0;
 }
@@ -437,15 +550,15 @@ struct IOExternalMethodArguments {
 };
 struct IOExternalMethodDispatch {};
 struct OSObject {};
-struct bb_channel { void *owner; unsigned opens; };
+struct bb_channel { unsigned openers, opens, start_calls; };
 static bb_channel bb_ch[1];
 static uint64_t bb_images;
 static int bb_lock;
 static void IOLockLock(int) {}
 static void IOLockUnlock(int) {}
 static void IOLog(const char *, ...) {}
-static void bb_cancel_reads(uint32_t, void *, bool) {}
 static void bb_sahara_open(uint32_t) {}
+static void bb_enter_sbl(void) {}
 static uint64_t expected[3];
 static unsigned sends, releases;
 static bool owned, fail_send;
@@ -460,7 +573,8 @@ struct AnnibaleBBAsync {
 };
 class AppleBasebandPCIUserClient {
     uint32_t fChannel = 0;
-    void closeChannel() {}
+    bool fOpen = false;
+    void cancelReads(bool) {}
     IOReturn write(IOExternalMethodArguments *) { return 0; }
     IOReturn read(IOExternalMethodArguments *) { return 0; }
     IOReturn readRegister(IOExternalMethodArguments *) { return 0; }
@@ -518,14 +632,227 @@ int main() {
     src = Path(tmp) / "start-channel.cpp"
     exe = Path(tmp) / "start-channel"
     src.write_text(source)
-    subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                    "-I", str(DEV), str(src), "-o", str(exe)], check=True)
+    subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-const-variable",
+                    "-fsanitize=address,undefined", "-I", str(DEV), str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
     print("bb selector 7 wake-port ownership: PASS")
 
 
+
+def check_sahara_staging():
+    """The publish/open-read wiring: sahara held until SBL, published on the first BHI sendImage, bootstage window set."""
+    sah = (DEV / "annibale_bb_sahara.h").read_text()
+    for sym in ("enum bbs_exec_stage", "BBS_EXEC_PBL = 0", "BBS_EXEC_SBL = 1", "BBS_EXEC_AMSS = 2",
+                "bbs_sahara_published", "bbs_stage_on_image", "bbs_stage_on_complete"):
+        assert sym in sah, f"annibale_bb_sahara.h missing {sym}"
+    clients = (IOKIT / "AnnibaleBasebandClients.inc").read_text()
+    cpp = (IOKIT / "AnnibaleBaseband.cpp").read_text()
+    # sahara held unregistered at boot, still counted so the node is made
+    start = body(IOKIT / "AnnibaleBasebandClients.inc", "annibale_bb_start")
+    assert "bb_exec_stage = BBS_EXEC_PBL;" in start
+    assert "if (c == BBB_SAHARA)" in start and "bb_sahara_if = interface;" in start and "interface = NULL;" in start
+    assert "&bb_control_svc" in start and "bb_bootstage_prop(bb_exec_stage);" in start
+    # the held interface is registered only in bb_enter_sbl, outside bb_lock
+    enter = clients[clients.index("bb_enter_sbl(void)\n{"):].split("\n}\n", 1)[0]
+    assert "bbs_stage_on_image" in enter and "registerService();" in enter and "bb_bootstage_prop" in enter
+    assert enter.index("IOLockUnlock(bb_lock);") < enter.index("registerService();")
+    # first-stage BHI sendImage on pbl triggers PBL->SBL
+    dispatch = clients[clients.index("IOReturn\nAppleBasebandPCIUserClient::externalMethod"):].split("\n}\n", 1)[0]
+    assert "if (fChannel == BBB_PBL)" in dispatch and "bb_enter_sbl();" in dispatch
+    # bootstage property window on the control service
+    assert 'setProperty("bootstage"' in clients and "OSNumber::withNumber" in clients
+    # SBL->AMSS when the image transfer completes
+    assert "bb_sahara_stage_complete();" in cpp and "if (bb_sahara.state == BBS_COMPLETE)" in cpp
+    complete = clients[clients.index("bb_sahara_stage_complete(void)\n{"):].split("\n}\n", 1)[0]
+    assert "bbs_stage_on_complete" in complete
+    # forward declarations precede the #include of Clients.inc
+    assert cpp.index("static void bb_enter_sbl(void);") < cpp.index('#include "AnnibaleBasebandClients.inc"')
+    assert cpp.index("static void bb_sahara_stage_complete(void);") < cpp.index('#include "AnnibaleBasebandClients.inc"')
+    print("bb sahara exec-stage publish wiring: PASS")
+
+
+def grab(text, name):
+    """A C/C++ function definition: its return-type line, signature and brace-matched body."""
+    idx = text.index("\n" + name + "(")
+    ret_start = text.rfind("\n", 0, idx) + 1
+    brace = text.index("\n{\n", idx)
+    depth, i = 1, brace + 3
+    while depth:
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+        i += 1
+    return text[ret_start:i]
+
+
+def check_shared_open_read(tmp):
+    """The open->read read-trigger contract: stock shares one channel across pci_client and pci_bh.
+
+    The bottom-half client opens and posts the Hello read separately from the top-half client. With the old single-owner
+    gate the bh open returned ExclusiveAccess and its read returned NotOpen, so Hello queued unconsumed (round 2: sahara
+    opens 16, reads 0). The fix lets a second opener succeed and any client read an open channel. This exercises the real
+    open/read/close/queue/completion source, including the Hello response and last close.
+    """
+    cpp = (IOKIT / "AnnibaleBaseband.cpp").read_text()
+    clients = (IOKIT / "AnnibaleBasebandClients.inc").read_text()
+    structs = cpp[cpp.index("struct bb_frame {"):cpp.index("struct bb_tx {")]
+    funcs = "\n".join(grab(cpp, n) for n in (
+        "bb_push", "bb_pop", "bb_sahara_open", "bb_host_write", "bb_copy_reference", "bb_is_async", "bb_reply",
+        "bb_finish_read", "bb_complete", "bb_detach_reads"))
+    read_m = grab(clients, "AppleBasebandPCIUserClient::read")
+    close_m = grab(clients, "AppleBasebandPCIUserClient::cancelReads")
+    dispatch = clients[clients.index("IOReturn\nAppleBasebandPCIUserClient::externalMethod"):].split("\n}\n", 1)[0] + "\n}\n"
+
+    prelude = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include "annibale_bb_board.h"
+#include "annibale_bb_sahara.h"
+constexpr uint32_t BB_FRAME_MAX = 65536u, BB_QUEUE = 1024u, BB_READS = 8u, BB_SYNC_READ_SECONDS = 30u;
+using IOReturn = int;
+using io_user_reference_t = uint64_t;
+constexpr unsigned kOSAsyncRef64Count = 8;
+using OSAsyncReference64 = io_user_reference_t[kOSAsyncRef64Count];
+constexpr uint64_t MACH_PORT_NULL = 0;
+constexpr IOReturn kIOReturnSuccess = 0, kIOReturnBadArgument = 1, kIOReturnExclusiveAccess = 2,
+    kIOReturnUnsupported = 3, kIOReturnNotOpen = 4, kIOReturnNoResources = 5, kIOReturnVMError = 6,
+    kIOReturnAborted = 7, kIOReturnTimeout = 8, kIOReturnOverrun = 9;
+constexpr int kIODirectionIn = 1, kIODirectionOut = 0;
+constexpr int THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1, THREAD_INTERRUPTIBLE = 0;
+constexpr int kSecondScale = 1000000000;
+using task_t = void *;
+struct IOExternalMethodArguments {
+    uint64_t asyncWakePort; io_user_reference_t *asyncReference; uint32_t asyncReferenceCount;
+    uint32_t scalarInputCount, scalarOutputCount; uint64_t *scalarInput, *scalarOutput;
+    void *structureInput; uint32_t structureInputSize; void *structureOutput; uint32_t structureOutputSize;
+    void *structureOutputDescriptor;
+};
+struct IOExternalMethodDispatch {};
+struct OSObject {};
+static int bb_lock;
+static void IOLockLock(int) {}
+static void IOLockUnlock(int) {}
+static void IOLockWakeup(int, void *, bool) {}
+static int IOLockSleepDeadline(int, void *, uint64_t, int) { return THREAD_TIMED_OUT; }
+static void clock_interval_to_deadline(uint32_t, int, uint64_t *d) { *d = 0; }
+static void IOLog(const char *, ...) {}
+static void *IOMallocData(size_t n) { return malloc(n); }
+static void IOFreeData(void *p, size_t) { free(p); }
+static uint8_t captured[4096]; static uint32_t captured_len; static IOReturn last_result; static unsigned completions;
+struct IOMemoryDescriptor {
+    uint64_t addr; uint32_t len;
+    static IOMemoryDescriptor *withAddressRange(uint64_t a, uint32_t l, int, task_t) {
+        auto *m = new IOMemoryDescriptor(); m->addr = a; m->len = l; return m;
+    }
+    IOReturn prepare() { return kIOReturnSuccess; }
+    uint32_t writeBytes(uint32_t, const void *data, uint32_t n) {
+        if (n <= sizeof(captured)) { memcpy(captured, data, n); captured_len = n; } return n;
+    }
+    void complete() {}
+    void release() { delete this; }
+};
+static void bb_complete(unsigned, unsigned);
+using thread_call_param_t = unsigned;
+using thread_call_t = void *;
+static thread_call_t bb_complete_call = (thread_call_t)1;
+static void thread_call_enter(thread_call_t) { bb_complete(0, 0); }
+static uint8_t bb_out[BB_FRAME_MAX];
+static struct bbs_dev bb_sahara;
+static uint64_t bb_images;
+static void bb_host_qmux(uint32_t, const uint8_t *, uint32_t) {}
+static void bb_sahara_stage_complete(void) {}
+static void bb_enter_sbl(void) {}
+static IOReturn bb_copy_out(IOExternalMethodArguments *, const uint8_t *, uint32_t) { return kIOReturnSuccess; }
+struct AnnibaleBBAsync {
+    static IOReturn send(OSAsyncReference64, IOReturn result, io_user_reference_t *args, uint32_t) {
+        last_result = result; ++completions; if (args) captured_len = (uint32_t)args[0]; return kIOReturnSuccess;
+    }
+};
+struct IOUserClient { static IOReturn releaseAsyncReference64(OSAsyncReference64) { return kIOReturnSuccess; } };
+template<class T> static void OSSafeReleaseNULL(T *&p) { if (p) { p->release(); p = nullptr; } }
+'''
+    glue = structs + "\nstatic bb_channel bb_ch[BBB_CHANNEL_COUNT];\n" + funcs + "\n"
+    ucclass = r'''
+class AppleBasebandPCIUserClient {
+public:
+    task_t fTask = (task_t)0x9000;
+    uint32_t fChannel = BBB_SAHARA;
+    bool fOpen = false;
+    uint64_t fReadEpoch = 0;
+    void cancelReads(bool);
+    IOReturn read(IOExternalMethodArguments *);
+    IOReturn write(IOExternalMethodArguments *) { return kIOReturnSuccess; }
+    IOReturn readRegister(IOExternalMethodArguments *) { return kIOReturnSuccess; }
+    static IOReturn releaseAsyncReference64(OSAsyncReference64) { return kIOReturnSuccess; }
+    IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *, OSObject *, void *);
+};
+'''
+    body = read_m + "\n" + close_m + "\n" + dispatch + "\n"
+    helpers = r'''
+static uint64_t ref_store[8];
+static IOExternalMethodArguments mkread(uint64_t addr, uint64_t len) {
+    IOExternalMethodArguments a{};
+    a.asyncWakePort = 0x200; a.asyncReference = ref_store; a.asyncReferenceCount = 3;
+    ref_store[0] = 0x201; ref_store[1] = 42; ref_store[2] = 100;
+    static uint64_t sc[2]; sc[0] = addr; sc[1] = len;
+    a.scalarInputCount = 2; a.scalarInput = sc; return a;
+}
+static IOReturn open_uc(AppleBasebandPCIUserClient &c) {
+    IOExternalMethodArguments a{}; uint64_t opt = 0; a.scalarInputCount = 1; a.scalarInput = &opt;
+    return c.externalMethod(BBB_IF_OPEN, &a, nullptr, nullptr, nullptr);
+}
+'''
+    scenario_fixed = helpers + r'''
+int main() {
+    AppleBasebandPCIUserClient top, bh;   /* pci_client and pci_bh: two connections, one sahara channel */
+    bb_channel *ch = &bb_ch[BBB_SAHARA];
+    { auto a = mkread(0x1000, 48); assert(bh.read(&a) == kIOReturnNotOpen); }   /* read before any open */
+    assert(ch->rd_notopen == 1 && ch->reads_posted == 0);
+    assert(open_uc(top) == kIOReturnSuccess);
+    assert(open_uc(bh) == kIOReturnSuccess);          /* shared open: second opener succeeds */
+    assert(ch->openers == 2 && ch->opens == 2 && ch->count == 1);   /* one Hello for the exchange */
+    { auto a = mkread(0x1000, 48); assert(bh.read(&a) == kIOReturnSuccess); }   /* bh posts the Hello read */
+    assert(ch->reads_posted == 1 && ch->count == 0 && completions == 1);
+    assert(captured_len == 48 && bbs_rd32(captured) == BBS_CMD_HELLO);
+    { uint8_t hr[48] = {0}; bbs_wr32(hr, BBS_CMD_HELLO_RESP); bbs_wr32(hr + 4, 48);
+      bb_host_write(BBB_SAHARA, hr, 48); }            /* top writes HelloResponse -> device ReadData */
+    assert(ch->count == 1);
+    { auto a = mkread(0x2000, 20); assert(bh.read(&a) == kIOReturnSuccess); }
+    assert(ch->reads_posted == 2 && captured_len == 20 && bbs_rd32(captured) == BBS_CMD_READ_DATA
+           && bbs_rd32(captured + 8) == BBS_IMAGE_ID);
+    { auto a = mkread(0x3000, 64); assert(bh.read(&a) == kIOReturnSuccess); }   /* a pending bh read */
+    assert(ch->reads_waiting == 1);
+    top.cancelReads(true);
+    assert(ch->openers == 1 && ch->reads_waiting == 1);   /* top close leaves the bh read pending */
+    bh.cancelReads(true);
+    assert(ch->openers == 0 && ch->reads_waiting == 0);   /* last close aborts the remaining read */
+    assert(open_uc(top) == kIOReturnSuccess);
+    assert(open_uc(top) == kIOReturnSuccess && ch->openers == 1 && ch->count == 1);
+    top.cancelReads(true);
+    assert(open_uc(top) == kIOReturnSuccess && ch->count == 1);
+    auto hello = mkread(0x1000, 48);
+    assert(bh.read(&hello) == kIOReturnSuccess && bbs_rd32(captured) == BBS_CMD_HELLO);
+    assert(ch->count == 0);
+    top.cancelReads(true);
+    printf("bb shared-open read-trigger (fixed): PASS\n");
+    return 0;
+}
+'''
+    fixed = prelude + glue + ucclass + body + scenario_fixed
+    src = Path(tmp) / "shared-open.cpp"; exe = Path(tmp) / "shared-open"
+    src.write_text(fixed)
+    subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                    "-Wno-unused-const-variable", "-fsanitize=address,undefined", "-I", str(DEV), str(src), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+
+
 def main():
     check_node_order()
+    check_sahara_staging()
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "t.c"
         exe = Path(tmp) / "t"
@@ -536,6 +863,7 @@ def main():
             subprocess.run(cmd, check=True)
             subprocess.run([str(exe)], check=True)
         check_start_channel(tmp)
+        check_shared_open_read(tmp)
     return 0
 
 
