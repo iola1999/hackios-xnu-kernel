@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -467,7 +468,7 @@ static uint32_t sim_output_flags, sim_poll_flags, sim_drain_flags;
 static uint64_t sim_output_tag;
 static unsigned sim_decode_calls, sim_flush_calls;
 static uint64_t delayed_tag;
-static uint8_t last_submitted_bs[256];
+static uint8_t last_submitted_bs[4u * 1024u * 1024u];
 static uint32_t last_submitted_len;
 
 static int iris_sys_open(const char *path, int flags) {
@@ -746,6 +747,18 @@ static void test_hevc_format(VTDecoderSessionRef session) {
 	puts("PASS: hvc1 and hev1 agree on 8-bit playback, Main 10 negotiation, reset and in-band format rejection");
 }
 
+static uint8_t *read_fixture(const char *path, size_t *len) {
+	FILE *file = fopen(path, "rb");
+	assert(file && fseek(file, 0, SEEK_END) == 0);
+	long size = ftell(file);
+	assert(size > 0 && size <= IRIS_VT_BITSTREAM_CAP + 1 && fseek(file, 0, SEEK_SET) == 0);
+	uint8_t *bytes = malloc((size_t)size);
+	assert(bytes && fread(bytes, 1, (size_t)size, file) == (size_t)size);
+	assert(fclose(file) == 0);
+	*len = (size_t)size;
+	return bytes;
+}
+
 int main(int argc, char **argv) {
 	uintptr_t session_words[4] = { 0x101, 0x202, 0x303, 0 };
 	const uintptr_t original_words[4] = { 0x101, 0x202, 0x303, 0 };
@@ -785,6 +798,40 @@ int main(int argc, char **argv) {
 	CFTypeRef hw_prop = NULL;
 	assert(vt->base_class->copy_property(dec_obj, "UsingHardwareAcceleratedVideoDecoder", NULL, &hw_prop) == noErr);
 	assert(hw_prop == kCFBooleanTrue);
+
+	if ((argc == 5 || argc == 6) && strcmp(argv[1], "multislice") == 0) {
+		struct fake_fmt fmt = { .sub = kCMVideoCodecType_H264, .w = 1920, .h = 1080 };
+		fmt.cfg.bytes = read_fixture(argv[2], &fmt.cfg.len);
+		struct fake_sample sample = {0};
+		sample.bytes = read_fixture(argv[3], &sample.len);
+		size_t expected_len = 0;
+		uint8_t *expected = read_fixture(argv[4], &expected_len);
+		assert(vt->derived_class->start_session(dec_obj, sess, &fmt) == noErr);
+		if (argc == 6) {
+			struct fake_sample first = {0};
+			first.bytes = read_fixture(argv[5], &first.len);
+			assert(vt->derived_class->decode_frame(dec_obj, (void *)(uintptr_t)1, &first, 0, NULL) == noErr);
+			free((void *)first.bytes);
+			sample.not_sync = true;
+		}
+		unsigned submitted = sim_decode_calls;
+		int emitted = emit_calls;
+		OSStatus status = vt->derived_class->decode_frame(dec_obj, (void *)(uintptr_t)2, &sample, 0, NULL);
+		if (expected_len <= 4u * 1024u * 1024u - 512u) {
+			assert(status == noErr && sim_decode_calls == submitted + 1 && last_submitted_len == expected_len);
+			assert(memcmp(last_submitted_bs, expected, expected_len) == 0);
+		} else {
+			assert(status == kVTVideoDecoderBadDataErr && sim_decode_calls == submitted);
+			assert(emit_calls == emitted + 1 && emitted_flags[emitted] == kVTDecodeInfo_FrameDropped);
+		}
+		assert(vt->base_class->invalidate(dec_obj) == noErr);
+		vt->base_class->finalize(dec_obj);
+		CFRelease(dec_obj);
+		free((void *)fmt.cfg.bytes);
+		free((void *)sample.bytes);
+		free(expected);
+		return 0;
+	}
 
 	/* 4. Start session with avcC (SPS={0x67,0x42,0x00,0x1e}, PPS={0x68,0xce,0x3c,0x80}) */
 	static const uint8_t avcc[] = {
@@ -941,6 +988,82 @@ def run_vt(directory: Path, vt_code=None, args=(), label='vt_test') -> subproces
     return subprocess.run([str(binary), *args], capture_output=True, text=True)
 
 
+def check_multislice(directory):
+    if not shutil.which('ffmpeg'):
+        print('SKIP: multislice AVC encoder fixture requires ffmpeg with libx264')
+        return
+    encoders = subprocess.check_output(['ffmpeg', '-hide_banner', '-encoders'], text=True)
+    if ' libx264 ' not in encoders:
+        print('SKIP: multislice AVC encoder fixture requires libx264')
+        return
+    stream = subprocess.check_output([
+        'ffmpeg', '-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i',
+        'testsrc2=s=1920x1080:r=1,noise=alls=40:all_seed=1', '-frames:v', '2',
+        '-c:v', 'libx264', '-threads', '1', '-preset', 'ultrafast', '-qp', '13',
+        '-x264-params', 'aud=1:slice-max-size=900', '-f', 'h264', 'pipe:1',
+    ])
+    nals = [n for n in re.split(b'\x00\x00\x00?\x01', stream) if n]
+    sps, pps = (next(n for n in nals if n[0] & 31 == kind) for kind in (7, 8))
+    split = [i for i, n in enumerate(nals) if n[0] & 31 == 9]
+    assert len(split) == 2 and split[0] == 0
+    first = [n for n in nals[:split[1]] if n[0] & 31 not in (7, 8, 9)]
+    second = nals[split[1] + 1:]
+    assert len(first) > 512 and any(n[0] & 31 == 1 for n in second)
+
+    def annexb(items):
+        return b''.join(b'\x00\x00\x00\x01' + n for n in items)
+
+    def sized(n, width):
+        return len(n).to_bytes(width, 'big') + n
+
+    config = directory / 'multislice.avcc'
+    sample = directory / 'multislice.sample'
+    warmup = directory / 'multislice.first'
+    expected = directory / 'multislice.annexb'
+    binary = directory / 'vt_multislice'
+    limit = 4 * 1024 * 1024 - 512
+    for width, inter in [(2, False), (4, False), (4, True)]:
+        config.write_bytes(bytes([1]) + sps[1:4] + bytes([0xfc | (width - 1), 0xe1]) +
+                           sized(sps, 2) + bytes([1]) + sized(pps, 2))
+        warmup.write_bytes(b''.join(sized(n, width) for n in first))
+        prefix = [] if inter else [sps, pps]
+        media = second if inter else first
+        base_len = len(annexb([*prefix, *media]))
+        for output_len in (base_len, limit, limit + 1, 4 * 1024 * 1024):
+            frame = media.copy()
+            if output_len != base_len:
+                # Each filler NAL has a header, ff bytes and rbsp_trailing_bits.
+                count = 8192
+                each, extra = divmod(output_len - base_len, count)
+                assert each >= 6
+                frame += [b'\x0c' + b'\xff' * (each - 6 + (i < extra)) + b'\x80' for i in range(count)]
+            sample.write_bytes(b''.join(sized(n, width) for n in frame))
+            output = annexb([*prefix, *frame])
+            assert len(output) == output_len
+            expected.write_bytes(output)
+            reference_stream = annexb([sps, pps, *first]) + output if inter else output
+            subprocess.run(['ffmpeg', '-nostdin', '-loglevel', 'error', '-xerror',
+                            '-f', 'h264', '-i', 'pipe:0', '-f', 'null', '-'],
+                           input=reference_stream, check=True)
+            args = ['multislice', config, sample, expected]
+            if inter:
+                args.append(warmup)
+            if binary.exists():
+                result = subprocess.run([binary, *args], capture_output=True, text=True)
+            else:
+                result = run_vt(directory, args=args, label=binary.name)
+            assert result.returncode == 0, result.stderr
+            print(f'PASS: width={width} inter={inter} input={sample.stat().st_size} output={output_len}')
+
+
+
+
+if __name__ == '__main__' and sys.argv[1:] == ['--multislice']:
+    with tempfile.TemporaryDirectory() as tmp:
+        check_multislice(Path(tmp))
+    raise SystemExit(0)
+
+
 if __name__ == '__main__' and sys.argv[1:] == ['--hevc-format']:
     with tempfile.TemporaryDirectory(prefix='iris-hevc-format-') as tmp:
         result = run_vt(Path(tmp), args=('hevc-format',))
@@ -979,6 +1102,7 @@ with tempfile.TemporaryDirectory(prefix='iris-safety-') as tmp:
     assert hevc.returncode == 0, hevc.stderr
     print(hevc.stdout.strip())
 
+    check_multislice(directory)
     vt_res = run_vt(directory)
     assert vt_res.returncode == 0, vt_res.stderr
     for stage in ('create codec=', 'create class=', 'create result=', 'start decoder=', 'start result=', 'decode session_id='):
