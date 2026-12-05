@@ -36,8 +36,8 @@ void annibale_bt_uart_take(uint32_t length);
 void annibale_bt_uart_status(const char *when);
 void annibale_bt_hex(const char *what, const uint8_t *data, uint32_t length);
 
-/* WCN7850 vendor command 0xFC48 baud rate transition sequence */
-bool annibale_bt_hci_set_baudrate(uint32_t baud);
+/* Hold RFR inactive during a controller baud transition, then restore automatic flow control. */
+void annibale_bt_uart_flow_control(bool enabled);
 
 /* bt=4 (annibale_bt_ios.c): /dev/uart.bluetooth, com.apple.uart.sk.bluetooth and the Skywalk nexus for bluetoothd */
 void annibale_bt_ios_early(void);

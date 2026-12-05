@@ -116,6 +116,7 @@ static const uint32_t s6_parent_hz[8] = { 19200000, 600000000, 0, 0, 0, 0, 30000
 static vm_offset_t gcc, tlmm, se;
 static uint32_t se_hz, se_clock_select;
 static uint32_t current_baud = BT_BAUD;
+static uint32_t uart_oversampling = 16;
 static uint32_t rx_fifo_overruns;
 SYSCTL_DECL(_kern_annibale);
 SYSCTL_UINT(_kern_annibale, OID_AUTO, bt_uart_baud, CTLFLAG_RD | CTLFLAG_LOCKED, &current_baud, 0,
@@ -359,17 +360,25 @@ annibale_bt_uart_config(uint32_t oversampling)
 	wr(se + SE_GENI_S_CLK_CFG, divider << 4 | 1);
 	wr(se + SE_GENI_S_CMD0, UART_START_READ << OPCODE_SHIFT);
 	rx_len = 0;
+	uart_oversampling = oversampling;
 	current_baud = BT_BAUD;
 	bt_say("bt: uart: %u 8N1 RTS/CTS, oversampling %u, divider %u of %u Hz, RX FIFO %u words\n", BT_BAUD,
 	    oversampling, divider, se_hz, rx_depth);
 	return true;
 }
 
+void
+annibale_bt_uart_flow_control(bool enabled)
+{
+	wr(se + SE_UART_MANUAL_RFR, enabled ? 0 : ((1u << 31) | (1u << 1)));
+	wr(se + SE_UART_TX_TRANS_CFG, enabled ? 0 : (1u << 1));
+}
+
 bool
 annibale_bt_uart_set_baud(uint32_t baud)
 {
 	vm_offset_t r = gcc + GCC_QUP2_S6_RCG;
-	uint32_t oversampling = 16;
+	uint32_t oversampling = uart_oversampling;
 	uint32_t divider, rx_depth;
 
 	if (baud != 115200u && baud != 3000000u) {
@@ -392,13 +401,8 @@ annibale_bt_uart_set_baud(uint32_t baud)
 		}
 		bt_say("bt: clock: s6 DFS preset %u selected for %u baud (%u Hz)\n", se_clock_select, baud, se_hz);
 	} else if (baud == 3000000u) {
-		/*
-		 * 3 Mbaud transition:
-		 * S6 parent GPLL0 even is 300,000,000 Hz.
-		 * 3,000,000 * 16 = 48,000,000 Hz (48 MHz).
-		 * M / N = 48 / 300 = 4 / 25.
-		 */
-		uint32_t m = 4, n = 25, d = 2 * (n - m), mask = 0xffff;
+		/* The 300 MHz parent supplies 48 or 96 MHz for the oversampling seen at ROM startup. */
+		uint32_t m = oversampling / 4u, n = 25, d = n, mask = 0xffff;
 
 		wr(r + 8, m & mask);
 		wr(r + 0xc, ~(n - m) & mask);
@@ -432,7 +436,7 @@ annibale_bt_uart_set_baud(uint32_t baud)
 	}
 
 	if ((rd(r) & 1) || se_hz == 0 || se_hz % (baud * oversampling) != 0) {
-		bt_say("bt: stop: clock: s6 rate %u Hz cannot divide into %u x 16\n", se_hz, baud);
+		bt_say("bt: stop: clock: s6 rate %u Hz cannot divide into %u x %u\n", se_hz, baud, oversampling);
 		return false;
 	}
 

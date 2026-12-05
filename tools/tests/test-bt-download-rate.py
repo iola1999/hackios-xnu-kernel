@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Exercise the ROM speed change and NVM transport tag using the production HCI code."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[2]
+source = (root / "xnu/files/bsd/dev/annibale/annibale_bt_hci.c").read_text()
+
+
+def function(name):
+    start = source.index("static bool\n" + name + "(")
+    return source[start:source.index("\n}", start) + 2]
+
+
+constants = [line for line in source.splitlines()
+             if line.startswith(("#define OP_QCA_SET_BAUDRATE", "#define QCA_BAUDRATE_", "#define NVM_TAG_"))]
+stubs = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#define BT_BAUD 115200u
+#define BT_BAUD_HIGH 3000000u
+#define bt_say(...) ((void)0)
+static struct { uint32_t soc; uint16_t rom; } chip = {5, 1};
+static uint32_t requested, host_baud;
+static bool enabled = true, tx_ok, host_ok, version_ok, change_chip;
+static unsigned step;
+static bool PE_parse_boot_argn(const char *name, uint32_t *v, unsigned size) {
+    assert(strcmp(name, "bt_baud") == 0 && size == sizeof(*v));
+    *v = requested;
+    return requested != 0;
+}
+static void annibale_bt_uart_flow_control(bool value) {
+    assert(value != enabled);
+    enabled = value;
+}
+static bool hci_send(uint16_t op, const uint8_t *p, unsigned n) {
+    assert(!enabled && step++ == 0 && host_baud == 115200);
+    assert(op == 0xfc48 && n == 1 && p[0] == 0x0e);
+    return tx_ok;
+}
+static void ms(unsigned value) {
+    assert(!enabled && step++ == 1 && value >= 1 && value <= 10);
+}
+static bool annibale_bt_uart_set_baud(uint32_t rate) {
+    assert(!enabled && step++ == 2 && rate == 3000000);
+    if (host_ok) {
+        host_baud = rate;
+    }
+    return host_ok;
+}
+static uint32_t annibale_bt_uart_get_baud(void) { return host_baud; }
+static bool rom_version(const char *when) {
+    (void)when;
+    assert(enabled && step++ == 3 && host_baud == 3000000);
+    if (change_chip) {
+        chip.rom++;
+    }
+    return version_ok;
+}
+static void AnnibaleBTGetAddress(uint8_t out[6]) { memset(out, 0, 6); }
+"""
+cases = r"""
+int main(void) {
+    uint8_t tag[18] = {2, 14, 0, 0, 17, 0, 2, 0};
+    tag[16] = 0x81;
+    tag[17] = 0x11;
+    for (unsigned mode = 0; mode < 6; mode++) {
+        host_baud = 115200;
+        step = 0;
+        requested = mode ? 3000000 : 0;
+        tx_ok = mode != 2;
+        host_ok = mode != 3;
+        version_ok = mode != 4;
+        change_chip = mode == 5;
+        assert(select_download_rate() == (mode < 2));
+        assert(enabled);
+        if (mode < 2) {
+            struct edit edits[12];
+            unsigned count;
+            assert(step == (mode ? 4u : 0u));
+            assert(nvm_edits(tag, sizeof(tag), edits, &count) && count == 2);
+            assert(edits[0].at == 16 && edits[0].value == 1);
+            assert(edits[1].at == 17 && edits[1].value == (mode ? 0x0e : 0));
+        }
+    }
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    unit = Path(tmp) / "rate.c"
+    binary = unit.with_suffix("")
+    edit = source[source.index("struct edit {"):source.index("};", source.index("struct edit {")) + 2]
+    unit.write_text("\n".join([stubs, *constants, edit, function("nvm_edits"),
+                               function("select_download_rate"), cases]))
+    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                    str(unit), "-o", str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)

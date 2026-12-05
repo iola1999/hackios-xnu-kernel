@@ -136,6 +136,9 @@ IOS_HARNESS = r"""
 #define IBS_SLEEP_IND  0xfe
 #define NSEC_PER_MSEC  1000000ULL
 #define NVM_TAG_BD_ADDR    2
+#define BT_BAUD_HIGH 3000000u
+#define QCA_BAUDRATE_3000000 0x0e
+#define QCA_BAUDRATE_115200 0
 #define NVM_TAG_HCI        17
 #define NVM_TAG_DEEP_SLEEP 27
 #ifndef __unused
