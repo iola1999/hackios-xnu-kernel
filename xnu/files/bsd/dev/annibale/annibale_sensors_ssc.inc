@@ -61,7 +61,23 @@ static struct ssc_suid ssc_als_suid, ssc_prox_suid, ssc_accel_suid;
 static uint32_t ssc_resp_logs, ssc_als_logs, ssc_prox_logs, ssc_ind_count, ssc_rx_diag_logs;
 static uint32_t ssc_cfg_logs, ssc_accel_count;
 static int32_t ssc_accel_milli[3];   /* latest accel sample, milli m/s^2 in the sensor frame */
-static uint64_t ssc_accel_ts;
+static uint64_t ssc_accel_ts, ssc_accel_status;
+
+static int
+ssc_accel_snapshot(struct annibale_accel_snapshot_v1 *out)
+{
+	lck_mtx_lock(&sensors_lck);
+	if (!ssc_srv_up || !ssc_accel_suid.valid || !ssc_accel_ts) {
+		lck_mtx_unlock(&sensors_lck);
+		return EAGAIN;
+	}
+	out->received_at = ssc_accel_ts;
+	out->ssc_status = ssc_accel_status;
+	out->sequence = ssc_accel_count;
+	memcpy(out->sensor_xyz_milli, ssc_accel_milli, sizeof(out->sensor_xyz_milli));
+	lck_mtx_unlock(&sensors_lck);
+	return 0;
+}
 
 /* Integer-only IEEE-754 binary32 -> non-negative integer conversion (safe in XNU kernel context). */
 static uint32_t
@@ -477,21 +493,31 @@ ssc_handle_physical_config(const struct ssc_suid *uid, const uint8_t *buf, size_
 
 /* sns_std_sensor_event data[0..2]: x, y, z in m/s^2. */
 static void
-ssc_handle_accel_sample(const uint32_t *f32, uint32_t n, uint64_t status)
+ssc_handle_accel_sample(const struct ssc_suid *uid, const uint32_t *f32, uint32_t n, uint64_t status)
 {
 	if (n < 3u) {
 		return;
 	}
+	for (uint32_t i = 0; i < 3u; i++) {
+		if (((f32[i] >> 23) & 0xffu) == 0xffu) return;
+	}
 	lck_mtx_lock(&sensors_lck);
+	if (!ssc_srv_up || !ssc_suid_is(uid, &ssc_accel_suid)) {
+		lck_mtx_unlock(&sensors_lck);
+		return;
+	}
 	for (uint32_t i = 0; i < 3u; i++) {
 		ssc_accel_milli[i] = ssc_f32_bits_to_milli(f32[i]);
 	}
 	ssc_accel_ts = mach_absolute_time();
-	ssc_accel_count++;
+	ssc_accel_status = status;
+	uint32_t count = ++ssc_accel_count;
+	int32_t xyz[3];
+	memcpy(xyz, ssc_accel_milli, sizeof(xyz));
 	lck_mtx_unlock(&sensors_lck);
-	if (ssc_accel_count <= 8u || ssc_accel_count % 300u == 0) {
-		say("sensors-ssc: accel #%u x=%d y=%d z=%d mm/s^2 status=%llu\n", ssc_accel_count,
-		    ssc_accel_milli[0], ssc_accel_milli[1], ssc_accel_milli[2], (unsigned long long)status);
+	if (count <= 8u || count % 300u == 0) {
+		say("sensors-ssc: accel #%u x=%d y=%d z=%d mm/s^2 status=%llu\n", count,
+		    xyz[0], xyz[1], xyz[2], (unsigned long long)status);
 	}
 }
 
@@ -530,7 +556,7 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 		return;
 	}
 	if (ssc_suid_is(uid, &ssc_accel_suid)) {
-		ssc_handle_accel_sample(f32, n, status);
+		ssc_handle_accel_sample(uid, f32, n, status);
 	} else if (ssc_suid_is(uid, &ssc_als_suid)) {
 		uint32_t lux = ssc_f32_bits_to_u32(f32[0], 100000u);
 		uint32_t raw = n >= 2u ? ssc_f32_bits_to_u32(f32[1], 1000000u) : lux * 4u;
@@ -549,7 +575,7 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 }
 
 static void
-ssc_handle_prox_event(const uint8_t *buf, size_t len)
+ssc_handle_prox_event(const struct ssc_suid *uid, const uint8_t *buf, size_t len)
 {
 	struct pb_reader r = { buf, len, 0 };
 	uint64_t ptype = 0, raw_adc = 0, status = 0;
@@ -575,6 +601,10 @@ ssc_handle_prox_event(const uint8_t *buf, size_t len)
 	}
 	uint8_t near = ptype == 1u ? 1u : 0u;
 	lck_mtx_lock(&sensors_lck);
+	if (!ssc_suid_is(uid, &ssc_prox_suid)) {
+		lck_mtx_unlock(&sensors_lck);
+		return;
+	}
 	sensor_state.sample.prox_near = near;
 	sensor_state.sample.prox_distance_mm = near ? 0u : 50u;
 	if (raw_adc != 0) {
@@ -636,7 +666,7 @@ ssc_decode_event_msg(const uint8_t *pb, size_t pb_len)
 				} else if (msg_id == SNS_STD_SENSOR_MSGID_EVENT) {
 					ssc_handle_std_sensor_event(&uid, epayload, epayload_len);
 				} else if (msg_id == SNS_PROXIMITY_MSGID_EVENT) {
-					ssc_handle_prox_event(epayload, epayload_len);
+					ssc_handle_prox_event(&uid, epayload, epayload_len);
 				} else if (ssc_rx_diag_logs < 16u) {
 					ssc_rx_diag_logs++;
 					say("sensors-ssc: event msg_id=%u len=%zu suid=0x%016llx:%016llx\n",
@@ -651,11 +681,17 @@ ssc_decode_event_msg(const uint8_t *pb, size_t pb_len)
 }
 
 static void
-ssc_qrtr_rx(void *context __unused, uint32_t node __unused, uint32_t port __unused,
+ssc_qrtr_rx(void *context __unused, uint32_t node, uint32_t port,
     const void *data, size_t length)
 {
 	const uint8_t *p = (const uint8_t *)data;
 	if (length < QMI_HDR_LEN) {
+		return;
+	}
+	lck_mtx_lock(&sensors_lck);
+	bool current = ssc_srv_up && node == ssc_srv_node && port == ssc_srv_port;
+	lck_mtx_unlock(&sensors_lck);
+	if (!current) {
 		return;
 	}
 	uint8_t type = p[0];
@@ -724,11 +760,17 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 		return;
 	}
 	lck_mtx_lock(&sensors_lck);
+	bool current = ssc_srv_up && ssc_srv_node == node && ssc_srv_port == port;
+	if (current == arrived) {
+		lck_mtx_unlock(&sensors_lck);
+		return;
+	}
+	/* A replacement service owns a new set of SUIDs even if its predecessor has not left yet. */
+	ssc_accel_ts = 0;
+	ssc_als_suid.valid = ssc_prox_suid.valid = ssc_accel_suid.valid = false;
+	ssc_als_sub_pending = ssc_prox_sub_pending = ssc_accel_sub_pending = false;
 	if (!arrived) {
-		/* A restarted SSC hands out its sensors again; subscriptions start over from the lookup. */
 		ssc_srv_up = false;
-		ssc_als_suid.valid = ssc_prox_suid.valid = ssc_accel_suid.valid = false;
-		ssc_als_sub_pending = ssc_prox_sub_pending = ssc_accel_sub_pending = false;
 		lck_mtx_unlock(&sensors_lck);
 		return;
 	}

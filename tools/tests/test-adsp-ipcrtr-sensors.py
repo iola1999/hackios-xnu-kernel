@@ -10,6 +10,8 @@ INTENTS_INC = ROOT / "xnu/files/bsd/dev/annibale/annibale_adsp_intents.inc"
 IPCRTR_INC = ROOT / "xnu/files/bsd/dev/annibale/annibale_adsp_ipcrtr.inc"
 SCAN_INC = ROOT / "xnu/files/bsd/dev/annibale/annibale_sensors_scan.inc"
 SSC_INC = ROOT / "xnu/files/bsd/dev/annibale/annibale_sensors_ssc.inc"
+SENSORS_H = ROOT / "xnu/files/bsd/sys/annibale_sensors.h"
+SENSORS_C = ROOT / "xnu/files/bsd/dev/annibale/annibale_sensors.c"
 
 HARNESS = r"""
 #include <assert.h>
@@ -43,17 +45,10 @@ static void lck_mtx_lock(lck_mtx_t *l) { (void)l; }
 static void lck_mtx_unlock(lck_mtx_t *l) { (void)l; }
 static void say(const char *fmt, ...) { (void)fmt; }
 
-#define ANNIBALE_SENSOR_SRC_ADSP_SSC (1u << 2)
-#define ANNIBALE_SENSOR_SRC_FRONT_OK (1u << 4)
-struct annibale_sensor_sample {
-    uint64_t timestamp;
-    uint32_t als_lux, clear_raw, ir_raw, prox_raw;
-    uint16_t prox_distance_mm;
-    uint8_t  prox_near, source_flags;
-};
-struct annibale_sensors_state {
-    struct annibale_sensor_sample sample;
-};
+__SENSORS_H__
+_Static_assert(sizeof(struct annibale_sensor_sample) == 32, "original ALS/prox sample ABI");
+_Static_assert(sizeof(struct annibale_sensors_state) == 64, "original state ABI");
+_Static_assert(sizeof(struct annibale_accel_snapshot_v1) == 32, "accelerometer snapshot ABI");
 static struct annibale_sensors_state sensor_state;
 
 /* ---- annibale_qrtr mock for annibale_sensors_ssc.inc ---- */
@@ -153,6 +148,19 @@ __INTENTS_INC__
 __IPCRTR_INC__
 __SCAN_FORBIDDEN__
 __SSC_INC__
+
+static uint32_t accel_diag_enabled;
+static int mock_euid;
+static int kauth_cred_get(void) { return mock_euid; }
+static int suser(int uid, void *ignored) { (void)ignored; return uid != 0 ? EPERM : 0; }
+
+static int accel_ioctl(unsigned long cmd, void *data)
+{
+    switch (cmd) {
+__ACCEL_IOCTL_CASE__
+    default: return ENOTTY;
+    }
+}
 
 static size_t build_qmi_ind(uint8_t *out, const uint8_t *pb, size_t pb_len) {
     uint16_t txn = 1, msg = QMI_SNS_CLIENT_REPORT_IND;
@@ -306,6 +314,15 @@ int main(void) {
         pb_put_tag(&ew, 2u, 0u); pb_put_varint(&ew, 1200u);
         size_t plen = build_event_msg(pb, sizeof(pb), prox_lo, prox_hi, SNS_PROXIMITY_MSGID_EVENT, ep, ew.pos);
         size_t qlen = build_qmi_ind(qmi, pb, plen);
+        uint32_t previous_raw = sensor_state.sample.prox_raw;
+        ssc_qrtr_rx(NULL, 5u, 19u, qmi, qlen);
+        assert(sensor_state.sample.prox_raw == previous_raw);
+        plen = build_event_msg(pb, sizeof(pb), als_lo, als_hi, SNS_PROXIMITY_MSGID_EVENT, ep, ew.pos);
+        qlen = build_qmi_ind(qmi, pb, plen);
+        ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
+        assert(sensor_state.sample.prox_raw == previous_raw);
+        plen = build_event_msg(pb, sizeof(pb), prox_lo, prox_hi, SNS_PROXIMITY_MSGID_EVENT, ep, ew.pos);
+        qlen = build_qmi_ind(qmi, pb, plen);
         ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
         assert(sensor_state.sample.prox_near == 1u && sensor_state.sample.prox_distance_mm == 0u && sensor_state.sample.prox_raw == 1200u);
 
@@ -368,6 +385,8 @@ int main(void) {
         assert(g_qrtr_tx_count == tx_before + 1u); /* subscribed once */
     }
     {
+        struct annibale_accel_snapshot_v1 before = {0}, after = {0};
+        assert(ssc_accel_snapshot(&before) == EAGAIN);
         uint32_t vals[3] = { 0u, 0xc11ce80au, 0x3f000000u };
         struct pb_writer ew = { ep, sizeof(ep), 0, false };
         pb_put_len_delim(&ew, 1u, vals, sizeof(vals));
@@ -378,15 +397,45 @@ int main(void) {
         ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
         assert(ssc_accel_count == 1u && ssc_accel_milli[0] == 0 && ssc_accel_milli[1] == -9806 && ssc_accel_milli[2] == 500);
         assert(sensor_state.sample.als_lux == lux_before);
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_ACCEL_V1, &before) == ENOTTY);
+        accel_diag_enabled = 2;
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_ACCEL_V1, &before) == ENOTTY);
+        accel_diag_enabled = 1;
+        mock_euid = 501;
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_ACCEL_V1, &before) == EPERM);
+        assert(before.sequence == 0);
+        mock_euid = 0;
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_ACCEL_V1, &before) == 0);
+        assert(before.sequence == 1 && before.received_at == mach_absolute_time() && before.ssc_status == 3);
+        const uint32_t nan_xyz[3] = { 0x7fc00000u, 0u, 0u };
+        const uint32_t inf_xyz[3] = { 0u, 0xff800000u, 0u };
+        ssc_handle_accel_sample(&ssc_accel_suid, nan_xyz, 3u, 1u);
+        ssc_handle_accel_sample(&ssc_accel_suid, inf_xyz, 3u, 1u);
+        assert(ssc_accel_count == 1);
+        assert(before.sensor_xyz_milli[0] == 0 && before.sensor_xyz_milli[1] == -9806 && before.sensor_xyz_milli[2] == 500);
+        assert(ssc_accel_snapshot(&after) == 0 && memcmp(&before, &after, sizeof(before)) == 0);
     }
     {
+        ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 19u);
+        assert(ssc_srv_up && ssc_als_suid.valid && ssc_prox_suid.valid && ssc_accel_suid.valid);
         /* SSC restart: SUIDs are dropped, the next arrival looks everything up again. */
         ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 18u);
         assert(!ssc_als_suid.valid && !ssc_prox_suid.valid && !ssc_accel_suid.valid);
+        struct annibale_accel_snapshot_v1 snap = {0};
+        assert(ssc_accel_snapshot(&snap) == EAGAIN && snap.sequence == 0);
         ssc_qrtr_server(NULL, true, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 18u);
         uint32_t tx_before = g_qrtr_tx_count;
         sensors_ssc_tick();
         assert(g_qrtr_tx_count == tx_before + 4u);
+        struct ssc_suid accel = { .low = acc_lo, .high = acc_hi, .valid = true };
+        uint32_t xyz[3] = { 0x3f000000u, 0u, 0xc11ce80au };
+        ssc_handle_accel_sample(&accel, xyz, 3u, 3u);
+        assert(ssc_accel_snapshot(&snap) == EAGAIN && ssc_accel_count == 1);
+        ssc_accel_suid = accel;
+        assert(ssc_accel_snapshot(&snap) == EAGAIN);
+        ssc_handle_accel_sample(&accel, xyz, 3u, 3u);
+        assert(ssc_accel_snapshot(&snap) == 0 && snap.sequence == 2);
+        assert(snap.sensor_xyz_milli[0] == 500 && snap.sensor_xyz_milli[2] == -9806);
     }
 
     /* Truncated / malformed QMI & protobuf fuzzing */
@@ -409,11 +458,16 @@ def extract_scan_forbidden(text: str) -> str:
 
 def main() -> None:
     ssc_text = SSC_INC.read_text().replace("#include <sys/annibale_qrtr.h>", "")
+    sensor_abi = SENSORS_H.read_text().replace("#include <sys/ioccom.h>", "#include <sys/ioctl.h>")
+    sensor_c = SENSORS_C.read_text()
+    begin = sensor_c.index("\tcase ANNIBALE_SENSORS_GET_ACCEL_V1:")
+    end = sensor_c.index("\tcase ANNIBALE_SENSORS_GET_STATE:", begin)
     code = (
-        HARNESS.replace("__INTENTS_INC__", INTENTS_INC.read_text())
+        HARNESS.replace("__SENSORS_H__", sensor_abi).replace("__INTENTS_INC__", INTENTS_INC.read_text())
         .replace("__IPCRTR_INC__", IPCRTR_INC.read_text())
         .replace("__SCAN_FORBIDDEN__", extract_scan_forbidden(SCAN_INC.read_text()))
         .replace("__SSC_INC__", ssc_text)
+        .replace("__ACCEL_IOCTL_CASE__", sensor_c[begin:end])
     )
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp)
