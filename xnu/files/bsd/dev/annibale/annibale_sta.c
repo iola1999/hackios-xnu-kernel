@@ -117,6 +117,24 @@ sta_load_standing(struct annibale_sta_join *out)
 	return err == 0 && resid == 0 && out->ssid_length > 0 && out->ssid_length <= sizeof(out->ssid);
 }
 
+static bool
+sta_wait_for_join_retry(const struct annibale_sta_ops *ops)
+{
+	uint64_t deadline;
+	clock_interval_to_deadline(350, NSEC_PER_MSEC, &deadline);
+	lck_mtx_lock(&sta_lock);
+	bool retry = false;
+	while (sta_ops == ops && !asked_leave && !asked_power) {
+		if (mach_absolute_time() >= deadline) {
+			retry = true;
+			break;
+		}
+		(void)lck_mtx_sleep_deadline(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_ops, THREAD_UNINT, deadline);
+	}
+	lck_mtx_unlock(&sta_lock);
+	return retry;
+}
+
 static void
 sta_runs(__unused void *parameter, __unused wait_result_t result)
 {
@@ -223,8 +241,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			annibale_apple80211_event(ANNIBALE_STA_LINK, 0);
 		} else if (do_join) {
 			error = ops->join(&join);
-			for (unsigned r = 0; r < 2 && error != 0 && !asked_leave && !asked_power; r++) {
-				delay_for_interval(350, NSEC_PER_MSEC);
+			for (unsigned r = 0; r < 2 && error != 0 && sta_wait_for_join_retry(ops); r++) {
 				error = ops->join(&join);
 			}
 			lck_mtx_lock(&sta_lock);
@@ -289,6 +306,7 @@ annibale_sta_attach(const struct annibale_sta_ops *ops)
 		sta_ops = NULL;
 		asked_power = asked_join = asked_leave = false;
 		asked_scans_count = 0;
+		thread_wakeup((event_t)&sta_ops);
 		while (sta_calls || sta_reads != 0) {
 			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_calls, THREAD_UNINT);
 		}
