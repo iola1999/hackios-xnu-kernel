@@ -641,7 +641,13 @@ annibale_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_
 		bool retry_legacy = terminal == NULL &&
 		    (rx0 == 2 || rx0 == 6 || (int64_t)rx0 == -6 || (int64_t)rx0 == -13);
 		bool retry_busy = (int64_t)rx0 == -12 && ebusy_tries < 120u;
-		if (retry_legacy || retry_busy) {
+		/* SM8750 PAS_SHUTDOWN replies -3145800 (0xffcfffb8, -0x300048) while the TZ wait queue
+		 * sleeps. The call has not settled and still owns the PAS transaction, so re-issue it until
+		 * firmware wakes and returns a terminal result; crash recovery then completes AOSS load_state
+		 * off, drops the proxy votes and frees the MPSS SMEM lock. This applies to tracked calls
+		 * (terminal != NULL) as well, bounded by the outer loop. MiCode SM8750 qcom_scm WAITQ sleep/wake. */
+		bool retry_waitq = (int64_t)rx0 == -3145800;
+		if (retry_legacy || retry_busy || retry_waitq) {
 			if (retry_busy) {
 				ebusy_tries++;
 			}
