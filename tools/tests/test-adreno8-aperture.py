@@ -172,7 +172,8 @@ def main():
     assert "static bool cx_ready;" in stub and "static bool adreno8_scm_gpu_aperture" not in stub
     cx, memory = (DEV / "adreno8_cx.c").read_text(), (DEV / "adreno8_memory.c").read_text()
     helper = function(cx, "adreno8_scm_gpu_aperture")
-    functions = macro(memory, "GPU_MATCH") + "\n".join(function(memory, name) for name in
+    defines = "".join(macro(memory, name) for name in ("GPU_MATCH", "LPAC_STREAM", "LPAC_MATCH"))
+    functions = defines + "\n".join(function(memory, name) for name in
                           ("adreno8_memory_retained", "adreno8_gpu_memory_ready", "adreno8_gpu_memory_verify",
                            "adreno8_gpu_memory_enable", "adreno8_gpu_faulted"))
     setup = fixture["tests"].split("int main(void) {")[0]
@@ -195,8 +196,12 @@ def main():
                 "ignore_transport": ("&answer) == 0;", "&answer) >= -100;"),
                 "require_answer": ("&answer) == 0;", "&answer) == 0 && answer == 0;"),
                 "skip_aperture": (" || !adreno8_scm_gpu_aperture()", ""),
-                "before_ttbr0": ("!adreno8_space_on(&adreno8_gpu_space, 0, GPU_MATCH) || !adreno8_scm_gpu_aperture()",
-                                 "!adreno8_scm_gpu_aperture() || !adreno8_space_on(&adreno8_gpu_space, 0, GPU_MATCH)"),
+                "before_ttbr0": (
+                    "!adreno8_space_on(&adreno8_gpu_space, 0, GPU_MATCH) ||\n"
+                    "\t    !adreno8_space_route(&adreno8_gpu_space, LPAC_STREAM, LPAC_MATCH) || !adreno8_scm_gpu_aperture()",
+                    "!adreno8_scm_gpu_aperture() || !adreno8_space_on(&adreno8_gpu_space, 0, GPU_MATCH) ||\n"
+                    "\t    !adreno8_space_route(&adreno8_gpu_space, LPAC_STREAM, LPAC_MATCH)",
+                ),
                 "retry_after_failure": ("adreno8_memory_failed = true;\n\t\treturn false;\n\t}\n\treturn adreno8_gpu_memory_verify();",
                                         "adreno8_memory_failed = false;\n\t\treturn false;\n\t}\n\treturn adreno8_gpu_memory_verify();"),
             }

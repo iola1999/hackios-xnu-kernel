@@ -320,6 +320,9 @@ static uint32_t empty_powerup_arg, raw_nop_arg, direct_ring_arg, secure_mode_arg
 static uint32_t adreno8_pause_ms, adreno8_watch_seconds, adreno8_speed_asked;
 static uint32_t adreno8_gmu_from_pll, adreno8_gpu8_secure_mode, adreno8_fine;
 static uint32_t adreno8_skip_steps, adreno8_newest_step, adreno8_step;
+static uint32_t adreno8_speed_floor = 1, adreno8_touch_ms = 300, adreno8_inflight = 4;
+static bool adreno8_init_done, adreno8_gpu8_ifpc, adreno8_gpu8_preempt;
+static bool adreno8_gpu_coherent, adreno8_gpu_recover_enabled;
 static bool adreno8_gpu8_keep, adreno8_gpu8_return, adreno8_gpu_stall, adreno8_cx_changed, adreno8_direct_ring;
 static struct { uintptr_t base; } adreno8_gmu;
 static unsigned calls, holds, stopped, returned, last_stage, checks;
