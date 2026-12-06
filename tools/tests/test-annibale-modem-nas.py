@@ -45,7 +45,8 @@ static int modem_uim_query_status(void);
     + section(poll, "#define WDS_RESPONSE_SECONDS", "static void\nmodem_uim_change_endpoint(")
     + section(poll, "static void\nmodem_uim_apply_status(", "static void\nmodem_wds_log_start_failure(")
     + section(poll, "static void\nmodem_wds_poll(", "#endif")
-    + section(modem, "/* One standalone diagnostic query", "static void\nmodem_qmi_rx_cb(")
+    + '#include "annibale_modem_uim_config.inc"\n'
+    + '#include "annibale-modem-nas-subscription.fixture.c"\n'
     + rx
     + 'static void modem_wds_diag_cancel(const char *status) { (void)status; }\n'
     + section(modem, "static void\nmodem_qmi_server_cb(", "static void\nmodem_open_qmi_clients(")
@@ -1119,6 +1120,7 @@ int main(void) {
     test_uim_event_registration();
     test_mapping_order_worker();
     test_uim_loc_status_lifecycle();
+    test_subscription_probe();
 }
 '''
 
@@ -1146,6 +1148,34 @@ with tempfile.TemporaryDirectory() as directory:
     ]
     assert sum("event=nas-system-info-response " in line for line in result.stdout.splitlines()) == 3
     assert sum("event=nas-system-info-invalid " in line for line in result.stdout.splitlines()) == 4
+    subscription = [line.split(" NAS subscription ", 1)[1] for line in result.stdout.splitlines()
+                    if " NAS subscription " in line and " system info rat=" in line]
+    assert subscription == [
+        "secondary system info rat=LTE service=2 true_service=2 domain=3 reject_domain=2 reject=15",
+        "secondary system info rat=NR service=-1 true_service=-1 domain=-1 reject_domain=-1 reject=-1",
+        "secondary system info rat=LTE service=2 true_service=2 domain=3 reject_domain=2 reject=15",
+        "secondary system info rat=NR service=-1 true_service=-1 domain=-1 reject_domain=-1 reject=-1",
+    ]
+    selection = [line for line in result.stdout.splitlines() if " selection emergency=" in line]
+    assert selection == [
+        "annibale-modem: NAS subscription secondary selection emergency=0 mode_mask=80 network=0 "
+        "domain=2 restriction=1 disabled_mask=0",
+    ]
+    cell = [line.split(" NAS subscription ", 1)[1] for line in result.stdout.splitlines()
+            if " NAS subscription " in line and (" cell sample=" in line or " invalid cell data" in line)]
+    assert cell == ["secondary cell sample=1 lte_serving_in_list=1 nr_pci_valid=1",
+                    "secondary NR cell sample=1 nci_populated=1 arfcn_valid=1 rsrq_x10=-165 rsrp_x10=-1142 snr_x10=123",
+                    "secondary invalid cell data"]
+    radio = [line.split(" NAS subscription ", 1)[1] for line in result.stdout.splitlines()
+             if " NAS subscription " in line and any(x in line for x in (
+                 " RF sample=", " invalid RF band list", " signal sample=", " invalid signal data"))]
+    assert radio == [
+        "secondary RF sample=1 legacy_count=1 extended_count=1",
+        "secondary RF sample=1 rat=5G band_class=259 channel_valid=1 nr_cell_channel_match=1",
+        "secondary signal sample=1 lte_present=1 nr_present=1 lte_rsrp=-114 nr_rsrp=-101",
+        "secondary invalid RF band list",
+        "secondary invalid signal data",
+    ]
     assert "secret" not in result.stdout
     config = [line for line in result.stdout.splitlines() if line.startswith("annibale-modem: UIM config ")]
     assert config == [

@@ -34,7 +34,6 @@
 
 extern "C" {
 #include "../../bsd/sys/annibale_qrtr.h"
-int annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port);
 void annibale_bb_start(void);
 void annibale_bb_poll(void);
 int annibale_bb_pending(void);

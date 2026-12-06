@@ -43,24 +43,24 @@ modem_nas_serving_tlvs(const uint8_t *tlvs, uint16_t len, bool response, uint8_t
 }
 
 /* Report only selected fields from the same-build LTE and NR System Info aggregates. */
-static void
-modem_nas_system_info_report(unsigned port, uint16_t txn, const uint8_t *tlvs, uint16_t len)
+static bool
+modem_nas_system_info_report(const char *label, const uint8_t *tlvs, uint16_t len)
 {
 	static const uint8_t tags[] = { 2u, 0x14u, 0x19u, 0x4au, 0x4bu };
 	static const unsigned sizes[] = { 4u, 3u, 29u, 3u, 29u };
 	unsigned seen = 0;
 	for (unsigned off = 0; off < len;) {
 		if (len - off < 3u) {
-			goto invalid;
+			return false;
 		}
 		unsigned size = tlvs[off + 1u] | ((unsigned)tlvs[off + 2u] << 8);
 		if (size > len - off - 3u) {
-			goto invalid;
+			return false;
 		}
 		for (unsigned i = 0; i < sizeof(tags); i++) {
 			if (tlvs[off] == tags[i]) {
 				if (size != sizes[i] || (seen & (1u << i))) {
-					goto invalid;
+					return false;
 				}
 				seen |= 1u << i;
 				break;
@@ -70,24 +70,20 @@ modem_nas_system_info_report(unsigned port, uint16_t txn, const uint8_t *tlvs, u
 	}
 	uint16_t result, error;
 	if (!(seen & 1u) || !svc_qmi_read_result(tlvs, len, &result, &error) || result != 0u || error != 0u) {
-		goto invalid;
+		return false;
 	}
-	modem_nas_trace_log("nas-system-info-response", port, txn, 0);
 	for (unsigned i = 1; i < sizeof(tags); i += 2u) {
 		const uint8_t *service = annibale_qmi_find_tlv(tlvs, len, tags[i], NULL);
 		const uint8_t *system = annibale_qmi_find_tlv(tlvs, len, tags[i + 1u], NULL);
 		/* The common domain pair precedes the reject-valid/domain/cause triplet. A missing field prints -1. */
 		int domain = system != NULL && system[0] == 1u && system[1] <= 4u ? system[1] : -1;
 		bool reject = system != NULL && system[16] == 1u && system[17] <= 4u;
-		printf("annibale-modem: NAS system info rat=%s service=%d true_service=%d domain=%d reject_domain=%d reject=%d\n",
-		    i == 1u ? "LTE" : "NR", service != NULL && service[0] <= 4u ? service[0] : -1,
+		printf("annibale-modem: %s rat=%s service=%d true_service=%d domain=%d reject_domain=%d reject=%d\n",
+		    label, i == 1u ? "LTE" : "NR", service != NULL && service[0] <= 4u ? service[0] : -1,
 		    service != NULL && service[1] <= 4u ? service[1] : -1, domain,
 		    reject ? system[17] : -1, reject ? system[18] : -1);
 	}
-	return;
-
-invalid:
-	modem_nas_trace_log("nas-system-info-invalid", port, txn, 0);
+	return true;
 }
 
 static void
@@ -143,7 +139,9 @@ modem_nas_receive(uint32_t node, uint32_t port, uint8_t flags, uint16_t txn,
 		if (flags == 0x02u && txn != 0 && txn == nas_trace.system_info_txn) {
 			nas_trace.system_info_txn = 0;
 			if (mach_absolute_time() < nas_trace.system_info_deadline) {
-				modem_nas_system_info_report(port, txn, tlvs, tlv_len);
+				bool valid = modem_nas_system_info_report("NAS system info", tlvs, tlv_len);
+				modem_nas_trace_log(valid ? "nas-system-info-response" : "nas-system-info-invalid",
+				    port, txn, 0);
 			}
 		}
 		return;

@@ -504,8 +504,7 @@ def check_node_order():
     modem = DEV / "annibale_modem.c"
     init = body(modem, "annibale_modem_init")
     start = init.find("annibale_bb_start();")
-    assert start > init.find("if (modem_boot_arg == 0)") >= 0, "annibale_bb_start() must follow the modem=0 return"
-    assert start < init.find("kernel_thread_start(modem_worker_thread"), "annibale_bb_start() must precede the worker"
+    assert 0 <= start < init.find("if (modem_boot_arg == 0)"), "the Settings entry must work with modem=0"
     assert "if (modem_bb_arg != 0)" in init[:start], "annibale_bb_start() only with bb=1"
     assert modem.read_text().count("annibale_bb_start();") == 1, "annibale_bb_start() has one call site"
     # bsd_init -> annibale_audio_init -> annibale_battery_init -> annibale_modem_init, all on bsd_init's thread

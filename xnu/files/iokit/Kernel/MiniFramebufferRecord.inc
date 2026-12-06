@@ -11,12 +11,22 @@ extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 static TUNABLE(uint32_t, gRecScanout, "rec_scanout", 0);
 static IOMobileFramebuffer * gFBInstance;
 
+uint64_t
+IOMobileFramebuffer::recBytes(void) const
+{
+	const auto * header = reinterpret_cast<const rec_header *>(fRecBase);
+	return sizeof(*header) + (uint64_t) header->frames *
+	    (sizeof(rec_frame) + (uint64_t) header->width * header->height * 3);
+}
+
 void
 IOMobileFramebuffer::flushRecCache(void)
 {
-	if (fRecBase != NULL && loader_recording[1] != 0) {
-		FlushPoC_DcacheRegion((vm_offset_t) fRecBase, (size_t) loader_recording[1]);
-		FlushPoC_DcacheRegion((vm_offset_t) loader_recording, sizeof(loader_recording));
+	if (fRecUsed != 0) {
+		FlushPoC_DcacheRegion((vm_offset_t) fRecBase, recBytes());
+		if (loader_recording[2] == (uint64_t) (uintptr_t) fRecBase) {
+			FlushPoC_DcacheRegion((vm_offset_t) loader_recording, sizeof(loader_recording));
+		}
 	}
 }
 
@@ -70,7 +80,10 @@ IOMobileFramebuffer::resetRecHeader(uint64_t durationNs, uint64_t startDelayNs, 
 	memcpy(header->magic, "RWREC003", 8);
 	header->width = fPanelWidth / REC_STEP;
 	header->height = fPanelHeight / REC_STEP;
+	// A previous file export may have used the loader's return slot.
+	loader_recording[0] = fRecDesc->getPhysicalSegment(0, NULL);
 	loader_recording[1] = fRecUsed;
+	loader_recording[2] = (uint64_t) (uintptr_t) fRecBase;
 	flushRecCache();
 }
 
@@ -157,7 +170,7 @@ IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, bool c
 		fRecDone = true;
 		flushRecCache();
 		IOLog("MiniIOMobileFramebuffer: recording finished: %u frames, %llu KB at %#llx\n",
-		    header->frames, loader_recording[1] >> 10, loader_recording[0]);
+		    header->frames, recBytes() >> 10, fRecDesc->getPhysicalSegment(0, NULL));
 		return;
 	}
 	if (fRecUsed + frame_size > fRecSize) {
@@ -194,13 +207,14 @@ IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, bool c
 	fRecUsed += frame_size;
 	if (!fRecWrapped) {
 		header->frames++;
-		loader_recording[1] = fRecUsed;
 	} else {
 		header->oldest = (uint32_t) ((fRecUsed - sizeof(*header)) / frame_size);
 		if (header->oldest >= header->frames) {
 			header->oldest = 0;
 		}
-		loader_recording[1] = sizeof(*header) + (uint64_t) header->frames * frame_size;
+	}
+	if (loader_recording[2] == (uint64_t) (uintptr_t) fRecBase) {
+		loader_recording[1] = recBytes();
 	}
 	fRecLastAt = now;
 	fRecHeld = false;
@@ -271,7 +285,7 @@ annibale_fb_rec_info(char * buf, size_t size)
 		return;
 	}
 	IOLockLock(fb->fLock);
-	if (fb->fRecBase == NULL) {
+	if (fb->fRecUsed == 0) {
 		snprintf(buf, size, "0x0 0 0 0 0 0");
 	} else {
 		struct rec_header * header = (struct rec_header *) fb->fRecBase;
@@ -281,7 +295,7 @@ annibale_fb_rec_info(char * buf, size_t size)
 			fb->flushRecCache();
 		}
 		snprintf(buf, size, "0x%llx %llu %u %u %u %u %llu",
-		    loader_recording[0], loader_recording[1],
+		    fb->fRecDesc->getPhysicalSegment(0, NULL), fb->recBytes(),
 		    header->frames, header->width, header->height, active ? 1u : 0u, fb->fRecSize);
 	}
 	IOLockUnlock(fb->fLock);

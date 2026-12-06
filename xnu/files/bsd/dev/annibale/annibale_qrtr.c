@@ -134,9 +134,7 @@ qrtr_matches(uint32_t service, uint32_t instance, unsigned server)
 	       (instance == 0 || qrtr_servers[server].instance == instance);
 }
 
-/* The baseband bridge uses the lowest announced instance of the service on MPSS (node 0). */
-int annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port);
-
+/* Choose the lowest announced instance of the service on MPSS (node 0). */
 int
 annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port)
 {

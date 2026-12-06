@@ -290,7 +290,7 @@ int main(void) {
 
     /* 3. modem=0 does NOT launch modem_worker_thread. */
     annibale_modem_init();
-    assert(modem_inited && !worker_started && modem_no_wds_arg == 1);
+    assert(modem_inited && !worker_started && !bb_started && modem_no_wds_arg == 1);
     assert(wds_data_wanted && wds_refresh == WDS_REFRESH_NONE);
     modem_inited = false;
     boot_manual = 1;
@@ -300,6 +300,12 @@ int main(void) {
     boot_no_wds = 0;
     annibale_modem_init();
     assert(modem_wds_manual_arg == 1 && !wds_data_wanted && wds_refresh == WDS_REFRESH_UIM);
+
+    modem_inited = false;
+    boot_bb = boot_no_wds = 1;
+    boot_manual = 0;
+    annibale_modem_init();
+    assert(bb_started && !worker_started && modem_no_wds_arg == 1);
 
     /* 4. SMEM 421 crash reason sanitizes any >=5-digit identifier runs while preserving short error codes. */
     char sanitized[128];

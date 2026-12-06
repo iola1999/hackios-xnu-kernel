@@ -695,50 +695,9 @@ mpss_glink_poll_rx(void)
 #include "annibale_modem_nas.inc"
 #include "annibale_modem_wds_route.inc"
 #include "annibale_modem_poll.inc"
-
-/* One standalone diagnostic query per boot. The worker and RX hold modem_lock. */
-static void
-modem_uim_config_poll(void)
-{
-	const struct qmi_svc_slot *uim = &qmi_slots[SLOT_UIM];
-	if ((modem_uim_config_arg != 1 && modem_uim_config_arg != 2) || modem_boot_arg != 3 || modem_bb_arg != 0 ||
-	    (modem_no_wds_arg != 1 && modem_wds_manual_arg != 1) || modem_uim_config_attempted || !uim->online ||
-	    !uim->queried || uim->node != QRTR_NODE_MPSS) {
-		return;
-	}
-	/* Automatic Selection and Halt Subscription Publication. */
-	static const uint8_t mask[] = { 0x10, 4, 0, 5, 0, 0, 0 };
-	modem_uim_config_attempted = true;
-	if (modem_qmi_send(SLOT_UIM, QMI_UIM_GET_CONFIGURATION, mask, sizeof(mask)) == 0) {
-		modem_uim_config_txn = uim->next_txn;
-	} else {
-		printf("annibale-modem: UIM config automatic=unknown halt=unknown\n");
-	}
-}
-
-static const char *
-modem_uim_config_flag(const uint8_t *tlvs, uint16_t len, uint8_t type)
-{
-	uint16_t size;
-	const uint8_t *value = annibale_qmi_find_tlv(tlvs, len, type, &size);
-	if (value == NULL) {
-		return "missing";
-	}
-	return size != 1u || value[0] > 1u ? "unknown" : value[0] == 1u ? "1" : "0";
-}
-
-static void
-modem_uim_config_receive(bool current, uint8_t flags, uint16_t txn, const uint8_t *tlvs, uint16_t len)
-{
-	if (!current || flags != 0x02u || modem_uim_config_txn == 0 || modem_uim_config_txn != txn) {
-		return;
-	}
-	modem_uim_config_txn = 0;
-	bool valid = modem_uim_status_tlvs(tlvs, len, true);
-	printf("annibale-modem: UIM config automatic=%s halt=%s\n",
-	    valid ? modem_uim_config_flag(tlvs, len, 0x10u) : "unknown",
-	    valid ? modem_uim_config_flag(tlvs, len, 0x12u) : "unknown");
-}
+#include "annibale_modem_nas_subscription.inc"
+#include "annibale_modem_pdc.inc"
+#include "annibale_modem_uim_config.inc"
 
 static void
 modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const void *data, size_t size)
@@ -1111,6 +1070,8 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 			modem_qmi_poll_services();
 			modem_uim_config_poll();
 			modem_wds_diag_poll();
+			modem_nas_subscription_poll();
+			modem_pdc_poll();
 		}
 		if (is_open && loc_probe_started && !loc_probe_stopped && tick >= loc_stop_tick &&
 		    modem_qmi_send(SLOT_LOC, QMI_LOC_STOP, loc_stop_tlvs, sizeof(loc_stop_tlvs)) == 0) {
@@ -1123,6 +1084,8 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 		}
 		lck_mtx_unlock(&modem_lock);
 
+		modem_nas_subscription_close(false);
+		modem_pdc_close(false);
 		if (is_open) {
 			annibale_qrtr_fresh();
 			annibale_bb_poll();
@@ -1140,6 +1103,8 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 		}
 		modem_sleep_ms(annibale_bb_pending() ? 2 : is_open ? 25 : 200);
 	}
+	modem_nas_subscription_close(true);
+	modem_pdc_close(true);
 	modem_wds_route_remove();
 	lck_mtx_lock(&mpss_glink_lock);
 	mpss_glink.ipcrtr_open = false;
@@ -1164,6 +1129,7 @@ annibale_modem_init(void)
 	modem_inited = true;
 	PE_parse_boot_argn("modem", &modem_boot_arg, sizeof(modem_boot_arg));
 	PE_parse_boot_argn("modem_no_wds", &modem_no_wds_arg, sizeof(modem_no_wds_arg));
+	PE_parse_boot_argn("modem_nas_subscription", &nas_subscription_arg, sizeof(nas_subscription_arg));
 	PE_parse_boot_argn("modem_nas_system_info", &modem_nas_system_info_arg, sizeof(modem_nas_system_info_arg));
 	PE_parse_boot_argn("mpss_diag", &modem_mpss_discovery_arg, sizeof(modem_mpss_discovery_arg));
 	PE_parse_boot_argn("modem_nas_trace", &modem_nas_trace_arg, sizeof(modem_nas_trace_arg));
@@ -1183,14 +1149,14 @@ annibale_modem_init(void)
 	}
 	modem_sync_sysctls();
 
+	/* Publish before process 1 so launchd can choose the cellular job. The Settings
+	 * entry needs the device tree node even when the physical modem stays off. */
+	if (modem_bb_arg != 0) {
+		annibale_bb_start();
+	}
 	if (modem_boot_arg == 0) {
 		printf("annibale-modem: modem=0 (disabled)\n");
 		return;
-	}
-	/* Here, on bsd_init's thread before it starts process 1: launchd picks CommCenter's job by the device tree node that
-	 * annibale_bb_start() makes, and checks only when it loads the job (iokit/Kernel/AnnibaleBasebandClients.inc). */
-	if (modem_bb_arg != 0) {
-		annibale_bb_start();
 	}
 	if (kernel_thread_start(modem_worker_thread, NULL, &th) == KERN_SUCCESS) {
 		thread_deallocate(th);
