@@ -6,8 +6,17 @@
 # env: MACHINE (default BCM2837), KERNEL_CONFIG (default DEVELOPMENT), RC_DARWIN_KERNEL_VERSION (default
 #      25.6.0, the Darwin version of iOS 26.6; Apple's build takes it from the SDK's System.kext)
 source "$(dirname "${BASH_SOURCE[0]}")/env-macos.sh"
-cd "$XNU26_SRC" || exit 1
+cd -P "$XNU26_SRC" || exit 1
 SRC=$PWD
+# Honor the make override when locating prerequisites and the finished kernel.
+objroot=${OBJROOT:-"$SRC/BUILD/obj"}
+for arg in "$@"; do
+  case "$arg" in OBJROOT=*|OBJROOT:=*) objroot=${arg#*=} ;; esac
+done
+case "$objroot" in /*) ;; *) objroot="$SRC/$objroot" ;; esac
+if [ "$objroot" = "$SRC/BUILD/obj" ]; then
+  python3 "$XNU26_ROOT/xnu26/prepare-build-root.py" "$SRC" || exit $?
+fi
 # Copy xnu/files and xnu26/files into the xnu-12377 source tree when files change.
 for fdir in "$XNU26_ROOT/xnu/files" "$XNU26_ROOT/xnu26/files"; do
   if [ -d "$fdir" ]; then
@@ -59,9 +68,9 @@ if [ -z "$NO_WIFI" ] && [ -d "$XNU26_ROOT/wifi/lx" ]; then
   fi
 fi
 if [ -f "$LX" ]; then now="$LX $(stat -f %m "$LX")"; else LX= now=; fi
-if [ -d BUILD/obj ] && [ "$(cat BUILD/obj/annibale-objects 2>/dev/null)" != "$now" ]; then
-  rm -f BUILD/obj/*/mach.*.unstripped BUILD/obj/*/mach.*.unstripped.noctf    # (the link's output, and its copy)
-  echo "$now" > BUILD/obj/annibale-objects
+if [ -d "$objroot" ] && [ "$(cat "$objroot/annibale-objects" 2>/dev/null)" != "$now" ]; then
+  rm -f "$objroot"/*/mach.*.unstripped "$objroot"/*/mach.*.unstripped.noctf    # (the link's output, and its copy)
+  echo "$now" > "$objroot/annibale-objects"
 fi
 
 # Strip outer -j/--jobs flags: makedefs/MakeInc.cmd sets MAKEJOBS=--jobs=$(hw.ncpu) on sub-makes,
@@ -83,14 +92,13 @@ done
 # Run doconf for any subsystem whose conf/files* is newer than its generated Makefile, then place
 # DOCONFDEPS at t_base and Makefile at t_base + 1 (strictly after SETUP/config and strictly before
 # existing .o/.cpo files).
-if [ -d "BUILD/obj/SETUP/config" ]; then
-  python3 - "$SRC" "${MACHINE:-BCM2837}" "${KERNEL_CONFIG:-DEVELOPMENT}" <<'PY' || exit $?
+if [ -d "$objroot/SETUP/config" ]; then
+  python3 - "$SRC" "$objroot" "${MACHINE:-BCM2837}" "${KERNEL_CONFIG:-DEVELOPMENT}" <<'PY' || exit $?
 import glob, os, subprocess, sys
 
-src, machine, kconf = sys.argv[1], sys.argv[2], sys.argv[3]
+src, objroot, machine, kconf = sys.argv[1:]
 arch_lc = "arm64"
 mach_lc = machine.lower()
-objroot = os.path.join(src, "BUILD/obj")
 variant_dir = os.path.join(objroot, f"{kconf}_ARM64_{machine}")
 setup_cfg = os.path.join(objroot, "SETUP/config")
 doconf = os.path.join(src, "SETUP/config/doconf")
@@ -163,7 +171,7 @@ ${MAKE:-gmake} XCRUN="$XNU26_ROOT/xnu26/xcrun" SDKROOT="$XNU26_SDK" ANNIBALE_OBJ
   KEXT_CREATE_SYMBOL_SET=/usr/bin/true "${make_args[@]}" || exit $?
 
 # exporthdrs and similar targets produce no kernel; stamp only when there is one.
-kernel="$SRC/BUILD/obj/${KERNEL_CONFIG:-DEVELOPMENT}_ARM64_${MACHINE:-BCM2837}/mach.$(echo "${KERNEL_CONFIG:-DEVELOPMENT}" | tr 'A-Z' 'a-z').$(echo "${MACHINE:-BCM2837}" | tr 'A-Z' 'a-z')"
+kernel="$objroot/${KERNEL_CONFIG:-DEVELOPMENT}_ARM64_${MACHINE:-BCM2837}/mach.$(echo "${KERNEL_CONFIG:-DEVELOPMENT}" | tr 'A-Z' 'a-z').$(echo "${MACHINE:-BCM2837}" | tr 'A-Z' 'a-z')"
 if [ -f "$kernel" ]; then
   python3 - "$kernel" "$KERNEL_UUID" <<'PY' || exit $?
 import struct, sys, uuid
