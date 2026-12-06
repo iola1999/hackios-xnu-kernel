@@ -21,7 +21,7 @@ def extract_m2_helpers(text: str) -> str:
     if not m_aborted:
         raise RuntimeError("Could not locate m2Aborted in MiniM2Scaler.cpp")
     m_scale = re.search(
-        r"(/\* Fast integer bilinear/nearest.*?^static bool\s+m2ScalePlane\b.*?^}\s*)",
+        r"(static inline uint8_t\s+m2RoundedByte\b.*?/\* Fast integer bilinear/nearest.*?^static bool\s+m2ScalePlane\b.*?^}\s*)",
         text,
         re.S | re.M,
     )
@@ -133,7 +133,76 @@ static void test_xform_scaled_and_abort() {
     for (uint8_t b : dst) assert(b == 0x55);
 }
 
+static void test_fractional_bilinear_samples() {
+    constexpr unsigned W = 17, H = 11, OW = 13, OH = 7, C = 2;
+    uint16_t source[W * H * C], output[OW * OH * C];
+    for (unsigned i = 0; i < W * H * C; i++)
+        source[i] = static_cast<uint16_t>(i * 65521u + (i % 3u ? 0x8000u : 0u));
+    const uint32_t ox = 0x7200, oy = 0x8100;
+    const uint32_t extentX = (W - 1) << 16, extentY = (H - 1) << 16;
+    assert(m2ScalePlane(reinterpret_cast<const uint8_t *>(source), W, H, W * C * 2, true,
+        reinterpret_cast<uint8_t *>(output), OW, OH, OW * C * 2, true, C,
+        ox, oy, extentX, extentY, 0, 0, OW, OH, false, 0, nullptr, 0));
+    for (unsigned y = 0; y < OH; y++) {
+        unsigned fy = oy + y * (extentY / OH), wy = (fy >> 8) & 255;
+        for (unsigned x = 0; x < OW; x++) {
+            unsigned fx = ox + x * (extentX / OW), wx = (fx >> 8) & 255;
+            for (unsigned c = 0; c < C; c++) {
+                const uint16_t *src = source + ((fy >> 16) * W + (fx >> 16)) * C + c;
+                uint64_t sum = uint64_t(src[0]) * (256 - wx) * (256 - wy)
+                    + uint64_t(src[C]) * wx * (256 - wy)
+                    + uint64_t(src[W * C]) * (256 - wx) * wy
+                    + uint64_t(src[(W + 1) * C]) * wx * wy;
+                assert(output[(y * OW + x) * C + c] == (sum + 32768) / 65536);
+            }
+        }
+    }
+}
+
+static void test_byte_bilinear_phases(unsigned components) {
+    const uint8_t source[] = {0, 255, 113, 17, 234, 6, 2, 251};
+    constexpr unsigned width = 256, height = 256, left = 2, top = 1;
+    unsigned stride = (width + left) * components + 5;
+    std::vector<uint8_t> dst((height + 2) * stride, 0xa5);
+    std::vector<uint8_t> reference(dst);
+    assert(m2ScalePlane(source, 2, 2, 2 * components, false, dst.data(), width + left, height + 2,
+        stride, false, components, 0, 0, 1u << 16, 1u << 16, left, top, width, height, false, 0, nullptr, 0));
+    for (unsigned y = 0; y < height; y++) {
+        for (unsigned x = 0; x < width; x++) {
+            for (unsigned c = 0; c < components; c++) {
+                uint64_t sum = uint64_t(source[c]) * (256 - x) * (256 - y)
+                    + uint64_t(source[components + c]) * x * (256 - y)
+                    + uint64_t(source[2 * components + c]) * (256 - x) * y
+                    + uint64_t(source[3 * components + c]) * x * y;
+                uint64_t wide = (sum * 256 + 32768) / 65536;
+                reference[(top + y) * stride + (left + x) * components + c] = (wide + 128) / 256;
+            }
+        }
+    }
+    assert(dst == reference);
+}
+
+static void test_bilinear_narrowing() {
+    // xf20 stores 10-bit samples in the high bits of each word.
+    const uint16_t levels[] = {0, 1, 511, 512, 940, 1019, 1020, 1021, 1022, 1023};
+    for (uint16_t level : levels) {
+        uint16_t src[4] = {};
+        for (auto &pixel : src) pixel = static_cast<uint16_t>(level << 6);
+        uint8_t dst[9] = {};
+        uint32_t abort = 0;
+        assert(m2ScalePlane(reinterpret_cast<const uint8_t *>(src), 2, 2, 4, true,
+            dst, 3, 3, 3, false, 1, 0, 0, 2u << 16, 2u << 16,
+            0, 0, 3, 3, false, 0, &abort, 0));
+        uint32_t expected = ((level << 6) + 128u) >> 8;
+        for (auto pixel : dst) assert(pixel == (expected > 255u ? 255u : expected));
+    }
+}
+
 int main() {
+    test_byte_bilinear_phases(1);
+    test_byte_bilinear_phases(2);
+    test_fractional_bilinear_samples();
+    test_bilinear_narrowing();
     for (uint32_t xform = 0; xform < 8; xform++) {
         test_xform_1to1(1, false, xform);
         test_xform_1to1(2, false, xform);

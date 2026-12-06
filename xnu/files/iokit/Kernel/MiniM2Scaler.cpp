@@ -278,6 +278,38 @@ m2LogTransfer(const struct m2scaler_req * req, uint32_t sfmt, uint32_t sw, uint3
 	    (char) (dfmt >> 24), (char) (dfmt >> 16), (char) (dfmt >> 8), (char) dfmt, dw0, dh0, dx, dy, dw, dh);
 }
 
+static inline uint8_t
+m2RoundedByte(uint32_t sample)
+{
+	uint32_t rounded = (sample + 128u) >> 8;
+	return (uint8_t) (rounded > 255u ? 255u : rounded);
+}
+
+/* The 8-bit path combines the original 16-bit interpolation and byte rounding:
+ * ((sum + 128) / 256 + 128) / 256 is (sum + 32896) / 65536. */
+template <unsigned Components>
+static void
+m2ScaleByteRow(const uint8_t *top, const uint8_t *bottom, uint8_t *dst, uint32_t width,
+    uint32_t srcWidth, uint64_t sx16, uint64_t stepX, uint32_t wy)
+{
+	for (uint32_t x = 0; x < width; x++) {
+		uint64_t fx = sx16 + x * stepX;
+		uint32_t left = (uint32_t)(fx >> 16);
+		if (left >= srcWidth) {
+			left = srcWidth - 1;
+		}
+		uint32_t right = left + 1 < srcWidth ? left + 1 : left;
+		int wx = (int)((fx >> 8) & 0xffu);
+		for (unsigned c = 0; c < Components; c++) {
+			int topLeft = top[left * Components + c], topRight = top[right * Components + c];
+			int bottomLeft = bottom[left * Components + c], bottomRight = bottom[right * Components + c];
+			uint32_t upper = topLeft * 256 + (topRight - topLeft) * wx;
+			uint32_t lower = bottomLeft * 256 + (bottomRight - bottomLeft) * wx;
+			dst[x * Components + c] = (uint8_t)((upper * (256u - wy) + lower * wy + 32896u) >> 16);
+		}
+	}
+}
+
 /* Fast integer bilinear/nearest plane resampler for 1- or 2-component 8/16-bit YUV planes. */
 static bool
 m2ScalePlane(const uint8_t * srcBase, uint32_t srcW, uint32_t srcH, uint32_t srcBPR, bool srcWide,
@@ -403,6 +435,15 @@ m2ScalePlane(const uint8_t * srcBase, uint32_t srcW, uint32_t srcH, uint32_t src
 		const uint8_t * srow1 = srcBase + (size_t) y1 * srcBPR;
 		uint8_t * drow = dstBase + (size_t) (dy0 + y) * dstBPR;
 
+		if (!srcWide && !dstWide && !nearest) {
+			if (channels == 1) {
+				m2ScaleByteRow<1>(srow0, srow1, drow + dx0, dw, srcW, sx16, stepX, wy);
+			} else {
+				m2ScaleByteRow<2>(srow0, srow1, drow + (size_t)dx0 * 2, dw, srcW, sx16, stepX, wy);
+			}
+			continue;
+		}
+
 		for (uint32_t x = 0; x < dw; x++) {
 			uint64_t fx = sx16 + (nearest ? (x * stepX + (stepX >> 1)) : (x * stepX));
 			uint32_t x0 = (uint32_t) (fx >> 16);
@@ -411,10 +452,6 @@ m2ScalePlane(const uint8_t * srcBase, uint32_t srcW, uint32_t srcH, uint32_t src
 			}
 			uint32_t x1 = (!nearest && x0 + 1 < srcW) ? (x0 + 1) : x0;
 			uint32_t wx = nearest ? 0 : (uint32_t) ((fx >> 8) & 0xffu);
-			uint32_t w00 = (256u - wx) * (256u - wy);
-			uint32_t w10 = wx * (256u - wy);
-			uint32_t w01 = (256u - wx) * wy;
-			uint32_t w11 = wx * wy;
 
 			for (uint32_t c = 0; c < channels; c++) {
 				uint32_t v00, v10, v01, v11;
@@ -429,15 +466,14 @@ m2ScalePlane(const uint8_t * srcBase, uint32_t srcW, uint32_t srcH, uint32_t src
 					v01 = (uint32_t) srow1[x0 * channels + c] << 8;
 					v11 = (uint32_t) srow1[x1 * channels + c] << 8;
 				}
-				uint32_t val16 = (uint32_t) (((uint64_t) v00 * w00 + (uint64_t) v10 * w10 +
-				    (uint64_t) v01 * w01 + (uint64_t) v11 * w11 + 32768ULL) >> 16);
-				if (val16 > 65535u) {
-					val16 = 65535u;
-				}
+				/* Each horizontal sum is at most 65535 * 256; vertical weights total 256. */
+				uint32_t upper = (int32_t)(v00 << 8) + ((int32_t)v10 - (int32_t)v00) * (int32_t)wx;
+				uint32_t lower = (int32_t)(v01 << 8) + ((int32_t)v11 - (int32_t)v01) * (int32_t)wx;
+				uint32_t val16 = (upper * (256u - wy) + lower * wy + 32768u) >> 16;
 				if (dstWide) {
 					((uint16_t *) drow)[(dx0 + x) * channels + c] = (uint16_t) val16;
 				} else {
-					drow[(dx0 + x) * channels + c] = (uint8_t) ((val16 + 128u) >> 8);
+					drow[(dx0 + x) * channels + c] = m2RoundedByte(val16);
 				}
 			}
 		}
@@ -555,21 +591,21 @@ m2StoreSinglePlaneRGBA16(uint32_t fmt, uint8_t * p0, uint32_t bpr0, uint32_t x, 
 	switch (fmt) {
 	case FOURCC('R', 'G', 'B', 'A'): {
 		uint8_t * d = px + x * 4u;
-		d[0] = (uint8_t) ((rgba[0] + 128u) >> 8);
-		d[1] = (uint8_t) ((rgba[1] + 128u) >> 8);
-		d[2] = (uint8_t) ((rgba[2] + 128u) >> 8);
-		d[3] = (uint8_t) ((rgba[3] + 128u) >> 8);
+		d[0] = m2RoundedByte(rgba[0]);
+		d[1] = m2RoundedByte(rgba[1]);
+		d[2] = m2RoundedByte(rgba[2]);
+		d[3] = m2RoundedByte(rgba[3]);
 		break;
 	}
 	case FOURCC('L', '0', '0', '8'):
 	case FOURCC('A', '0', '0', '8'):
 	case 0x00000008:
-		px[x] = (uint8_t) ((rgba[0] + 128u) >> 8);
+		px[x] = m2RoundedByte(rgba[0]);
 		break;
 	case FOURCC('L', 'A', '0', '8'): {
 		uint8_t * d = px + x * 2u;
-		d[0] = (uint8_t) ((rgba[0] + 128u) >> 8);
-		d[1] = (uint8_t) ((rgba[1] + 128u) >> 8);
+		d[0] = m2RoundedByte(rgba[0]);
+		d[1] = m2RoundedByte(rgba[1]);
 		break;
 	}
 	case FOURCC('L', '0', '1', '6'):
@@ -589,10 +625,10 @@ m2StoreSinglePlaneRGBA16(uint32_t fmt, uint8_t * p0, uint32_t bpr0, uint32_t x, 
 	}
 	default: {
 		uint8_t * d = px + x * 4u;
-		d[0] = (uint8_t) ((rgba[2] + 128u) >> 8);
-		d[1] = (uint8_t) ((rgba[1] + 128u) >> 8);
-		d[2] = (uint8_t) ((rgba[0] + 128u) >> 8);
-		d[3] = (uint8_t) ((rgba[3] + 128u) >> 8);
+		d[0] = m2RoundedByte(rgba[2]);
+		d[1] = m2RoundedByte(rgba[1]);
+		d[2] = m2RoundedByte(rgba[0]);
+		d[3] = m2RoundedByte(rgba[3]);
 		break;
 	}
 	}
@@ -736,9 +772,9 @@ m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, MiniIOSu
 			if (!dbi) {
 				m2StoreSinglePlaneRGBA16(dfmt, dp0, dbpr0, dx0 + x, dy0 + y, rgba);
 			} else {
-				int32_t r8 = (rgba[0] + 128u) >> 8;
-				int32_t g8 = (rgba[1] + 128u) >> 8;
-				int32_t b8 = (rgba[2] + 128u) >> 8;
+				int32_t r8 = m2RoundedByte(rgba[0]);
+				int32_t g8 = m2RoundedByte(rgba[1]);
+				int32_t b8 = m2RoundedByte(rgba[2]);
 				int32_t y8, cb8, cr8;
 				if (dfull) {
 					y8 = clampS32((77 * r8 + 150 * g8 + 29 * b8 + 128) >> 8, 0, 255);

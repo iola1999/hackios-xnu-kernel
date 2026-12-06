@@ -301,6 +301,14 @@ int main(void) {
     assert(uc->start(nullptr));
     assert(uc->registerNotificationPort(77, 0, 0) == kIOReturnSuccess);
 
+    // Valid white and opaque 16-bit channels round to the top 8-bit code.
+    const uint16_t rgba[] = { 0xffffu, 0x8000u, 0xff80u, 0xffffu };
+    uint8_t bytes[4] = {};
+    m2StoreSinglePlaneRGBA16(FOURCC('B','G','R','A'), bytes, 4, 0, 0, rgba);
+    assert(bytes[0] == 255 && bytes[1] == 128 && bytes[2] == 255 && bytes[3] == 255);
+    m2StoreSinglePlaneRGBA16(FOURCC('L','A','0','8'), bytes, 2, 0, 0, rgba);
+    assert(bytes[0] == 255 && bytes[1] == 128);
+
     /* 2. P010 ('xf20') -> NV12 ('420f') downscale + async callback + SharedEvent signal */
     auto * srcP010 = makeBiplanar(1, FOURCC('x','f','2','0'), 8, 8, true);
     auto * dstNV12 = makeBiplanar(2, FOURCC('4','2','0','f'), 4, 4, false);
