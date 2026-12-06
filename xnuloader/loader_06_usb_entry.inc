@@ -1145,11 +1145,11 @@ efi_main(efi_handle image, efi_system_table *st)
 	install_exception_hook();
 	wdt_arm();
 	screen_quiet = 1;
-
 	int have_payload = parse_payload(&pi, 0);
 	menu_kernel_version(pi.kernel, pi.kernel_size);   /* for the menu footer: unknown without a kernel */
 	block_start();
 	inspect_storage();
+	menu_ios_title = menu_read_ios_title();
 	slot_detect();
 	/* Start USB peripheral before the boot menu so host tools can interrupt or attach at any time. */
 	(void)usb_start();

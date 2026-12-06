@@ -334,7 +334,9 @@ typedef struct efi_simple_text_input {
 /* 'a' or 'b' once slot_detect has found the slots, 0 while unknown (slot_choice.h) */
 static char loader_slot;
 static char android_slot;
-static char menu_item_ios[40] = "iOS 26";
+static const char menu_ios_unknown[] = "iOS (version unknown)";
+static const char *menu_ios_title = menu_ios_unknown;
+static char menu_item_ios[40] = "iOS (version unknown)";
 static char menu_item_android[40] = "Android";
 static const char *const menu_item_fastboot = "Fastboot Diagnostics";
 static char menu_badge_ios[16] = "RAM";
@@ -411,7 +413,7 @@ menu_compose_badge(char *dst, char slot, const char *fallback)
 static void
 slot_update_menu_text(void)
 {
-	menu_compose(menu_item_ios, "iOS 26", loader_slot);
+	menu_compose(menu_item_ios, menu_ios_title, loader_slot);
 	menu_compose(menu_item_android, "Android", android_slot);
 	menu_compose_badge(menu_badge_ios, loader_slot, "RAM");
 	menu_compose_badge(menu_badge_android, android_slot, "ACTIVE");
@@ -544,6 +546,41 @@ safe_write_blocks(efi_block_io *bio, uint64_t lba, uint64_t num_blocks, uint32_t
 	return s;
 }
 
+/* The system image can be replaced independently of the loader. Match its
+ * checkpoint descriptors and version file before displaying the build label. */
+static const char *
+menu_read_ios_title(void)
+{
+#ifdef IOS_MENU_LABEL
+	static const struct {
+		uint64_t offset;
+		uint32_t bytes;
+		uint32_t crc;
+	} checks[] = IOS_MENU_CHECKS;
+	static uint8_t buf[32768] __attribute__((aligned(4096)));
+	const char16 name[] = u"darwin";
+	efi_block_io *bio = find_partition_named(name, sizeof(name) / sizeof(name[0]));
+	if (!bio || !bio->media) return menu_ios_unknown;
+	uint32_t bs = bio->media->block_size;
+	if (bs < 512 || bs > 4096 || 4096 % bs) return menu_ios_unknown;
+
+	for (unsigned i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
+		uint32_t bytes = checks[i].bytes;
+		uint64_t lba = checks[i].offset / bs;
+		uint64_t last = bio->media->last_block;
+		if (bytes == 0 || bytes > sizeof(buf) || checks[i].offset % bs || lba > last ||
+		    (bytes - 1) / bs > last - lba ||
+		    EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, lba, ((bytes + bs - 1) / bs) * bs, buf)) ||
+		    ufs_crc32(buf, bytes) != checks[i].crc) {
+			return menu_ios_unknown;
+		}
+	}
+	return IOS_MENU_LABEL;
+#else
+	return menu_ios_unknown;
+#endif
+}
+
 static int
 slot_holds_loader(char slot)
 {
@@ -603,7 +640,7 @@ ui_draw_menu_card(int i, int selected)
 	ui_draw_icon24(ib_x + 24, ib_y + 24, menu_item_icon(i), 2, icon_fg, icon_box_bg);
 
 	/* Title and subtitle */
-	const char *title = (i == 0) ? "iOS 26" : (i == 1) ? "Android" : menu_item_str(i);
+	const char *title = (i == 0) ? menu_ios_title : (i == 1) ? "Android" : menu_item_str(i);
 	const char *sub = menu_item_sub(i);
 	ui_draw_text_ex(ib_x + 128, card_y + 52, title, 3, 28, title_col, bg, 0, 1);
 	ui_draw_text_ex(ib_x + 128, card_y + 116, sub, 2, 40, sub_col, bg, 0, 0);

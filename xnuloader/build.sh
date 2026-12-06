@@ -58,6 +58,20 @@ elif [[ ! "$LOADER_VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]{0,30}$ ]]; then
 fi
 echo "build.sh: loader version $LOADER_VERSION" >&2
 bid_flags+=("-DLOADER_VERSION=\"${LOADER_VERSION}\"")
+# Only the phone menu reads the darwin partition. A loader built without a
+# matching system image can still boot it and reports an unknown iOS version.
+if [ "$out" = loader-phone.efi ]; then
+    menu_image=${IOS_SYSTEM_IMAGE-../out/ipsw/v57/26/os.dmg}
+    if [ -n "$menu_image" ] && [ -f "$menu_image" ]; then
+        menu_header=$(mktemp)
+        trap 'rm -f "$menu_header"' EXIT
+        if python3 ./menu_system_version.py "$menu_image" > "$menu_header"; then
+            bid_flags+=(-include "$menu_header")
+        else
+            echo 'build.sh: system version unavailable for the boot menu' >&2
+        fi
+    fi
+fi
 clang "${bid_flags[@]}" --target=aarch64-unknown-windows -ffreestanding -fno-builtin -fno-stack-protector -fshort-wchar \
   -mgeneral-regs-only -O1 -Wall -Wextra -Wno-unused-parameter ${EXTRA_CFLAGS:-} -c loader.c -o loader.obj
 # /base: UEFI loads an image at its preferred address when that is free. The PE default (0x140000000)

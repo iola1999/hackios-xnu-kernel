@@ -183,8 +183,24 @@ static struct {
 } block_shared;
 static efi_block_io *block_bios[4];
 static uint8_t ufs_buffer[65536];
-static uint32_t ufs_crc32(const void *d, uint64_t n) { (void)d; (void)n; return 0; }
-static efi_block_io *find_partition_named(const char16 *n, uint64_t l) { (void)n; (void)l; return NULL; }
+#define IOS_MENU_LABEL "iOS 99.1 (T1)"
+#define IOS_MENU_CHECKS {{0,4096,11},{8192,4096,22}}
+static uint8_t menu_disk[12288];
+static efi_media menu_media = {4, 512, 23};
+static efi_status read_menu_disk(efi_block_io *bio, uint32_t id, uint64_t lba,
+                                 uint64_t bytes, void *out) {
+    uint64_t offset = lba * bio->media->block_size;
+    if (id != 4 || offset + bytes > sizeof(menu_disk)) return 1;
+    memcpy(out, menu_disk + offset, bytes);
+    return 0;
+}
+static efi_block_io menu_bio = {&menu_media, read_menu_disk, NULL, NULL};
+static uint32_t ufs_crc32(const void *d, uint64_t n) {
+    return n ? *(const uint8_t *)d : 0;
+}
+static efi_block_io *find_partition_named(const char16 *n, uint64_t l) {
+    return l == 7 && memcmp(n, u"darwin", 7 * sizeof(char16)) == 0 ? &menu_bio : NULL;
+}
 static const char *loader_version(void) { return "v9.8.7"; }
 
 #include "loader_06a_screen_ui.inc"
@@ -207,9 +223,25 @@ int main(void) {
     SCREEN.height = 2510;
     SCREEN.stride = 1156 * 4;
 
+    menu_disk[0] = 11;
+    menu_disk[8192] = 22;
+    if (strcmp(menu_read_ios_title(), IOS_MENU_LABEL)) return 16;
+    menu_disk[8192] = 23;
+    if (strcmp(menu_read_ios_title(), menu_ios_unknown)) return 17;
+    menu_disk[8192] = 22;
+    menu_media.last_block = 22;
+    if (strcmp(menu_read_ios_title(), menu_ios_unknown)) return 18;
+    menu_media.last_block = 23;
+    menu_media.media_id = 5;
+    if (strcmp(menu_read_ios_title(), menu_ios_unknown)) return 19;
+    menu_media.media_id = 4;
+    menu_media.block_size = 4096;
+    menu_media.last_block = 2;
+    menu_ios_title = menu_read_ios_title();
     loader_slot = 'a';
     android_slot = 'b';
     slot_update_menu_text();
+    if (strcmp(menu_item_ios, IOS_MENU_LABEL " (SLOT A)")) return 20;
     ui_draw_menu(MENU_CHOICE_IOS, 5, 0);
     if (count_nonzero_in_band(fb, 200, 1520) < 50000) return 1;
     /* under the countdown: the loader's version and the kernel's, two dim lines */

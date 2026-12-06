@@ -50,6 +50,7 @@ __pycache__/
 !/xnuloader/slot_choice.h
 !/xnuloader/loader_spmi_reboot_private.h
 !/xnuloader/ui_font_private.h
+!/xnuloader/menu_system_version.py
 !/xnuloader/mkidentity.py
 !/xnuloader/mkpayload.py
 !/xnuloader/wifi_mac.py
