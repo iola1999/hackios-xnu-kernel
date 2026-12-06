@@ -20,6 +20,10 @@
 #define HEARD_MOST	128
 #define ELEMENTS_MOST	ANNIBALE_STA_ELEMENTS_MOST
 
+int lx_ath12k_noise_dbm(struct ieee80211_hw *hw, unsigned int frequency);
+
+unsigned lx_ath12k_tx_rate_mbps(struct ieee80211_hw *hw, unsigned int frequency, const uint8_t *address);
+
 /* A network, as its beacons describe it. */
 struct lx_heard {
 	uint8_t sender[ETH_ALEN];		/* the access point's address (BSSID) */

@@ -1,0 +1,53 @@
+--- a/mac.c
++++ b/mac.c
+@@ -879,7 +879,7 @@
+ 	return false;
+ }
+ 
+-static struct ath12k *ath12k_mac_get_ar_by_chan(struct ieee80211_hw *hw,
++struct ath12k *ath12k_mac_get_ar_by_chan(struct ieee80211_hw *hw,
+ 						struct ieee80211_channel *channel)
+ {
+ 	struct ath12k_hw *ah = hw->priv;
+--- a/mac.h
++++ b/mac.h
+@@ -199,6 +199,8 @@
+ enum nl80211_eht_ru_alloc ath12k_mac_eht_ru_tones_to_nl80211_eht_ru_alloc(u16 ru_tones);
+ enum nl80211_eht_gi ath12k_mac_eht_gi_to_nl80211_eht_gi(u8 sgi);
+ struct ieee80211_bss_conf *ath12k_mac_get_link_bss_conf(struct ath12k_link_vif *arvif);
++struct ath12k *ath12k_mac_get_ar_by_chan(struct ieee80211_hw *hw,
++					 struct ieee80211_channel *channel);
+ struct ath12k *ath12k_get_ar_by_vif(struct ieee80211_hw *hw,
+ 				    struct ieee80211_vif *vif,
+ 				    u8 link_id);
+--- a/wmi.c
++++ b/wmi.c
+@@ -6643,6 +6643,28 @@
+ 	return idx;
+ }
+ 
++/* Read the last firmware survey without issuing a request under the station lock. */
++int lx_ath12k_noise_dbm(struct ieee80211_hw *hw, unsigned int frequency)
++{
++	struct ieee80211_channel *channel = ieee80211_get_channel(hw->wiphy, frequency);
++	struct ath12k *ar;
++	int idx, noise = 0;
++
++	if (!channel)
++		return 0;
++	ar = ath12k_mac_get_ar_by_chan(hw, channel);
++	if (!ar || !ar->mac.sbands[channel->band].channels)
++		return 0;
++	idx = freq_to_idx(ar, frequency);
++	if (idx < 0 || idx >= ARRAY_SIZE(ar->survey))
++		return 0;
++	spin_lock_bh(&ar->data_lock);
++	if (ar->survey[idx].filled & SURVEY_INFO_NOISE_DBM)
++		noise = (s32)ar->survey[idx].noise;
++	spin_unlock_bh(&ar->data_lock);
++	return noise < 0 && noise >= -128 ? noise : 0;
++}
++
+ static int ath12k_pull_chan_info_ev(struct ath12k_base *ab, struct sk_buff *skb,
+ 				    struct wmi_chan_info_event *ch_info_ev)
+ {

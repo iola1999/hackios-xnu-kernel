@@ -54,8 +54,8 @@ static void delay_for_interval(uint32_t interval, uint64_t scale) {
 }
 
 enum annibale_sta_event { ANNIBALE_STA_POWER, ANNIBALE_STA_SCAN_DONE, ANNIBALE_STA_JOIN_DONE, ANNIBALE_STA_LINK };
-struct annibale_sta_state { struct { int16_t rssi; uint8_t ssid_length, ssid[32], bssid[6]; } bss; };
-static int current_rssi;
+struct annibale_sta_state { struct { int16_t rssi, noise; uint8_t ssid_length, ssid[32], bssid[6]; } bss; };
+static int current_rssi, current_noise;
 static struct annibale_sta_state station;
 static void *kalloc_data(size_t size, int flags) {
     assert(size == sizeof(station) && flags == (Z_WAITOK | Z_ZERO)); return &station;
@@ -63,6 +63,7 @@ static void *kalloc_data(size_t size, int flags) {
 static void kfree_data(void *data, size_t size) { assert(data == &station && size == sizeof(station)); }
 static void annibale_sta_state(struct annibale_sta_state *state) {
     state->bss.rssi = current_rssi;
+    state->bss.noise = current_noise;
     state->bss.ssid_length = 4;
     memcpy(state->bss.ssid, "TEST", 4);
     memcpy(state->bss.bssid, "\x02\x11\x22\x33\x44\x55", 6);
@@ -118,7 +119,7 @@ static int kev_post_msg(struct kev_msg *msg) {
     "struct apple80211_lqm_changed {",
     "struct apple80211_assoc_done {",
     "enum { EVENT_POWER_CHANGED",
-)) + "\n" + function("post_lqm", "static void\n") + "\n" + function("annibale_apple80211_event") + r'''
+)) + "\n" + function("post_lqm", "static void\n") + "\n" + function("signal_to_noise", "static int16_t\n") + "\n" + function("annibale_apple80211_event") + r'''
 
 static void reset(void) { event_count = 0; memset(events, 0, sizeof(events)); }
 static void check_codes(const uint32_t *codes, unsigned count) {
@@ -130,7 +131,7 @@ static void check_down(int status) {
     struct apple80211_link_changed link;
     reset(); annibale_apple80211_event(ANNIBALE_STA_LINK, status); check_codes(codes, 3);
     assert(events[2].length == sizeof(link)); memcpy(&link, events[2].data, sizeof(link));
-    assert(link.down == 1 && link.rssi == 0);
+    assert(link.down == 1 && link.rssi == 0 && link.noise == 0 && link.snr == 0);
 }
 int main(void) {
     const uint32_t codes[] = { EVENT_SSID_CHANGED, EVENT_BSSID_CHANGED, EVENT_LINK_CHANGED, EVENT_LQM_CHANGED };
@@ -139,9 +140,11 @@ int main(void) {
     struct apple80211_lqm_changed lqm;
     _Static_assert(sizeof(lqm) == 0x1d8 && offsetof(struct apple80211_lqm_changed, rssi) == 4, "LQM layout");
 
-    current_rssi = -57; reset(); annibale_apple80211_event(ANNIBALE_STA_LINK, 1); check_codes(codes, 4);
+    current_rssi = -57; current_noise = -96; reset(); annibale_apple80211_event(ANNIBALE_STA_LINK, 1); check_codes(codes, 4);
     assert(events[2].length == sizeof(link)); memcpy(&link, events[2].data, sizeof(link));
     assert(link.down == 0 && link.rssi == -57);
+    assert((int16_t)link.noise == -96 && link.snr == 39);
+    assert(signal_to_noise(-57, 0) == 0 && signal_to_noise(0, -96) == 0);
     assert(events[3].length == sizeof(lqm)); memcpy(&lqm, events[3].data, sizeof(lqm));
     assert(lqm.rssi_known == 1 && lqm.rssi == -57);
     for (unsigned i = 1; i < 4; i++) assert(events[3].data[i] == 0);

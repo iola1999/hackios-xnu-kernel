@@ -946,6 +946,7 @@ boundary_heard(void (*each)(const struct annibale_sta_bss *, void *), void *cont
 		bss.elements_length = network->elements_length;
 		memcpy(bss.elements, network->elements, network->elements_length);
 		lx_os_unlock();
+		bss.noise = lx_ath12k_noise_dbm(&radio->hw, bss.frequency);
 		each(&bss, context);
 	}
 }
@@ -1011,6 +1012,12 @@ boundary_state(struct annibale_sta_state *state)
 		memcpy(state->bss.elements, radio->target.elements, radio->target.elements_length);
 	}
 	lx_os_unlock();
+	if (state->bss.frequency) {
+		state->bss.noise = lx_ath12k_noise_dbm(&radio->hw, state->bss.frequency);
+		if (state->phase == ANNIBALE_STA_JOINED) {
+			state->tx_mbps = lx_ath12k_tx_rate_mbps(&radio->hw, state->bss.frequency, state->bss.bssid);
+		}
+	}
 }
 
 static unsigned

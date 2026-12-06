@@ -311,6 +311,12 @@ give(const struct apple80211req *request, const void *data, size_t length)
 	       request->req_len);
 }
 
+static int16_t
+signal_to_noise(int16_t rssi, int16_t noise)
+{
+	return rssi && noise ? rssi - noise : 0;
+}
+
 /* An access point in the form a scan's result has; the caller has said how much room for elements there is. */
 static int
 give_network(const struct apple80211req *request, const struct annibale_sta_bss *bss)
@@ -332,10 +338,10 @@ give_network(const struct apple80211req *request, const struct annibale_sta_bss 
 	bzero(result, sizeof(*result));
 	result->version = 1;
 	channel_fill(&result->channel, bss->frequency, 0);
-	result->noise_known = 1;
-	result->noise = -95;
+	result->noise_known = bss->noise != 0;
+	result->noise = bss->noise;
 	result->rssi = bss->rssi != 0 ? bss->rssi : -55;
-	result->snr = (int16_t)(result->rssi - result->noise);
+	result->snr = signal_to_noise(bss->rssi, bss->noise);
 	result->beacon_interval = bss->beacon_interval;
 	result->capability = bss->capability;
 	memcpy(result->bssid, bss->bssid, sizeof(result->bssid));
@@ -558,10 +564,10 @@ get(struct apple80211req *request)
 		}
 		break;
 	case 8:                                 /* RATE (Mbit/s) */
-		if (state->phase != ANNIBALE_STA_JOINED) {
+		if (state->phase != ANNIBALE_STA_JOINED || !state->tx_mbps) {
 			error = ENXIO;
 		} else {
-			request->req_val = 54;
+			request->req_val = (int32_t)state->tx_mbps;
 		}
 		break;
 	case 1:                                 /* its name; the length goes back in the request */
@@ -618,10 +624,10 @@ get(struct apple80211req *request)
 		struct {
 			uint32_t version, radios, unit;
 			int32_t each[4], all, each_ext[4], all_ext;
-		} answer = { .version = 1, .radios = 1, .each = { -95 }, .all = -95,
-			     .each_ext = { -95 }, .all_ext = -95 };
+		} answer = { .version = 1, .radios = 1, .each = { state->bss.noise }, .all = state->bss.noise,
+			     .each_ext = { state->bss.noise }, .all_ext = state->bss.noise };
 
-		error = state->phase != ANNIBALE_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+		error = state->phase != ANNIBALE_STA_JOINED || !state->bss.noise ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
 	}
 	case 103:                               /* all of it, as a scan's result */
@@ -870,8 +876,8 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 				struct apple80211_link_changed link = {
 					.down = 0,
 					.rssi = rssi,
-					.snr = 40,
-					.noise = (uint16_t)-95,
+					.snr = signal_to_noise(state->bss.rssi, state->bss.noise),
+					.noise = (uint16_t)state->bss.noise,
 				};
 				struct apple80211_lqm_changed lqm = { .rssi_known = 1, .rssi = rssi };
 
@@ -1026,8 +1032,7 @@ annibale_apple80211_event(enum annibale_sta_event event, int status)
 	case ANNIBALE_STA_LINK: {
 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
 			                                .reason = status != 1 && status != 0 ? 4 : 0,      /* (4: gone, not asked) */
-			                                .snr = status == 1 ? 40 : 0,
-			                                .noise = status == 1 ? (uint16_t)-95 : 0 };
+		};
 		struct annibale_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
 
 		struct apple80211_ssid_changed ssid = { .version = 1 };
@@ -1037,6 +1042,8 @@ annibale_apple80211_event(enum annibale_sta_event event, int status)
 			annibale_sta_state(state);
 			link.rssi = status == 1 ? (state->bss.rssi != 0 ? state->bss.rssi : -55) : 0;
 			if (status == 1) {
+				link.noise = (uint16_t)state->bss.noise;
+				link.snr = signal_to_noise(state->bss.rssi, state->bss.noise);
 				ssid.ssid_length = MIN(state->bss.ssid_length, sizeof(ssid.ssid));
 				memcpy(ssid.ssid, state->bss.ssid, ssid.ssid_length);
 				memcpy(bssid.bssid, state->bss.bssid, 6);

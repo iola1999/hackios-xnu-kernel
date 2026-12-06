@@ -27,6 +27,7 @@ struct annibale_sta_bss {
 	uint8_t ssid[32], ssid_length;
 	uint16_t frequency;                     /* MHz */
 	int16_t rssi;                           /* dBm */
+	int16_t noise;                          /* last surveyed noise floor on this frequency, dBm; 0 if unknown */
 	uint16_t beacon_interval;               /* in units of 1024 microseconds */
 	uint16_t capability;                    /* the beacon's capability field */
 	uint32_t age_ms;                        /* how long ago it was last heard */
@@ -55,6 +56,7 @@ struct annibale_sta_join {
 enum annibale_sta_phase { ANNIBALE_STA_OFF, ANNIBALE_STA_IDLE, ANNIBALE_STA_SCANNING, ANNIBALE_STA_JOINING, ANNIBALE_STA_JOINED };
 
 struct annibale_sta_state {
+	uint32_t tx_mbps;                       /* firmware peer transmit rate in Mbit/s, 0 if unknown */
 	enum annibale_sta_phase phase;
 	struct annibale_sta_bss bss;             /* the network joined or being joined */
 	int last_error;                         /* why the last join failed or the network was lost (an errno); 0: it was not */
