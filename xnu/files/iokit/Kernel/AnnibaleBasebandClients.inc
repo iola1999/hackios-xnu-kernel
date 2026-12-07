@@ -705,7 +705,7 @@ void
 annibale_bb_start(void)
 {
 	IOService *provider = IOService::getPlatform();
-	uint32_t enabled = 0, no_wds = 0, made = 0, wanted = 4u + BBB_CHANNEL_COUNT;
+	uint32_t enabled = 0, no_wds = 0, sim_activation = 0, made = 0, wanted = 4u + BBB_CHANNEL_COUNT;
 
 	if (!PE_parse_boot_argn("bb", &enabled, sizeof(enabled)) || enabled == 0 || bb_published || provider == NULL) {
 		return;
@@ -719,6 +719,9 @@ annibale_bb_start(void)
 	bbq_init(&bb_qmux, bb_find_server, NULL);
 	PE_parse_boot_argn("modem_no_wds", &no_wds, sizeof(no_wds));
 	bb_qmux.no_wds = no_wds == 1;
+	PE_parse_boot_argn("bb_sim_activation", &sim_activation, sizeof(sim_activation));
+	PE_parse_boot_argn("modem_nas_usage", &bb_usage_arg, sizeof(bb_usage_arg));
+	bb_act.extended = sim_activation == 1;
 	bbb_control_init(&bb_board);
 	bbs_init(&bb_sahara);
 	bb_exec_stage = BBS_EXEC_PBL;

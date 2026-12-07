@@ -228,7 +228,7 @@ extern int annibale_bb_sahara_status(char *text, unsigned size);
 static int
 modem_sahara_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	char text[448];
+	char text[512];
 	int length = annibale_bb_sahara_status(text, sizeof(text));
 
 	return length < 0 ? ENXIO : SYSCTL_OUT(req, text, MIN((size_t)length + 1, sizeof(text)));
@@ -246,17 +246,17 @@ static char sysctl_cellular_operator[32] = "";
 static char sysctl_modem_loc_status[128] =
     "dms_mode=255 dms_err=0 uim_card=255 uim_err=255 loc_reg=0 loc_fb=0 loc_err=0 loc_rev=0 loc_sv=0 loc_eng=-1 loc_fix=255";
 
-SYSCTL_INT(_kern_annibale, OID_AUTO, modem_state, CTLFLAG_RW | CTLFLAG_LOCKED,
+SYSCTL_INT(_kern_annibale, OID_AUTO, modem_state, CTLFLAG_RD | CTLFLAG_LOCKED,
     &sysctl_modem_state, 0, "SM8750 MPSS modem state (0=off..6=data_connected)");
-SYSCTL_INT(_kern_annibale, OID_AUTO, cellular_bars, CTLFLAG_RW | CTLFLAG_LOCKED,
+SYSCTL_INT(_kern_annibale, OID_AUTO, cellular_bars, CTLFLAG_RD | CTLFLAG_LOCKED,
     &sysctl_cellular_bars, 0, "Cellular signal strength in bars (0..4)");
-SYSCTL_INT(_kern_annibale, OID_AUTO, cellular_sim_state, CTLFLAG_RW | CTLFLAG_LOCKED,
+SYSCTL_INT(_kern_annibale, OID_AUTO, cellular_sim_state, CTLFLAG_RD | CTLFLAG_LOCKED,
     &sysctl_cellular_sim_state, 0, "SIM card state (0=absent, 1=present, 2=ready)");
-SYSCTL_INT(_kern_annibale, OID_AUTO, cellular_rsrp, CTLFLAG_RW | CTLFLAG_LOCKED,
+SYSCTL_INT(_kern_annibale, OID_AUTO, cellular_rsrp, CTLFLAG_RD | CTLFLAG_LOCKED,
     &sysctl_cellular_rsrp, 0, "Cellular RSRP in dBm");
-SYSCTL_STRING(_kern_annibale, OID_AUTO, cellular_rat, CTLFLAG_RW | CTLFLAG_LOCKED,
+SYSCTL_STRING(_kern_annibale, OID_AUTO, cellular_rat, CTLFLAG_RD | CTLFLAG_LOCKED,
     sysctl_cellular_rat, sizeof(sysctl_cellular_rat), "Cellular radio access technology");
-SYSCTL_STRING(_kern_annibale, OID_AUTO, cellular_operator, CTLFLAG_RW | CTLFLAG_LOCKED,
+SYSCTL_STRING(_kern_annibale, OID_AUTO, cellular_operator, CTLFLAG_RD | CTLFLAG_LOCKED,
     sysctl_cellular_operator, sizeof(sysctl_cellular_operator), "Cellular operator name");
 SYSCTL_STRING(_kern_annibale, OID_AUTO, modem_loc_status, CTLFLAG_RD | CTLFLAG_LOCKED,
     sysctl_modem_loc_status, sizeof(sysctl_modem_loc_status), "MPSS DMS/UIM/QMI_LOC status (privacy-safe)");
@@ -1092,10 +1092,6 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 		    modem_qmi_send(SLOT_LOC, QMI_LOC_STOP, loc_stop_tlvs, sizeof(loc_stop_tlvs)) == 0) {
 			loc_probe_stopped = true;
 			printf("annibale-modem: QMI LOC probe auto-STOP\n");
-		}
-		if ((uint32_t)sysctl_cellular_bars <= 4 && sysctl_cellular_bars != (int)modem_status.signal_bars &&
-		    !qmi_slots[SLOT_NAS].online) {
-			modem_status.signal_bars = (uint32_t)sysctl_cellular_bars;
 		}
 		lck_mtx_unlock(&modem_lock);
 

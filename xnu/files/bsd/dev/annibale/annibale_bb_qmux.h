@@ -15,8 +15,19 @@
  * length: the header QMI has on QRTR. A request goes to the modem as the frame minus its six bytes, and a modem message comes
  * back with six bytes put in front.
  *
- * QRTR has no client ids; a QMI service tells its clients apart by (node, port). Every QMUX client therefore gets a QRTR port of
- * its own. Releasing the client closes that port, and the router's DEL_CLIENT makes the service drop the client's state.
+ * QRTR has no client ids; a QMI service tells its clients apart by (node, port). A QMUX client therefore gets a QRTR port of its
+ * own. Releasing the client closes that port, and the router's DEL_CLIENT makes the service drop the client's state.
+ *
+ * Shared ports. The clients of a service in bbq_mux_service() share one QRTR port instead, across both channels: the MPSS's NAS
+ * takes 10 clients and answers every request of the 11th with CLIENT_IDS_EXHAUSTED, and CommCenter opens about 19. A request
+ * leaves the shared port with a transaction of the bridge's own; the response gets the client's transaction back and goes to
+ * that client alone. An indication goes to every open client of the service, each under its own client id, the way CommCenter's
+ * QMI transport takes a broadcast indication ("Broadcast IND for QMI client") from Apple's modem. CTL still gives every client
+ * an id of its own. The modem keeps one client state for the shared port, so what one client sets holds for all of them: an
+ * indication one client registers (NAS Register Indications, Set Event Report) reaches the others too, and CommCenter hands it
+ * to the handlers of the client id it came under. An indication one client turned off would be off for every client of the
+ * port, so the bridge never turns one off there (bbq_mux_keep_indications()). The port is closed when the service has no open
+ * client left, and after the MPSS restarts.
  *
  * CTL is answered here. iOS 26's QMI parser (libQMIParserDynamic) knows GetClientId, ReleaseClientId, RevokeClientId
  * (indication), SetDataFormat, Sync, SetPowerSaveMode and ConfigPowerSaveMode(Ext). The power-save requests configure which
@@ -58,6 +69,7 @@
 #define BBQ_WDS_GET_STATUS      0x0022u
 #define BBQ_WDS_GET_SETTINGS    0x002du
 #define BBQ_WDS_GET_AUTOCONNECT 0x0034u
+#define BBQ_WDS_ATTACH_APN      0x00c8u /* CommCenter's AttachAPN driver: the carrier bundle's 3GPP attach APN */
 #define BBQ_SERVICE_UIM         0x0bu
 #define BBQ_UIM_CHANGE_PROVISIONING_SESSION 0x0038u
 #define BBQ_UIM_SWITCH_SLOT     0x0046u
@@ -73,13 +85,59 @@
 #define BBQ_ERR_NOT_SUPPORTED   0x005eu
 
 #define BBQ_CHANNELS            2u      /* 0: qmux1, 1: qmux2 */
-#define BBQ_MAX_CLIENTS         64u
+#define BBQ_MAX_CLIENTS         128u    /* CommCenter on 23G90 opens 82 over both channels */
+#define BBQ_MUX_SERVICES        1u      /* entries of bbq_mux_service() */
+/* Requests in flight on one shared port. One poll can send the whole transmit queue (128 requests) before a response is read. */
+#define BBQ_MUX_PENDING         128u
 
 static inline int
 bbq_private_service(uint32_t service)
 {
 	return service >= 0xe1u && service <= 0xeau;
 }
+
+/*
+ * The services whose clients share one QRTR port, by table index. DMS 0x02, COEX 0x22, PDC 0x24 and DSD 0x2a can be added.
+ * WDS 0x01 and QOS 0x04 must stay per client: each of their clients owns a PDP or QoS context on the modem.
+ */
+static inline uint32_t
+bbq_mux_service(unsigned m)
+{
+	static const uint8_t services[BBQ_MUX_SERVICES] = {
+		0x03u,  /* NAS */
+	};
+	return m < BBQ_MUX_SERVICES ? services[m] : 0u;
+}
+
+/* The table index of `service`, or -1 if its clients have ports of their own. */
+static inline int
+bbq_mux_index(uint32_t service)
+{
+	for (unsigned m = 0; m < BBQ_MUX_SERVICES; m++) {
+		if (bbq_mux_service(m) == service) {
+			return (int)m;
+		}
+	}
+	return -1;
+}
+
+/* A request in flight on a shared port: the bridge's transaction and the client's it stands for. */
+struct bbq_mux_request {
+	uint64_t generation;                    /* the client's when it was sent; 0: the entry is free */
+	uint32_t order;                         /* the sending order, to find the oldest */
+	uint16_t txn, client_txn;
+	uint8_t slot;
+};
+
+struct bbq_mux {
+	struct bbq_mux_request request[BBQ_MUX_PENDING];
+	uint32_t waiting, order;
+	uint16_t next_txn;
+	uint8_t reopen;                         /* the MPSS restarted: the port open now takes no more requests */
+	uint32_t answered, indications;
+	uint32_t dropped;                       /* responses to no request in flight: unknown, given up, or the client gone */
+	uint32_t evicted;                       /* requests given up while in flight: the table was full, or the port closed */
+};
 
 enum bbq_state { BBQ_FREE = 0, BBQ_OPEN, BBQ_CLOSING };
 
@@ -95,6 +153,7 @@ typedef uint64_t (*bbq_find_server_t)(void *context, uint32_t service, uint32_t 
 
 struct bbq_bridge {
 	struct bbq_client client[BBQ_MAX_CLIENTS];
+	struct bbq_mux mux[BBQ_MUX_SERVICES];
 	uint8_t last_cid[BBQ_CHANNELS][256];
 	bbq_find_server_t find_server;
 	void *context;
@@ -288,11 +347,30 @@ bbq_alloc_client(struct bbq_bridge *b, uint32_t channel, uint32_t service, uint3
 	return -1;
 }
 
-/* A private client has no port and is gone at once; a modem client waits in BBQ_CLOSING until its port is closed. */
+/* The requests client `slot` has in flight on a shared port are forgotten: their late responses are dropped. */
+static inline void
+bbq_mux_forget(struct bbq_bridge *b, unsigned slot)
+{
+	int m = bbq_mux_index(b->client[slot].service);
+	struct bbq_mux *x = m >= 0 ? &b->mux[m] : BBQ_NULL;
+
+	for (unsigned i = 0; x != BBQ_NULL && x->waiting != 0 && i < BBQ_MUX_PENDING; i++) {
+		if (x->request[i].generation != 0 && x->request[i].slot == slot) {
+			x->request[i].generation = 0;
+			x->waiting--;
+		}
+	}
+}
+
+/*
+ * A private client has no port and is gone at once; a modem client waits in BBQ_CLOSING until its port is closed (a client of
+ * a shared port has none of its own, and is freed on the same path).
+ */
 static inline void
 bbq_release(struct bbq_bridge *b, unsigned slot)
 {
 	struct bbq_client *c = &b->client[slot];
+	bbq_mux_forget(b, slot);
 	c->state = c->private_service ? BBQ_FREE : BBQ_CLOSING;
 }
 
@@ -451,8 +529,13 @@ bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, u
 	    (service == BBQ_SERVICE_UIM &&
 	    (r.message == BBQ_UIM_CHANGE_PROVISIONING_SESSION || r.message == BBQ_UIM_SWITCH_SLOT)) ||
 	    (service == BBQ_SERVICE_DSD && r.message == BBQ_DSD_SWITCH_DDS))) {
+		/*
+		 * The attach APN is taken without being sent: the modem keeps its built-in carrier configuration (P13, decision of
+		 * 2026-11-15). Refused, CommCenter logs "settings push failed!" and resets the baseband with DMS Set Operating
+		 * Mode 4, which this modem does not come back from (P13 9.22.5).
+		 */
 		r.len = bbq_service_message(BBQ_RESPONSE, bbq_rd16(s + 1), r.message, service, cid,
-		    BBQ_ERR_NOT_SUPPORTED, BBQ_NULL, 0, out, room);
+		    service == BBQ_SERVICE_WDS && r.message == BBQ_WDS_ATTACH_APN ? 0u : BBQ_ERR_NOT_SUPPORTED, BBQ_NULL, 0, out, room);
 		if (r.len) {
 			r.action = BBQ_REPLY;
 		} else {
@@ -485,6 +568,207 @@ bbq_queued_client_current(const struct bbq_bridge *b, unsigned slot, uint64_t ge
 {
 	return slot < BBQ_MAX_CLIENTS && b->client[slot].generation == generation &&
 	    bbq_client_current(b, &b->client[slot]);
+}
+
+/* ------------------------------------------------------------------ shared ports (see the file comment) */
+
+static inline struct bbq_mux_request *
+bbq_mux_find(struct bbq_mux *x, uint32_t txn)
+{
+	for (unsigned i = 0; x->waiting != 0 && i < BBQ_MUX_PENDING; i++) {
+		if (x->request[i].generation != 0 && x->request[i].txn == txn) {
+			return &x->request[i];
+		}
+	}
+	return BBQ_NULL;
+}
+
+/*
+ * A request of client `slot`, queued while the client had `generation`, leaves on its service's shared port. Returns the
+ * transaction it carries there instead of `client_txn`: 1 to 65535 and none in flight. Returns 0 if the client has gone or
+ * has a port of its own. With every entry in flight, the oldest request is given up and counted in `evicted`.
+ */
+static inline uint32_t
+bbq_mux_track(struct bbq_bridge *b, unsigned slot, uint64_t generation, uint32_t client_txn)
+{
+	struct bbq_mux_request *q = BBQ_NULL, *oldest;
+	struct bbq_mux *x;
+	int m;
+
+	if (!bbq_queued_client_current(b, slot, generation) || (m = bbq_mux_index(b->client[slot].service)) < 0) {
+		return 0;
+	}
+	x = &b->mux[m];
+	oldest = &x->request[0];
+	for (unsigned i = 0; i < BBQ_MUX_PENDING && q == BBQ_NULL; i++) {
+		if (x->request[i].generation == 0) {
+			q = &x->request[i];
+		} else if (x->order - x->request[i].order > x->order - oldest->order) {
+			oldest = &x->request[i];
+		}
+	}
+	if (q == BBQ_NULL) {
+		q = oldest;
+		q->generation = 0;
+		x->waiting--;
+		x->evicted++;
+	}
+	do {
+		x->next_txn = (uint16_t)(x->next_txn % 0xffffu + 1u);
+	} while (bbq_mux_find(x, x->next_txn) != BBQ_NULL);
+	q->generation = generation;
+	q->order = ++x->order;
+	q->txn = x->next_txn;
+	q->client_txn = (uint16_t)client_txn;
+	q->slot = (uint8_t)slot;
+	x->waiting++;
+	return q->txn;
+}
+
+/*
+ * NAS Register Indications (0x0003) leaving a shared port. Each TLV of the request is one byte that turns one indication on (1)
+ * or off (0) for the port's single client on the modem. CommCenter's NAS clients disagree: some turn off the serving system,
+ * system info and signal info indications others wait for, and the last request would hold for all of them (on the device none
+ * of NAS indications 0x24, 0x4e and 0x51 arrived). Each 0 is made a 1. Returns how many were.
+ */
+#define BBQ_NAS_REGISTER_INDICATIONS    0x0003u
+
+static inline uint32_t
+bbq_mux_keep_indications(uint32_t service, uint8_t *sdu, uint32_t n)
+{
+	uint32_t kept = 0, off = BBQ_SDU_HDR, end;
+
+	if (service != 0x03u || n < BBQ_SDU_HDR || sdu[0] != BBQ_REQUEST || bbq_rd16(sdu + 3) != BBQ_NAS_REGISTER_INDICATIONS ||
+	    (end = BBQ_SDU_HDR + bbq_rd16(sdu + 5)) > n) {
+		return 0;
+	}
+	while (off + 3u <= end && off + 3u + bbq_rd16(sdu + off + 1) <= end) {
+		uint32_t len = bbq_rd16(sdu + off + 1);
+		if (len == 1u && sdu[off + 3] == 0) {
+			sdu[off + 3] = 1;
+			kept++;
+		}
+		off += 3u + len;
+	}
+	return kept;
+}
+
+/* A request that did not leave: its entry is free again. */
+static inline void
+bbq_mux_untrack(struct bbq_bridge *b, unsigned m, uint32_t txn)
+{
+	struct bbq_mux_request *q = m < BBQ_MUX_SERVICES ? bbq_mux_find(&b->mux[m], txn) : BBQ_NULL;
+
+	if (q != BBQ_NULL) {
+		q->generation = 0;
+		b->mux[m].waiting--;
+	}
+}
+
+/*
+ * A QMI message from (node, port) on the shared port of table entry `m`, framed for one client per call: call with *next 0,
+ * and again while the result is BBQ_REPLY. A response goes to the client whose request it answers, with that client's
+ * transaction back in place, or is dropped and counted in the entry's `dropped`. An indication goes to every open client of the
+ * service, under each one's client id and channel.
+ */
+static inline struct bbq_result
+bbq_mux_modem(struct bbq_bridge *b, unsigned m, uint32_t node, uint32_t port, const uint8_t *sdu, uint32_t n,
+    unsigned *next, uint8_t *out, uint32_t room)
+{
+	struct bbq_result r = bbq_result_none(0);
+	const struct bbq_client *c = BBQ_NULL;
+	unsigned first = *next, i;
+	uint32_t txn;
+
+	*next = BBQ_MAX_CLIENTS;
+	if (m >= BBQ_MUX_SERVICES || first >= BBQ_MAX_CLIENTS) {
+		return r;
+	}
+	if (n < BBQ_SDU_HDR || BBQ_SDU_HDR + bbq_rd16(sdu + 5) != n || (sdu[0] != BBQ_RESPONSE && sdu[0] != BBQ_INDICATION) ||
+	    BBQ_HDR + n > room || BBQ_HDR + n > 0xffffu) {
+		b->dropped++;
+		return r;
+	}
+	txn = bbq_rd16(sdu + 1);
+	if (sdu[0] == BBQ_RESPONSE) {
+		struct bbq_mux_request *q = bbq_mux_find(&b->mux[m], txn);
+
+		if (q != BBQ_NULL) {
+			c = &b->client[q->slot];
+			if (c->generation != q->generation || c->node != node || c->port != port || !bbq_client_current(b, c)) {
+				c = BBQ_NULL;
+			}
+			txn = q->client_txn;
+			q->generation = 0;
+			b->mux[m].waiting--;
+		}
+		if (c == BBQ_NULL) {
+			b->mux[m].dropped++;
+			return r;
+		}
+		b->mux[m].answered++;
+	} else {
+		for (i = first; i < BBQ_MAX_CLIENTS && c == BBQ_NULL; i++) {
+			const struct bbq_client *k = &b->client[i];
+			if (k->state == BBQ_OPEN && bbq_mux_index(k->service) == (int)m && k->node == node && k->port == port &&
+			    bbq_client_current(b, k)) {
+				c = k;
+			}
+		}
+		if (c == BBQ_NULL) {
+			b->dropped += first == 0;       /* an indication no client takes */
+			return r;
+		}
+		*next = i;
+		b->mux[m].indications += first == 0;
+	}
+	bbq_frame_header(out, n, c->service, c->cid);
+	for (i = 0; i < n; i++) {
+		out[BBQ_HDR + i] = sdu[i];
+	}
+	bbq_wr16(out + BBQ_HDR + 1, txn);
+	r.action = BBQ_REPLY;
+	r.len = BBQ_HDR + n;
+	r.slot = (int)(c - b->client);
+	r.channel = c->channel;
+	r.service = c->service;
+	r.cid = c->cid;
+	r.message = (uint16_t)bbq_rd16(sdu + 3);
+	return r;
+}
+
+/* Whether the shared port of `m` has to be closed: its service has no open client, or the MPSS restarted since it opened. */
+static inline int
+bbq_mux_idle(const struct bbq_bridge *b, unsigned m)
+{
+	if (m >= BBQ_MUX_SERVICES || b->mux[m].reopen) {
+		return 1;
+	}
+	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+		if (b->client[i].state == BBQ_OPEN && bbq_mux_index(b->client[i].service) == (int)m) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/* The caller holds no shared port for `m`: nothing is in flight; the next request opens a port. */
+static inline void
+bbq_mux_closed(struct bbq_bridge *b, unsigned m)
+{
+	struct bbq_mux *x = m < BBQ_MUX_SERVICES ? &b->mux[m] : BBQ_NULL;
+
+	if (x == BBQ_NULL) {
+		return;
+	}
+	x->reopen = 0;
+	for (unsigned i = 0; x->waiting != 0 && i < BBQ_MUX_PENDING; i++) {
+		if (x->request[i].generation != 0) {
+			x->request[i].generation = 0;
+			x->waiting--;
+			x->evicted++;
+		}
+	}
 }
 
 /* A QMI message from (node, port) to the port of client `slot`: the QMUX frame for the host, or BBQ_DROP. */
@@ -540,7 +824,10 @@ bbq_revoke_stale(struct bbq_bridge *b, unsigned slot, uint8_t *out, uint32_t roo
 	return r;
 }
 
-/* The CTL Sync indication a modem sends when its QMUX restarts: every client of every channel is released first. */
+/*
+ * The CTL Sync indication a modem sends when its QMUX restarts: every client of every channel is released first, and the
+ * shared ports open now take no more requests.
+ */
 static inline uint32_t
 bbq_restart(struct bbq_bridge *b, uint8_t *out, uint32_t room)
 {
@@ -548,6 +835,9 @@ bbq_restart(struct bbq_bridge *b, uint8_t *out, uint32_t room)
 		if (b->client[i].state == BBQ_OPEN) {
 			bbq_release(b, i);
 		}
+	}
+	for (unsigned m = 0; m < BBQ_MUX_SERVICES; m++) {
+		b->mux[m].reopen = 1;
 	}
 	return bbq_ctl_message(out, room, BBQ_CTL_INDICATION, 0, BBQ_CTL_SYNC, 0, 0, BBQ_NULL, 0);
 }

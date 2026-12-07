@@ -215,6 +215,14 @@ static void test_qmux(void) {
         r = bbq_host(&b, 1, f, n, out, 19);
         assert(r.action == BBQ_DROP);
     }
+    /* CommCenter's attach APN is taken here: success, nothing sent */
+    n = qmi_request(f, 0x01, wds_cid, 0x1236, 0x00c8, 0, 0);
+    r = bbq_host(&b, 1, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && r.len == 20 && bbq_rd16(out + 7) == 0x1236 && bbq_rd16(out + 9) == 0x00c8);
+    assert(bbq_rd16(out + 16) == 0 && bbq_rd16(out + 18) == 0);
+    b.no_wds = 0;
+    assert(bbq_host(&b, 1, f, n, out, sizeof out).action == BBQ_FORWARD);
+    b.no_wds = 1;
     const uint16_t allowed_msgs[] = {0x0021, 0x0022, 0x002d, 0x0034};
     for (unsigned i = 0; i < sizeof allowed_msgs / sizeof *allowed_msgs; i++) {
         n = qmi_request(f, 0x01, wds_cid, 0x1235, allowed_msgs[i], 0, 0);

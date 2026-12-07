@@ -25,7 +25,7 @@ DEFAULT_CMDLINE = (
     "pcie_smps_hpm=1 pcie_bt_en=1 pcie_aop_pdc=1 pcie_rddm=1 wifi=1 wifi_mlo=1 "
     "wifi_station=1 ufs=2 ufs_native=1 ufs_write=1 "
     "bt=4 cam=5 torch=1 fbwidth=1206 fbheight=2622 fbpitch=460 "
-    "modem=0 bb=1 modem_no_wds=1"
+    "modem=3 bb=1 modem_no_wds=1 modem_nas_usage=2"
 )
 
 
