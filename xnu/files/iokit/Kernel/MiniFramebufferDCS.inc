@@ -79,6 +79,7 @@ void annibale_tl(const char * format, ...) __printflike(1, 2);
 
 #define DSI_CTRL_ON             0x5u
 #define DSI_STATUS_DMA_BUSY     0x2u
+#define DSI_STATUS_MDP_BUSY     0x4u
 #define DSI_FIFO_ERRORS         0xcccc0480u
 #define DSI_DMA_CLEAR           0xc4000000u     /* broadcast, master, low power: off, so a single high speed packet */
 #define DSI_DMA_EMBEDDED        (1u << 28)
@@ -337,9 +338,13 @@ dcs_write(uint32_t value, bool log)
 		dcs_fail(why);
 		return false;
 	}
-	dcs.sent = value;
+	bool trace_power = gFBIdleProbe != 0 && (dcs.sent == DCS_PANEL_MIN || value == DCS_PANEL_MIN);
+	__atomic_store_n(&dcs.sent, value, __ATOMIC_RELAXED);
 	uint64_t sent_now = mach_absolute_time();
 	__atomic_store_n(&dcs.sentAt, sent_now, __ATOMIC_RELEASE);
+	if (trace_power) {
+		annibale_tl("fb power: dbv=%u at=%llu us\n", value, micros(sent_now));
+	}
 	if (annibale_bl_trace != 0) {
 		annibale_tl("tl: B dcs #%u dbv %u at %llu\n", dcs.writes, value, micros(sent_now));
 	}
@@ -466,10 +471,12 @@ dcs_run(thread_call_param_t, thread_call_param_t)
 	if (dcs.state == DCS_READY && want != 0 && want != dcs.sent) {
 		if (now < next) {
 			thread_call_enter_delayed(dcs.call, next);
-		} else if (dcs_write(want, dcs.writes < DCS_LOGGED_WRITES || dcs.writes % 256 == 0) && dcs.canRead &&
-		    dcs.checks < DCS_CHECKS) {
-			clock_interval_to_deadline(DCS_SETTLE_MS, kMillisecondScale, &settle);
-			thread_call_enter_delayed(dcs.check, settle);
+		} else if (flip_resume_probe_locked("dcs-write", false)) {
+			if (dcs_write(want, dcs.writes < DCS_LOGGED_WRITES || dcs.writes % 256 == 0) && dcs.canRead &&
+			    dcs.checks < DCS_CHECKS) {
+				clock_interval_to_deadline(DCS_SETTLE_MS, kMillisecondScale, &settle);
+				thread_call_enter_delayed(dcs.check, settle);
+			}
 		}
 	}
 	IOLockUnlock(dcs.lock);
@@ -482,7 +489,8 @@ dcs_check(thread_call_param_t, thread_call_param_t)
 	int32_t read;
 
 	IOLockLock(dcs.lock);
-	if (dcs.state == DCS_READY && dcs.canRead && dcs.checks < DCS_CHECKS) {
+	if (dcs.state == DCS_READY && dcs.canRead && dcs.checks < DCS_CHECKS &&
+	    flip_resume_probe_locked("dcs-read", true)) {
 		dcs.checks++;
 		read = dcs_read(0x52);
 		IOLog("MiniIOMobileFramebuffer: dcs: check %u of %u: panel reads %d, %#x written last (%s)\n", dcs.checks, DCS_CHECKS,

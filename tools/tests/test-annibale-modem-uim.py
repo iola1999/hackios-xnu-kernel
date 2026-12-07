@@ -95,6 +95,19 @@ static void modem_uim_events_card_reply(bool current, uint8_t flags, uint16_t tx
     (void)current; (void)flags; (void)txn;
 }
 
+static unsigned subscription_invalidations, pdc_invalidations;
+static void modem_nas_subscription_invalidate(const char *reason)
+{
+    assert(strcmp(reason, "UIM state update") == 0);
+    subscription_invalidations++;
+}
+
+static void modem_pdc_invalidate(const char *reason)
+{
+    assert(strcmp(reason, "UIM state update") == 0);
+    pdc_invalidations++;
+}
+
 static void modem_uim_events_reply(bool current, uint8_t flags, uint16_t txn, const uint8_t *tlvs, uint16_t length)
 {
     (void)current; (void)flags; (void)txn; (void)tlvs; (void)length;
@@ -181,6 +194,7 @@ int main(void) {
     assert(modem_status.sim_state == 0u);
     deliver_slot_event(0, 10, 0x04u, 0x0032u, msg2, sizeof(msg2));
     assert(modem_status.sim_state == 0u);
+    assert(subscription_invalidations == 0u);
     qmi_slots[SLOT_UIM].online = true;
 
     /* 3. GET_SLOTS_STATUS (0x0047): one absent and one present physical slot. */
@@ -194,9 +208,10 @@ int main(void) {
     deliver_slot_event(0, 10, 0x02u, 0x0047u, msg3, sizeof(msg3));
     assert(status_queries == 0u);
     deliver_slot_event(0, 11, 0x04u, 0x0048u, msg3 + 7, sizeof(msg3) - 7u);
-    assert(status_queries == 0u);
+    assert(status_queries == 0u && subscription_invalidations == 0u && pdc_invalidations == 0u);
     deliver_slot_event(0, 10, 0x04u, 0x0048u, msg3 + 7, sizeof(msg3) - 7u);
-    assert(status_queries == 1u && modem_status.sim_state == 0u);
+    assert(status_queries == 1u && modem_status.sim_state == 0u && subscription_invalidations == 1u &&
+        pdc_invalidations == 1u);
     deliver_slot_event(0, 10, 0x04u, 0x0048u, msg3 + 7, sizeof(msg3) - 8u);
     assert(status_queries == 1u);
     modem_bb_arg = 1;

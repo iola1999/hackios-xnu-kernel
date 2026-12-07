@@ -115,6 +115,36 @@ static void test_mpss_discovery(void)
     puts("MPSS discovery announcement replay: PASS");
 }
 
+static unsigned dsd_arrivals, dsd_withdrawals;
+
+static void dsd_server(void *ctx, bool arrived, uint32_t service, uint32_t version,
+    uint32_t instance, uint32_t node, uint32_t port)
+{
+    assert(ctx == NULL && service == 0x2au && version == 1 && instance == 0);
+    assert(node == 0 && port == 105);
+    if (arrived)
+        dsd_arrivals++;
+    else
+        dsd_withdrawals++;
+}
+
+static void test_mpss_service_replacement(void)
+{
+    struct annibale_qrtr_port *port = annibale_qrtr.open(NULL, dsd_server, NULL);
+    assert(port != NULL);
+    assert(annibale_qrtr.lookup(port, 0x2a, 0, 0) == 0);
+    annibale_qrtr_fresh();
+    mpss_advertise(0x2a, 105);
+    mpss_advertise(0x2a, 105);
+    assert(dsd_arrivals == 2 && dsd_withdrawals == 0);
+    mpss_advertise(0x24, 105);
+    assert(dsd_arrivals == 2 && dsd_withdrawals == 1);
+    mpss_advertise(0x2a, 105);
+    assert(dsd_arrivals == 3 && dsd_withdrawals == 1);
+    annibale_qrtr.close(port);
+    puts("MPSS service replacement withdraws the previous service: PASS");
+}
+
 int main(void) {
     /* Case 1: publish dual TFTP (0x1000 inst 0+2) BEFORE attaching node 5 -> HELLO from node 5 announces both. */
     struct annibale_qrtr_port *tftp = annibale_qrtr.open(dummy_rx, NULL, NULL);
@@ -172,14 +202,22 @@ int main(void) {
     c.words[2] = 0;
     c.words[3] = 4;
     qrtr_control(&h, &c);
-    assert(annibale_qrtr_mpss_server_find(0x2bu, &node, &port) == 1 && node == 0 && port == 4);
+    uint64_t original = annibale_qrtr_mpss_server_find(0x2bu, &node, &port);
+    assert(original && node == 0 && port == 4);
+    qrtr_control(&h, &c);
+    assert(annibale_qrtr_mpss_server_find(0x2bu, &node, &port) == original);
 
     h.type = QRTR_BYE;
     c.command = QRTR_BYE;
     qrtr_control(&h, &c);
     assert(annibale_qrtr_mpss_server_find(0x2bu, &node, &port) == 0);
+    h.type = c.command = QRTR_NEW_SERVER;
+    qrtr_control(&h, &c);
+    uint64_t reused = annibale_qrtr_mpss_server_find(0x2bu, &node, &port);
+    assert(reused && reused != original && node == 0 && port == 4);
 
     test_mpss_discovery();
+    test_mpss_service_replacement();
     puts("QRTR node 5 local service publish (before/after attach) and lookup: PASS");
     return 0;
 }

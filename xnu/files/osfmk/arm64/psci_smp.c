@@ -58,6 +58,9 @@
 #define PSCI_SET_SUSPEND_MODE   0x8400000Fu
 #define PSCI_SUSPEND_MODE_OSI   1u
 #define PSCI_CPU_SUSPEND        0xC4000001u
+#define PSCI_STAT_RESIDENCY     0xC4000010u
+#define PSCI_STAT_COUNT         0xC4000011u
+#define PSCI_RET_NOT_SUPPORTED  (-1)
 #define PSCI_RET_DENIED         (-3)
 #define PSCI_C4_STATE_ID        0x00000004u     /* SM8750 MEDIUM_OFF_C4 / LARGE_OFF_C4 (StateType=0 retention) */
 #define PSCI_CL5_STATE_ID       0x01000054u     /* SM8750 LARGE_CLUSTER_PWR_DN (StateType=0 ret-pll-off) */
@@ -97,12 +100,15 @@ static bool     psci_idle_enabled;              /* gated by psci_idle=1 and PSCI
 static bool     psci_idle_disabled;             /* latched on non-transient C4 PSCI_CPU_SUSPEND error */
 static bool     psci_cl5_enabled;               /* gated by psci_idle=1, psci_cl5=1, OSI + ext_stateid, and SET_SUSPEND_MODE(OSI) */
 static bool     psci_cl5_disabled;              /* latched on non-transient CL5 error */
+static int32_t  psci_stat_residency_feat = PSCI_RET_NOT_SUPPORTED;
+static int32_t  psci_stat_count_feat = PSCI_RET_NOT_SUPPORTED;
 static uint64_t psci_c4_min_ticks[2];           /* [0]=cluster0 (560 us), [1]=cluster1 (686 us) */
 static uint64_t psci_cl5_min_ticks;             /* cluster1 CL5 threshold (9144 us) */
 static uint32_t psci_c1_lock;                   /* spinlock around cluster1 idle mask and next wake deadlines */
 static uint32_t psci_c1_idle_mask;              /* bit (phys_id >> 8) & 1 for idle cluster1 cores */
 static uint64_t psci_c1_pop[2];                 /* next wake deadline per cluster1 core while idle */
 static uint64_t psci_c4_count[MAX_CPUS];
+static uint64_t psci_c4_ticks[MAX_CPUS];
 static uint64_t psci_c4_err_count[MAX_CPUS];
 static uint64_t psci_cl5_count[MAX_CPUS];
 static uint64_t psci_cl5_denied_count[MAX_CPUS];
@@ -165,6 +171,8 @@ psci_smp_init(void)
 	uint32_t major = ((uint32_t)ver >> 16) & 0x7fffu;
 	uint32_t minor = (uint32_t)ver & 0xffffu;
 	if (major >= 1) {
+		psci_stat_residency_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_STAT_RESIDENCY, 0, 0);
+		psci_stat_count_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_STAT_COUNT, 0, 0);
 		feat = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
 		if ((int32_t)feat < 0) {
 			printf("psci: method=%s version=%u.%u cpu_suspend=err(%lld:%s) psci_idle=0 psci_cl5=0\n",
@@ -180,7 +188,8 @@ psci_smp_init(void)
 				os_atomic_store(&psci_idle_enabled, true, release);
 				if (want_cl5 && (f & 1u) != 0u && (f & 2u) != 0u) {
 					int64_t mode_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_SET_SUSPEND_MODE, 0, 0);
-					int64_t mode_ret = (int32_t)psci_call(PSCI_SET_SUSPEND_MODE, PSCI_SUSPEND_MODE_OSI, 0, 0);
+					int64_t mode_ret = mode_feat < 0 ? mode_feat :
+					    (int32_t)psci_call(PSCI_SET_SUSPEND_MODE, PSCI_SUSPEND_MODE_OSI, 0, 0);
 					printf("psci: set_suspend_mode feat=%lld (%s) ret=%lld (%s)\n",
 					    (long long)mode_feat, mode_feat >= 0 ? "supported" : psci_error(mode_feat),
 					    (long long)mode_ret, psci_error(mode_ret));
@@ -188,7 +197,7 @@ psci_smp_init(void)
 						nanoseconds_to_absolutetime((uint64_t)PSCI_CL5_MIN_RES_C1_US * NSEC_PER_USEC,
 						    &psci_cl5_min_ticks);
 						os_atomic_store(&psci_cl5_enabled, true, release);
-					} else {
+					} else if (mode_feat >= 0) {
 						printf("psci: SET_SUSPEND_MODE(OSI) failed: %lld (%s); psci_cl5=0\n",
 						    (long long)mode_ret, psci_error(mode_ret));
 					}
@@ -292,6 +301,7 @@ psci_smp_cpu_idle(void)
 		}
 	}
 
+	uint64_t start = try_cl5 ? 0 : mach_absolute_time();
 	int64_t status = (int32_t)psci_call(PSCI_CPU_SUSPEND, state_id, 0, 0);
 	if (try_cl5 && status != 0) {
 		if (status == PSCI_RET_DENIED) {
@@ -310,6 +320,7 @@ psci_smp_cpu_idle(void)
 		now = mach_absolute_time();
 		if (pop > now && (pop - now) >= psci_c4_min_ticks[cluster]) {
 			try_cl5 = false;
+			start = now;
 			status = (int32_t)psci_call(PSCI_CPU_SUSPEND, PSCI_C4_STATE_ID, 0, 0);
 		} else {
 			if (c1_tracked) {
@@ -322,6 +333,8 @@ psci_smp_cpu_idle(void)
 			return;
 		}
 	}
+	/* Guest elapsed time includes firmware and hypervisor overhead. */
+	uint64_t c4_ticks = !try_cl5 && status == 0 ? mach_absolute_time() - start : 0;
 
 	if (c1_tracked) {
 		psci_c1_lock_acquire();
@@ -346,6 +359,7 @@ psci_smp_cpu_idle(void)
 			psci_cl5_count[cpu]++;
 		} else {
 			psci_c4_count[cpu]++;
+			os_atomic_store(&psci_c4_ticks[cpu], psci_c4_ticks[cpu] + c4_ticks, relaxed);
 		}
 	}
 }
@@ -647,12 +661,13 @@ int
 psci_smp_report(char *buf, size_t size)
 {
 	extern boolean_t idle_enable;
-	size_t n = (size_t)snprintf(buf, size, "idle_enable %d psci_idle %d psci_cl5 %d\n",
+	size_t n = (size_t)snprintf(buf, size,
+	    "idle_enable %d psci_idle %d psci_cl5 %d stat_residency_feat %d stat_count_feat %d\n",
 	    idle_enable, (os_atomic_load(&psci_idle_enabled, relaxed) &&
 	    !os_atomic_load(&psci_idle_disabled, relaxed)) ? 1 : 0,
 	    (os_atomic_load(&psci_cl5_enabled, relaxed) &&
 	    !os_atomic_load(&psci_cl5_disabled, relaxed) &&
-	    !os_atomic_load(&psci_idle_disabled, relaxed)) ? 1 : 0);
+	    !os_atomic_load(&psci_idle_disabled, relaxed)) ? 1 : 0, psci_stat_residency_feat, psci_stat_count_feat);
 
 	for (unsigned int cpu = 0; cpu <= (unsigned int)ml_get_max_cpu_number() && n < size; cpu++) {
 		cpu_data_t *cdp = cpu_datap(cpu);
@@ -661,15 +676,18 @@ psci_smp_report(char *buf, size_t size)
 			continue;
 		}
 		uint32_t kinds[GIC_SIGNAL_KINDS];
+		uint64_t c4_ns;
 
 		gic_v3_signal_kinds((int)cpu, kinds);
+		absolutetime_to_nanoseconds(os_atomic_load(&psci_c4_ticks[cpu], relaxed), &c4_ns);
 		n += (size_t)snprintf(buf + n, size - n, "cpu %u phys %#llx signal %#x flags %#x irq %llu ipi %llu "
-		    "timer %llu wfe %llu c4 %llu c4_err %llu cl5 %llu cl5_denied %llu cl5_err %llu; ipi kinds nop %u maint %u xcall %u ast %u debug %u kppet %u imm %u "
+		    "timer %llu wfe %llu c4 %llu c4_err %llu cl5 %llu cl5_denied %llu cl5_err %llu c4_call_us %llu; "
+		    "ipi kinds nop %u maint %u xcall %u ast %u debug %u kppet %u imm %u "
 		    "tlocal %u deferred %u\n", cpu, (unsigned long long)cdp->cpu_phys_id, (unsigned)cdp->cpu_signal,
 		    (unsigned)os_atomic_load(&cdp->cpu_flags, relaxed), cdp->cpu_stat.irq_ex_cnt,
 		    cdp->cpu_stat.ipi_cnt, cdp->cpu_stat.timer_cnt, cdp->wfe_count,
 		    psci_c4_count[cpu], psci_c4_err_count[cpu], psci_cl5_count[cpu], psci_cl5_denied_count[cpu],
-		    psci_cl5_err_count[cpu], kinds[GIC_SIGNAL_KINDS - 1],
+		    psci_cl5_err_count[cpu], (unsigned long long)(c4_ns / NSEC_PER_USEC), kinds[GIC_SIGNAL_KINDS - 1],
 		    kinds[0], kinds[2], kinds[3], kinds[4], kinds[8], kinds[9], kinds[10], kinds[11]);
 	}
 	return (int)(n < size ? n : size);

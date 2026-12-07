@@ -567,17 +567,28 @@ ufs_build_sg(buf_t bp, struct ufshc_sg *sg, uint32_t max_segs, uint32_t *out_seg
 	return 0;
 }
 
-/* This kernel's list is in and running, the loader does not want it back, and the slot is not rung. */
+static bool
+hc_list_is_ours(void)
+{
+	return *hc_loader.take_back == 0 &&
+	       hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi &&
+	       (hc_read(UFSHC_UTRLRSR) & 1) != 0;
+}
+
+static bool
+hc_owns_list(void)
+{
+	return hc_in && !hc_closed && !hc_dead && hc_list_is_ours();
+}
+
 static bool
 hc_can_ring(uint32_t bit)
 {
-	return hc_in && !hc_closed && !hc_dead && *hc_loader.take_back == 0 &&
-	       hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi &&
-	       (hc_read(UFSHC_UTRLRSR) & 1) != 0 && (hc_read(UFSHC_UTRLDBR) & bit) == 0;
+	return !hc_link_held && hc_owns_list() && (hc_read(UFSHC_UTRLDBR) & bit) == 0;
 }
 
 static int
-hc_ring(struct hc_slot *s)
+hc_ring_for_link_state(struct hc_slot *s, bool link_probe)
 {
 	uint32_t bit = 1u << s->number;
 	boolean_t istate;
@@ -585,7 +596,9 @@ hc_ring(struct hc_slot *s)
 
 	lck_mtx_lock(&hc_lock);
 	istate = ml_set_interrupts_enabled(FALSE);
-	ok = hc_can_ring(bit);
+	ok = link_probe ? hc_link_held && hc_owns_list() && hc_read(UFSHC_AHIT) == AHIT_5_MS &&
+	    hc_read(UFSHC_UTRLDBR) == 0 && hc_read(UFSHC_UTMRLDBR) == 0 &&
+	    !(hc_read(UFSHC_IS) & IS_FATAL) : hc_can_ring(bit);
 	if (ok) {
 		s->start_time = mach_absolute_time();
 		if (s->is_async) {
@@ -596,6 +609,12 @@ hc_ring(struct hc_slot *s)
 	ml_set_interrupts_enabled(istate);
 	lck_mtx_unlock(&hc_lock);
 	return ok ? 0 : ENXIO;
+}
+
+static int
+hc_ring(struct hc_slot *s)
+{
+	return hc_ring_for_link_state(s, false);
 }
 
 extern unsigned int cpu_broadcast_xcall(uint32_t *synch, boolean_t self_xcall, void (*func)(void *), void *parm);
@@ -684,51 +703,8 @@ hc_complete(struct hc_slot *s, const char *what, bool tur)
 	return 0;
 }
 
-static struct hc_slot *
-hc_take(bool wait)
-{
-	struct hc_slot *s = NULL;
-	uint64_t t0 = ufshc_power_busy();
-
-	lck_mtx_lock(&hc_lock);
-	hc_lock_ticks += mach_absolute_time() - t0;
-	while (os_atomic_load(&hc_free, acquire) == 0 && wait && !hc_dead && hc_in) {
-		uint64_t w0 = mach_absolute_time();
-
-		hc_slot_waits++;
-		msleep(&hc_free, &hc_lock, PRIBIO, "ufshc", NULL);
-		hc_slot_wait_ticks += mach_absolute_time() - w0;
-	}
-	uint32_t cur = os_atomic_load(&hc_free, acquire);
-	if (cur != 0 && hc_in && !hc_dead) {
-		uint32_t i = (uint32_t)__builtin_ctz(cur);
-
-		os_atomic_andnot(&hc_free, (1u << i), relaxed);
-		s = &hc_slots[i];
-		s->done = false;
-		s->is_async = false;
-		s->bp = NULL;
-		uint32_t f = os_atomic_inc_orig(&hc_in_flight, relaxed) + 1;
-		if (f > hc_most_in_flight) {
-			hc_most_in_flight = f;
-		}
-		hc_flight_hist[f <= 1 ? 0 : f <= 2 ? 1 : f <= 4 ? 2 : f <= 8 ? 3 : f <= 16 ? 4 : 5]++;
-	}
-	lck_mtx_unlock(&hc_lock);
-	return s;
-}
-
-static void
-hc_give(struct hc_slot *s)
-{
-	uint32_t slot = (uint32_t)(s - hc_slots);
-	os_atomic_or(&hc_free, (1u << slot), release);
-	os_atomic_dec(&hc_in_flight, relaxed);
-	wakeup(&hc_free);
-}
-
-int
-ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
+static int
+hc_read_blocks(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len, bool link_probe)
 {
 	struct {
 		struct hc_slot *slot;
@@ -773,7 +749,7 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 			FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)blocks * BLOCK);
 			e = hc_place(s, &c, (uint32_t)blocks * BLOCK);
 			if (e == 0) {
-				e = hc_ring(s);
+				e = hc_ring_for_link_state(s, link_probe);
 			}
 			if (e == 0 && hc_hang_after != 0 && hc_requests >= hc_hang_after &&
 			    os_atomic_cmpxchg(&hc_hanging, 0, 1, relaxed)) {
@@ -823,6 +799,12 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 		}
 	}
 	return error;
+}
+
+int
+ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
+{
+	return hc_read_blocks(lun, offset, dst, len, false);
 }
 
 int

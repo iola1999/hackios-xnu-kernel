@@ -112,6 +112,7 @@ static bool ml_cpu_idle_time(int cpu, uint64_t *idle) { *idle = idle_ns[cpu]; re
 /* annibale_threads.c's freeze watchdog runs from this thread's tick; it has no part in the governor. */
 static uint64_t annibale_touch_last(void) { return 0; }
 static void annibale_freeze_check(uint64_t touched) { (void)touched; }
+static void AnnibaleGPUIdleSpeed(void) {}
 static bool PE_parse_boot_argn(const char *name, void *value, int size)
 {
     (void)size;

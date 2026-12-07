@@ -299,13 +299,15 @@ lc_after_return(int ran_other_core, const uint64_t *cpu_mpidr, int cpu_count, ui
 		}
 	}
 	kernel_resources_held = !cores_off || reason == LOADER_RETURN_DEVICE_HELD;
+	if (!kernel_resources_held && !hc_take_back("the kernel came back")) {
+		kernel_resources_held = 1;
+	}
 	if (!kernel_resources_held && held_irq_masked) {
 		__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" (held_group1));
 		__asm__ volatile ("msr daif, %0" : : "r" (held_daif));
 		held_irq_masked = 0;
 	}
 	if (!kernel_resources_held) {
-		hc_take_back("the kernel came back");   /* before anything here touches the storage */
 		if (hc_known) {
 			flush_dcache((uint64_t)(uintptr_t)&block_shared.kernel_native,
 			    (uint64_t)(uintptr_t)&block_shared.kernel_native + sizeof(block_shared.kernel_native));
@@ -486,6 +488,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
 	front_cam_rotation_isp = 0;     /* K90's measured mounting angle; frontcamrot= overrides */
+	hc_requested = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
 			kernel_mpidr = PLAT->core_mpidr[c[8] - '0'];
@@ -538,8 +541,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		low_dma = at;
 		print("low DMA memory %x size %x\n", low_dma, LOW_DMA_SIZE);
 	}
-	if (ufs_requested >= 2) {
-		hc_init();              /* (ufs_native=: UEFI's transfer list kept, before anything reads) */
+	if (ufs_requested >= 2 && !hc_init()) {
+		kernel_resources_held = 1;
+		print("ufs: UEFI transfer list unconfirmed; reset before starting another payload\n");
+		set_result("returned-held", 0, 0);
+		compose_logs(NULL, 0);
+		return 1;
 	}
 	if (ufs_requested == 1) {
 		ufs_survey();
@@ -1051,7 +1058,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 					/* started and unproven: the controller and the memory may answer to the kernel */
 					print("ufs: left as the kernel left it (memory and devices held)\n");
 				} else {
-					hc_take_back("the kernel did not start");
+					kernel_resources_held = !hc_take_back("the kernel did not start");
 				}
 			}
 			if (status == OTHER_CPU_HUNG) {
@@ -1129,4 +1136,3 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	write_logs(klog, klog_len);
 	return 1;
 }
-

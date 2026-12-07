@@ -289,7 +289,6 @@ static void modem_log_crash_reason(void) {{ crash_reason_logs++; }}
 static struct {{ bool queried; }} qmi_slots[SLOT_COUNT];
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
 static uint16_t dms_pending_txn;
-static bool uim_requeried_online;
 static uint8_t dms_retry_count;
 static uint32_t dms_retry_at_tick, wds_pkt_handle, modem_wds_manual_arg, modem_no_wds_arg, modem_bb_arg;
 static bool wds_data_wanted;
@@ -312,7 +311,7 @@ static struct {{
     uint32_t ipv4_addr, ipv4_gw, ipv4_dns1, ipv4_dns2;
     char rat[16], operator_name[32];
 }} modem_status;
-static struct {{ uint8_t uim_card, uim_err; }} modem_loc_diag;
+static struct {{ uint8_t dms_mode, uim_card, uim_err; }} modem_loc_diag;
 static unsigned sysctl_syncs;
 static void modem_sync_sysctls(void) {{ assert(modem_lock == 1); sysctl_syncs++; }}
 static struct {{ bool open; uint32_t part_idx, rd_ops, wr_ops; }} rmtfs_callers[RMTFS_MAX_CALLERS];
@@ -339,7 +338,7 @@ static void modem_sleep_ms(uint32_t ms) {{ ev("sleep %u", ms); }}
 static struct bbq_bridge bridge;
 static bool mpss_nas_advertised, mpss_transport_attached;
 
-static int find_nas(void *context, uint32_t service, uint32_t *node, uint32_t *port) {{
+static uint64_t find_nas(void *context, uint32_t service, uint32_t *node, uint32_t *port) {{
     (void)context;
     if (service != 3u || !mpss_nas_advertised) return 0;
     *node = QRTR_NODE_MPSS;

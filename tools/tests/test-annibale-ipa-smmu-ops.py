@@ -116,10 +116,10 @@ static void test_map_under_lock_skip_retained(void)
     annibale_ipa_smmu_register();
     assert(ipa_data_smmu_map() == 0);
     assert(lock_count == 1 && max_depth == 1 && !owns_lock);   /* one critical section, released */
-    assert(regs[IPA_SMMU_CBAR(3) / 4] == IPA_SMMU_CBAR_S1_BYPASS);   /* highest free non-retained */
+    assert(regs[IPA_SMMU_CBAR(0x1000, 3) / 4] == IPA_SMMU_CBAR_S1_BYPASS);   /* highest free non-retained */
     assert(regs[IPA_SMMU_SMR(0) / 4] == (IPA_SMMU_SMR_VALID | IPA_SMMU_AP_SID));
     assert(regs[IPA_SMMU_S2CR(0) / 4] == 3);
-    assert(regs[IPA_SMMU_CBAR(5) / 4] == 0 && regs[IPA_SMMU_CBAR(4) / 4] == 0);   /* retained untouched */
+    assert(regs[IPA_SMMU_CBAR(0x1000, 5) / 4] == 0 && regs[IPA_SMMU_CBAR(0x1000, 4) / 4] == 0);
 }
 
 /* NEGATIVE CONTROL: ml_io_map failure leaves ops NULL, map op gates EIO. */
@@ -146,17 +146,18 @@ static void test_preflight_gate_holds(void)
     struct ipa_bringup b; memset(&b, 0, sizeof(b));
     assert(ipa_bringup_preflight(&b, &p) == EIO);
     assert(b.stop == IPA_STOP_SMMU_SID);
-    assert(regs[IPA_SMMU_SMR(0) / 4] == 0 && regs[IPA_SMMU_CBAR(3) / 4] == 0);
+    assert(regs[IPA_SMMU_SMR(0) / 4] == 0 && regs[IPA_SMMU_CBAR(0x1000, 3) / 4] == 0);
     assert(lock_count == 0);   /* the map op never ran */
 }
 
-static unsigned icc_calls, smmu_calls, pas_calls, gsi_calls, dpm_calls;
+static unsigned icc_calls, smmu_calls, pas_calls, gsi_calls, dpm_calls, ep_calls;
 static int mock_icc(void) { icc_calls++; return 0; }
 static int mock_smmu(void) { smmu_calls++; return 0; }
 static int mock_pas(void) { pas_calls++; return 0; }
 static int mock_gsi(void) { gsi_calls++; return 0; }
 static int mock_dpm(void) { dpm_calls++; return 0; }
-static const struct ipa_bringup_ops mock_ops = { mock_icc, mock_smmu, mock_pas, mock_gsi, mock_dpm };
+static int mock_ep(void) { ep_calls++; return 0; }
+static const struct ipa_bringup_ops mock_ops = { mock_icc, mock_smmu, mock_pas, mock_gsi, mock_dpm, mock_ep };
 
 /* Full sequencer from IDLE: ops registered, yet preflight fails and no stage op runs. */
 static void test_bringup_stops_before_smmu(void)
@@ -165,10 +166,10 @@ static void test_bringup_stops_before_smmu(void)
     annibale_ipa_smmu_register();
     struct ipa_bringup_preflight p; ipa_data_preflight(&p);
     struct ipa_bringup b; memset(&b, 0, sizeof(b));
-    icc_calls = smmu_calls = pas_calls = gsi_calls = dpm_calls = 0;
+    icc_calls = smmu_calls = pas_calls = gsi_calls = dpm_calls = ep_calls = 0;
     assert(ipa_bringup_step(&b, &mock_ops, &p) == EIO);
     assert(b.stage == IPA_BRINGUP_FAILED && b.stop == IPA_STOP_SMMU_SID);
-    assert(icc_calls == 0 && smmu_calls == 0 && pas_calls == 0 && gsi_calls == 0 && dpm_calls == 0);
+    assert(icc_calls == 0 && smmu_calls == 0 && pas_calls == 0 && gsi_calls == 0 && dpm_calls == 0 && ep_calls == 0);
     assert(lock_count == 0);
 }
 

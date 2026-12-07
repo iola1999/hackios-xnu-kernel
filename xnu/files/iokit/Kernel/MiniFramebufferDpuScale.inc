@@ -428,7 +428,7 @@ flip_dpu_scale_draw(uint8_t * dst_buf, const uint8_t * pixels, uint32_t surf_w, 
 }
 
 static bool
-flip_dpu_scale_quiesce(bool poweroff)
+flip_dpu_scale_restore(bool poweroff)
 {
 	if (!dpuScale.active) {
 		return false;
@@ -437,8 +437,6 @@ flip_dpu_scale_quiesce(bool poweroff)
 		flip_restore_boot_scale();
 		bzero(flip.va[0], flip.bytes);
 		bzero(flip.va[1], flip.bytes);
-		flip_point(0);
-		flip_taken(40000, false);
 		return true;
 	}
 	uint32_t panel_w = dpuScale.dst_w[0] + dpuScale.dst_w[1];
@@ -465,11 +463,5 @@ flip_dpu_scale_quiesce(bool poweroff)
 		}
 	}
 	flip_restore_boot_scale();
-	flip_point(0);
-	if (!flip_taken(40000, false)) {
-#ifndef FB_DPU_SCALE_HOST_TEST
-		IOLog("MiniIOMobileFramebuffer: boot framebuffer flush still pending at handoff\n");
-#endif
-	}
 	return true;
 }

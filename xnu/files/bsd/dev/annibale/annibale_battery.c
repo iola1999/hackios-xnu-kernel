@@ -16,6 +16,7 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
 #include <mach/mach_time.h>
+#include <os/atomic_private.h>
 #include <sys/annibale_audio.h>
 #include <sys/annibale_input.h>
 #include <sys/fcntl.h>
@@ -363,6 +364,7 @@ spmi_read_reg(struct spmi_peripheral *mod, uint8_t reg, uint8_t *val)
 }
 
 #include "annibale_battery_trace.inc"
+#include "annibale_battery_power.inc"
 
 /* Maps the SPMI arbiter's windows for the observer reads and finds the QBG and CHGR (the last channel of each). */
 static void
@@ -768,7 +770,8 @@ pmic_glink_poll_and_control(const struct charge_limits *limits)
 	 * VBUS last and the charger's state before it: sample() reads them right after this returns, and
 	 * adsp_pmic_glink_tx() takes the answers in
 	 */
-	for (unsigned i = battery_trace ? MCA_KEPT : MCA_POLLED; i-- > 0;) {
+	unsigned queries = os_atomic_load(&battery_power_capture, relaxed) ? MCA_IBUS + 1 : MCA_POLLED;
+	for (unsigned i = battery_trace ? MCA_KEPT : queries; i-- > 0;) {
 		pmic_glink_mca_send(BATTMGR_OP_BAT_INFO, mca_kept[i], 0);
 	}
 }
@@ -1051,6 +1054,9 @@ sample(void)
 	state.design_uah = values[6] * 1000;
 	state.cycles = values[7];
 	annibale_battery_report(&state);
+	if (os_atomic_load(&battery_power_capture, relaxed)) {
+		battery_power_sample(asked, values[0], &state);
+	}
 	battery_trace_sample(values, traced_ok ? traced : NULL, &state, vbus_now ? 2 : vbus_known, dctl, dsts);
 	int magnitude = state.temperature_hundredths < 0 ? -state.temperature_hundredths : state.temperature_hundredths;
 	printf("battery: BQ27Z561 SOC=%u%% V=%u mV I=%d mA T=%s%d.%02d C\n", values[0], values[1],

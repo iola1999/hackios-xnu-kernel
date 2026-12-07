@@ -33,6 +33,75 @@ static uint8_t card[] = {
 };
 static uint8_t physical[] = {2,4,0,0,0,0,0, 0x10,11,0,1, 2,0,0,0, 1,0,0,0, 1,0};
 
+static void test_subscription_card_change(void)
+{
+    uint32_t saved_pdc_port = pdc_port;
+    pdc_port = 0;
+    modem_nas_trace_arg = 0;
+    qmi_slots[SLOT_UIM].port = 43;
+    const unsigned notices[] = {0x32, 0x48, QMI_UIM_GET_CARD_STATUS};
+    const uint8_t success[] = {2, 4, 0, 0, 0, 0, 0};
+    for (unsigned i = 0; i < sizeof(notices) / sizeof(notices[0]); i++) {
+        memset(&nas_sub, 0, sizeof(nas_sub));
+        qmi_slots[SLOT_UIM].queried = true;
+        uim_events.card_txn = 0;
+        nas_trace.ready = i + 1;
+        sub_poll();
+        assert(nas_sub.pending);
+        const uint8_t *body = i == 1 ? physical : card;
+        size_t len = i == 1 ? sizeof(physical) : sizeof(card);
+        uint8_t flags = i == 2 ? QMI_RESPONSE : QMI_INDICATION;
+        uint16_t txn = flags == QMI_RESPONSE ? 16 : 0;
+        if (flags == QMI_INDICATION) {
+            body += sizeof(success);
+            len -= sizeof(success);
+        }
+        uim_events.card_txn = txn;
+        uim_rx(0, 44, flags, txn, notices[i], body, len, false);
+        assert(!nas_sub.done);
+        uim_rx(0, 43, flags, txn, notices[i], body, len, false);
+        assert(nas_sub.done && modem_status.sim_state == 2);
+        sub_reply(81, 1, NAS_BIND_SUBSCRIPTION, success, sizeof(success));
+        assert(nas_sub.message == NAS_BIND_SUBSCRIPTION);
+        unsigned sent = sub_sends, closed = closes;
+        sub_poll();
+        assert(sub_sends == sent && closes == closed + 1);
+        sub_poll();
+        assert(sub_sends == sent);
+    }
+    pdc_port = saved_pdc_port;
+}
+
+static void test_subscription_nas_port_reuse(void)
+{
+    uint32_t saved_pdc_port = pdc_port;
+    pdc_port = 0;
+    memset(&nas_sub, 0, sizeof(nas_sub));
+    qmi_slots[SLOT_UIM].queried = true;
+    uim_events.card_txn = 0;
+    nas_trace.ready = 1;
+    sub_poll();
+    assert(nas_sub.pending && nas_sub.port == 81);
+    advertise(true, QRTR_NODE_MPSS, 81);
+    advertise(false, QRTR_NODE_MPSS, 82);
+    assert(!nas_sub.done);
+
+    /* Removal and re-advertisement may both precede the next worker iteration. */
+    advertise(false, QRTR_NODE_MPSS, 81);
+    advertise(true, QRTR_NODE_MPSS, 81);
+    const uint8_t success[] = {2, 4, 0, 0, 0, 0, 0};
+    sub_reply(81, 1, NAS_BIND_SUBSCRIPTION, success, sizeof(success));
+    assert(nas_sub.done && nas_sub.message == NAS_BIND_SUBSCRIPTION);
+    unsigned sent = sub_sends, closed = closes;
+    sub_poll();
+    assert(sub_sends == sent && closes == closed + 1);
+    lck_mtx_lock(&modem_lock);
+    modem_nas_trace_dms_lost();
+    lck_mtx_unlock(&modem_lock);
+    assert(!nas_trace.ready && !modem_observation.ready_interval);
+    pdc_port = saved_pdc_port;
+}
+
 static void test_uim_loc_status_lifecycle(void)
 {
     modem_nas_trace_arg = modem_pin_verify_arg = modem_wds_manual_arg = 0;
@@ -97,6 +166,45 @@ static struct annibale_modem_observation snapshot(void)
 }
 
 static void poll_services(void);
+
+static void test_uim_duplicate_announcement_reply(void)
+{
+    modem_nas_trace_arg = 1;
+    modem_pin_verify_arg = 0;
+    modem_no_wds_arg = modem_bb_arg = modem_uim_extended_arg = 0;
+    modem_wds_manual_arg = 1;
+    uim_server(false, 43);
+    uim_server(true, 43);
+    qmi_slots[SLOT_UIM].qrtr_port = &uim_sends;
+    wds_refresh = WDS_REFRESH_UIM;
+    poll_services();
+    static const uint8_t registered[] = {2,4,0,0,0,0,0};
+    uim_rx(0, 43, 2, last_uim_event_txn, 0x2e, registered, sizeof(registered), false);
+    uim_rx(0, 43, 2, nas_trace.slots_txn, 0x47, physical, sizeof(physical), false);
+    uint16_t status_txn = modem_uim_status_txn;
+    assert(status_txn && nas_trace.card_txn == status_txn);
+    unsigned expected_uim_sends = uim_sends;
+    uim_server(true, 43);
+    poll_services();
+    assert(uim_sends == expected_uim_sends && modem_uim_status_txn == status_txn &&
+        nas_trace.card_txn == status_txn && "duplicate announcement let the worker supersede a pending UIM read");
+    uim_rx(0, 43, 2, status_txn, 0x2f, card, sizeof(card), false);
+    assert(!modem_uim_status_txn && nas_trace.ready);
+    assert(wds_refresh == WDS_REFRESH_NAS);
+
+    modem_ssr_forget_clients();
+    assert(!modem_uim_status_txn && !nas_trace.card_txn && !qmi_slots[SLOT_UIM].queried);
+    uim_server(true, 43);
+    poll_services();
+    uint16_t recovery_txn = modem_uim_status_txn;
+    assert(recovery_txn != 0 && recovery_txn != status_txn && nas_trace.card_txn == recovery_txn);
+    uim_rx(0, 43, 2, status_txn, 0x2f, card, sizeof(card), false);
+    assert(modem_uim_status_txn == recovery_txn && !nas_trace.ready && wds_refresh == WDS_REFRESH_UIM);
+    uim_rx(0, 43, 2, nas_trace.slots_txn, 0x47, physical, sizeof(physical), false);
+    uim_rx(0, 43, 2, recovery_txn, 0x2f, card, sizeof(card), false);
+    assert(!modem_uim_status_txn && nas_trace.ready && wds_refresh == WDS_REFRESH_NAS);
+    puts("PASS: repeated UIM announcement preserves the pending read and SSR still rearms polling");
+}
 
 static void test_ready_notice_worker(void)
 {
@@ -562,4 +670,267 @@ static void test_mapping_dms_refresh(void)
     uim_rx(0, 71, 2, nas_trace.card_txn, 0x2f, card, sizeof(card), false);
     assert(snapshot().ready_interval != 0);
     puts("PASS: DMS Online reuses the pending mapping refresh without a duplicate card query");
+}
+
+static int enrollment_control(int *token, bool write)
+{
+    struct sysctl_req req = write ? (struct sysctl_req){.newptr = (user_addr_t)(uintptr_t)token, .newlen = sizeof(*token)} :
+        (struct sysctl_req){.oldptr = token, .oldlen = sizeof(*token)};
+    return modem_enroll_sysctl(NULL, NULL, 0, &req);
+}
+
+static void test_primary_gw_enrollment(const uint8_t *mapped, size_t map_len, uint8_t *card, size_t card_len)
+{
+    enum { USIM_STATE = 41, USIM_AID = 47, USIM_PIN1 = 49 };
+    const uint8_t online[] = {2,4,0,0,0,0,0, 1,1,0,0};
+    const uint8_t ok[] = {2,4,0,0,0,0,0};
+    const uint8_t reject[] = {2,4,0,1,0,48,0};
+    const unsigned pin_before = pin_sends, wds_before = wds_sends;
+    int token = 1;
+
+    assert(enrollment_control(&token, true) == ENOTSUP);
+    modem_enroll_arg = 1;
+    modem_bb_arg = 1;
+    assert(enrollment_control(&token, false) == ENOTSUP);
+    assert(enrollment_control(&token, true) == ENOTSUP);
+    modem_bb_arg = 0;
+    uint16_t map = send_uim(0x47);
+    uim_rx(0, 73, 2, map, 0x47, mapped, map_len, false);
+    dms_rx(0, 106, 2, dms_get_mode(), 0x2d, online, sizeof(online), 0);
+    card[USIM_PIN1] = 1;
+    uim_rx(0, 73, 2, send_uim(0x2f), 0x2f, card, card_len, false);
+    assert(enrollment_control(&token, false) == 0 && token == 0 && "a known PIN prompt prevents enrollment");
+
+    card[USIM_PIN1] = 0; /* DETECTED does not yet supply a PIN status. */
+    uim_rx(0, 73, 2, send_uim(0x2f), 0x2f, card, card_len, false);
+    assert(enrollment_control(&token, false) == 0 && token > 0);
+    effective_uid = 501;
+    assert(enrollment_control(&token, true) == EPERM);
+    assert(enrollment_control(&token, false) == EPERM);
+    effective_uid = 0;
+    assert(enrollment_control(&token, false) == 0 && token > 0);
+    ticks = modem_enroll.deadline;
+    assert(enrollment_control(&token, true) == EAGAIN && !modem_enroll.token);
+
+    for (unsigned trial = 0; trial < 10; trial++) {
+        /* Only the fixture resets the one-shot latch between boots. */
+        modem_enroll.phase = ENROLL_UNUSED;
+        uint16_t card_txn = send_uim(0x2f);
+        uim_rx(0, 73, 2, card_txn, 0x2f, card, card_len, false);
+        assert(enrollment_control(&token, false) == 0 && token > 0);
+        unsigned before = uim_sends;
+        int stale = token - 1;
+        assert(enrollment_control(&stale, true) == EAGAIN && uim_sends == before);
+
+        enroll_send_error = trial == 0 ? EIO : 0;
+        assert(enrollment_control(&token, true) == enroll_send_error && uim_sends == before + 1);
+        assert(enrollment_control(&token, true) == EALREADY && uim_sends == before + 1);
+        uint16_t txn = qmi_slots[SLOT_UIM].next_txn;
+        if (trial == 1) {
+            uim_rx(0, 73, 2, txn, 0x38, reject, sizeof(reject), false);
+        } else if (trial == 2) {
+            ticks = modem_enroll.deadline;
+            uim_rx(0, 73, 2, txn, 0x38, ok, sizeof(ok), false);
+        } else if (trial == 3) {
+            uim_server(true, 74);
+            uim_rx(0, 74, 2, txn, 0x38, ok, sizeof(ok), false);
+            uim_server(true, 73);
+            uim_rx(0, 73, 2, send_uim(0x47), 0x47, mapped, map_len, false);
+            dms_rx(0, 106, 2, dms_get_mode(), 0x2d, online, sizeof(online), 0);
+            ++before; /* The fixture asked for a new mapping after rebind. */
+        } else if (trial >= 4) {
+            uim_rx(0, 74, 2, txn, 0x38, ok, sizeof(ok), false);
+            uim_rx(0, 73, 4, txn, 0x38, ok, sizeof(ok), false);
+            uim_rx(0, 73, 2, txn + 1, 0x38, ok, sizeof(ok), false);
+            assert(uim_sends == before + 1 && modem_enroll.phase == ENROLL_REPLY);
+            uim_rx(0, 73, 2, txn, 0x38, ok, sizeof(ok), false);
+            assert(uim_sends == before + 2 && modem_enroll.phase == ENROLL_REREAD && !nas_trace.ready);
+
+            if (trial == 8) {
+                /* A late EVENT_REG recovery must not replace the confirming read. */
+                uim_events.refresh_attempts_left = UIM_EVENT_ATTEMPTS;
+                uim_events.refresh_slots_sent = true;
+                uint16_t confirming = modem_enroll.txn;
+                lck_mtx_lock(&modem_lock);
+                modem_uim_poll_status();
+                lck_mtx_unlock(&modem_lock);
+                assert(uim_sends == before + 2 && nas_trace.card_txn == confirming);
+                assert(uim_events.refresh_attempts_left == UIM_EVENT_ATTEMPTS);
+                uim_events.refresh_attempts_left = 0;
+
+                /* Losing NAS must not abandon an in-flight request to the unchanged UIM server. */
+                advertise(true, 0, 17);
+                advertise(false, 0, 17);
+                advertise(true, 0, 17);
+                assert(modem_enroll.phase == ENROLL_REREAD && nas_trace.card_txn == confirming);
+                assert(nas_trace.observation_card_reply && !snapshot().ready_interval);
+            }
+
+            /* The same app can be announced before Get Card Status replies. */
+            card[10] = 1;
+            card[11] = 0;
+            if (trial >= 8) {
+                uint64_t deadline = modem_enroll.deadline;
+                uim_rx(0, 73, 2, modem_enroll.txn, 0x2f, card, card_len, false);
+                assert(modem_enroll.phase == ENROLL_REREAD && !nas_trace.ready && !modem_enroll.txn);
+                if (trial == 9) {
+                    ticks = deadline;
+                    lck_mtx_lock(&modem_lock);
+                    modem_enroll_poll();
+                    lck_mtx_unlock(&modem_lock);
+                    assert(modem_enroll.phase == ENROLL_FINISHED && uim_sends == before + 2);
+                    card[10] = card[11] = 0xff;
+                    continue;
+                }
+                lck_mtx_lock(&modem_lock);
+                modem_enroll_poll();
+                lck_mtx_unlock(&modem_lock);
+                assert(uim_sends == before + 3 && modem_enroll.txn && modem_enroll.deadline == deadline);
+                ++before;
+            }
+            card[USIM_STATE] = 7;
+            card[USIM_PIN1] = 3;
+            if (trial >= 5) {
+                uim_rx(0, 73, 4, 0, 0x32, card + 7, card_len - 13, false);
+                assert(modem_enroll.phase == ENROLL_REREAD && !nas_trace.ready);
+            } else {
+                card[USIM_AID] = 0x44; /* Same app index, wrong AID. */
+            }
+            qmi_slots[SLOT_NAS].queried = true;
+            uim_rx(0, 73, 2, modem_enroll.txn, 0x2f, card, card_len, false);
+            assert(qmi_slots[SLOT_NAS].queried == (trial == 4));
+            assert((nas_trace.ready != 0) == (trial >= 5));
+            if (trial >= 5) {
+                assert(modem_enroll.phase == ENROLL_CONFIRMED && snapshot().ready_interval != 0);
+                uint16_t reread = send_uim(0x2f);
+                uim_rx(0, 73, 2, reread, 0x2f, card, card_len, false);
+                assert(snapshot().ready_interval != 0);
+                ++before;
+                if (trial == 5) {
+                    card[USIM_AID] = 0x44;
+                    reread = send_uim(0x2f);
+                    uim_rx(0, 73, 2, reread, 0x2f, card, card_len, false);
+                    ++before;
+                } else if (trial == 6 || trial == 8) {
+                    uim_rx(0, 73, 4, 0, 0x32, card + 7, card_len - 13, false);
+                } else {
+                    modem_qmi_server_cb((void *)(uintptr_t)SLOT_DMS, false, 2, 1, 0, 0, 106);
+                }
+                assert(snapshot().ready_interval == 0);
+                card[USIM_AID] = 0x22;
+                reread = send_uim(0x2f);
+                uim_rx(0, 73, 2, reread, 0x2f, card, card_len, false);
+                ++before;
+                assert(snapshot().ready_interval == 0 && modem_enroll.phase == ENROLL_FINISHED);
+                if (trial == 7) {
+                    modem_qmi_server_cb((void *)(uintptr_t)SLOT_DMS, true, 2, 1, 0, 0, 106);
+                    qmi_slots[SLOT_DMS].qrtr_port = &dms_sends;
+                    dms_rx(0, 106, 2, dms_get_mode(), 0x2d, online, sizeof(online), 0);
+                }
+            }
+            card[USIM_AID] = 0x22;
+            card[USIM_STATE] = 1;
+            card[USIM_PIN1] = 0;
+            card[10] = card[11] = 0xff;
+            ++before; /* One read, never a second activation. */
+        }
+        assert(modem_enroll.phase == ENROLL_FINISHED && uim_sends == before + 1);
+        assert(enrollment_control(&token, true) == EALREADY);
+    }
+    /* modem_enroll=2 submits the observed token from the worker, once per boot. */
+    modem_enroll_arg = 2;
+    modem_enroll.phase = ENROLL_UNUSED;
+    uim_rx(0, 73, 2, send_uim(0x2f), 0x2f, card, card_len, false);
+    assert(modem_enroll.token > 0);
+    unsigned auto_before = uim_sends;
+    lck_mtx_lock(&modem_lock);
+    modem_enroll_poll();
+    modem_enroll_poll();
+    lck_mtx_unlock(&modem_lock);
+    assert(uim_sends == auto_before + 1 && modem_enroll.phase == ENROLL_REPLY);
+    uim_rx(0, 73, 2, qmi_slots[SLOT_UIM].next_txn, 0x38, reject, sizeof(reject), false);
+    assert(modem_enroll.phase == ENROLL_FINISHED);
+    modem_enroll_arg = 1;
+    assert(pin_sends == pin_before && wds_sends == wds_before);
+    puts("PASS: primary GW enrollment checks authorization, one shot, matched READY and card changes");
+}
+
+static void test_primary_gw_preflight(void)
+{
+    const uint8_t online[] = {2,4,0,0,0,0,0, 1,1,0,0};
+    const uint8_t mapped[] = {
+        2,4,0,0,0,0,0, 0x10,21,0, 2,
+        2,0,0,0, 1,0,0,0, 1,0,
+        1,0,0,0, 1,0,0,0, 2,0,
+    };
+    uint8_t unbound[] = {
+        2,4,0,0,0,0,0,
+        0x10,66,0, 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff, 2,
+        1,0,0,0,0,3,
+        1,7,0,0,0,0,1,0x11, 0,3,0,0,0,0,0, /* SIM ahead of both USIMs. */
+        2,1,0,0,0,0,1,0x22, 0,0,0,0,0,0,0,
+        2,7,0,0,0,0,1,0x33, 0,3,0,0,0,0,0,
+        2,0,0,0,3,0,
+        0x15,3,0, 2,0,0,
+    };
+    modem_ssr_forget_clients();
+    modem_boot_arg = 3;
+    modem_nas_trace_arg = modem_no_wds_arg = 1;
+    modem_bb_arg = modem_wds_manual_arg = modem_uim_extended_arg = 0;
+    uim_server(true, 72);
+    qmi_slots[SLOT_UIM].qrtr_port = &uim_sends;
+    modem_qmi_server_cb((void *)(uintptr_t)SLOT_DMS, true, 2, 1, 0, 0, 106);
+    qmi_slots[SLOT_DMS].qrtr_port = &dms_sends;
+    uint16_t map = send_uim(0x47);
+    uint16_t before_online = send_uim(0x2f);
+    uim_rx(0, 72, 2, map, 0x47, mapped, sizeof(mapped), false);
+    dms_rx(0, 106, 2, dms_get_mode(), 0x2d, online, sizeof(online), 0);
+    uim_rx(0, 72, 2, before_online, 0x2f, unbound, sizeof(unbound), false);
+
+    uint16_t txn = send_uim(0x2f);
+    unsigned sent = uim_sends;
+    uim_rx(0, 72, 2, txn + 1, 0x2f, unbound, sizeof(unbound), false);
+    uim_rx(0, 73, 2, txn, 0x2f, unbound, sizeof(unbound), false);
+    uim_rx(0, 72, 2, txn, 0x2f, unbound, sizeof(unbound), false);
+    assert(uim_sends == sent);
+    printf("PREFLIGHT expected txn=%u\n", txn);
+
+    unbound[sizeof(unbound) - 2] = 1; /* Busy. */
+    uim_rx(0, 72, 2, send_uim(0x2f), 0x2f, unbound, sizeof(unbound), false);
+    unbound[sizeof(unbound) - 2] = 0;
+    unbound[14] = unbound[15] = 0; /* Secondary GW already owns an application. */
+    uim_rx(0, 72, 2, send_uim(0x2f), 0x2f, unbound, sizeof(unbound), false);
+    unbound[14] = unbound[15] = 0xff;
+    uim_rx(0, 72, 2, send_uim(0x2f), 0x2f, unbound, sizeof(unbound) - 6, false);
+    modem_no_wds_arg = 0;
+    uim_rx(0, 72, 2, send_uim(0x2f), 0x2f, unbound, sizeof(unbound), false);
+    modem_no_wds_arg = 1;
+    txn = send_uim(0x2f);
+    uim_server(true, 73);
+    uim_rx(0, 73, 2, txn, 0x2f, unbound, sizeof(unbound), false);
+    puts("PREFLIGHT end");
+
+    /* A valid but unbound USIM reply may arrive before the first or a refreshed slot map. */
+    dms_rx(0, 106, 2, dms_get_mode(), 0x2d, online, sizeof(online), 0);
+    for (unsigned pass = 0; pass < 2; pass++) {
+        qmi_slots[SLOT_UIM].queried = false;
+        poll_services();
+        map = nas_trace.slots_txn;
+        txn = nas_trace.card_txn;
+        assert(map && txn);
+        uim_rx(0, 73, 2, txn, 0x2f, unbound, sizeof(unbound), false);
+        assert(nas_trace.have_mapping == (pass != 0) && !nas_trace.card_txn);
+        uim_rx(0, 73, 2, map, 0x47, mapped, sizeof(mapped), false);
+        sent = uim_sends;
+        poll_services();
+        assert(uim_sends == sent + 1 && nas_trace.card_txn && nas_trace.card_txn != txn);
+        txn = nas_trace.card_txn;
+        uim_rx(0, 73, 2, txn, 0x2f, unbound, sizeof(unbound), false);
+        poll_services();
+        assert(uim_sends == sent + 1 && !nas_trace.ready && !modem_enroll.token);
+        printf("PREFLIGHT reordered txn=%u\n", txn);
+    }
+    puts("PREFLIGHT reorder end");
+
+    test_primary_gw_enrollment(mapped, sizeof(mapped), unbound, sizeof(unbound));
 }

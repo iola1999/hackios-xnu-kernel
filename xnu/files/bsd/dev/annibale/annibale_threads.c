@@ -61,6 +61,8 @@ uint64_t loader_live_inbox(const char **data, uint64_t *len);  /* the same */
 int psci_smp_report(char *buf, size_t size);                  /* osfmk/arm64/psci_smp.c */
 int psci_smp_prof_report(char *buf, size_t size);             /* the same */
 void gic_v3_prof_control(bool on, int only_pid);              /* osfmk/arm64/gic_v3_irq.c */
+int gic_v3_lpi_report(char *text, size_t size);               /* the same */
+kern_return_t gic_v3_its_queue_test(void);                    /* the same */
 
 /*
  * fill_procregioninfo* hands the vnode over as a bare address because it cannot hold a reference
@@ -551,6 +553,46 @@ annibale_cpus_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, cpus, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, annibale_cpus_sysctl, "A", "per processor: signal word, interrupt, IPI, timer and WFE counts");
+
+static int
+annibale_gic_lpi_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char text[2048];
+	int n = gic_v3_lpi_report(text, sizeof(text));
+
+	return n < 0 ? ENXIO : SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, gic_lpi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, annibale_gic_lpi_sysctl, "A", "GIC distributor and redistributor LPI capabilities");
+
+static int
+annibale_gic_its_sync_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int value;
+	if (req->newptr == USER_ADDR_NULL) {
+		return EACCES;
+	}
+	int error = SYSCTL_IN(req, &value, sizeof(value));
+	if (error != 0 || value != 1) {
+		return error != 0 ? error : EINVAL;
+	}
+	switch (gic_v3_its_queue_test()) {
+	case KERN_SUCCESS:
+		return 0;
+	case KERN_NOT_SUPPORTED:
+		return ENOTSUP;
+	case KERN_RESOURCE_SHORTAGE:
+		return EBUSY;
+	default:
+		return EIO;
+	}
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, gic_its_sync, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED,
+    NULL, 0, annibale_gic_its_sync_sysctl, "I", "Run a one-shot virtual ITS command queue test");
 
 /*
  * kern.annibale.prof_on: 1 clears the interrupt-sampled profile and starts it, 0 stops it; a pid

@@ -123,8 +123,8 @@ static void block_poll(void) { block_polls++; }
 static void log_of_hung_kernel(const struct kernel_live *l, uint64_t s) { (void)l; (void)s; hung_snaps++; }
 /* ---- stubs for LC-RETURN ---- */
 static const char *takebacks[8];
-static int takebacks_n;
-static void hc_take_back(const char *when) { if (takebacks_n < 8) { takebacks[takebacks_n++] = when; } seq('T'); }
+static int takebacks_n, takeback_failed;
+static int hc_take_back(const char *when) { if (takebacks_n < 8) { takebacks[takebacks_n++] = when; } seq('T'); return !takeback_failed; }
 static struct { struct { uint64_t switched_in, switched_out; } kernel_native; } block_shared;
 static uint64_t held_daif, held_group1;
 static int held_irq_masked;
@@ -422,6 +422,12 @@ static void sc_return(void)
 	lc_after_return(1, cpus, 3, 0);
 	CK(kernel_resources_held == 0, "ret_other_off_releases");
 	CK(takebacks_n == 1 && takebacks[0] && !strcmp(takebacks[0], "the kernel came back"), "ret_other_off_takeback");
+	ret_reset(all_off);
+	takeback_failed = 1;
+	lc_after_return(1, cpus, 3, 0);
+	CK(kernel_resources_held == 1 && takebacks_n == 1, "ret_failed_ufs_takeback_holds");
+	CK(lc_cmd_denied(kernel_resources_held, 0, 0, "download:1f000"), "ret_failed_ufs_takeback_download_denied");
+	takeback_failed = 0;
 	for (unsigned b = 0; b < 4; b++) {
 		int64_t st[8] = { 1, 1, 1, 1, 1, 1, 1, 1 };
 		st[2] = bads[b];

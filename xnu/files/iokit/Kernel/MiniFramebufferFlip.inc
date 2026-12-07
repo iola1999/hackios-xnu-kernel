@@ -28,6 +28,9 @@ extern "C" void loader_set_scanout_mode(uint64_t pa, uint32_t width, uint32_t he
 static void dpu_scale_report_scanout(uint64_t pa);
 
 static TUNABLE(uint32_t, gFlip, "fb_flip", 0);
+/* fb_idle_probe=1 exposes readback, 2 permits manual pauses, and 3 follows screen power requests. */
+static TUNABLE(uint32_t, gFBIdleProbe, "fb_idle_probe", 0);
+static uint32_t gFBIdleProbeIntf;
 
 #define FLIP_MDSS_PHYS          0x0ae00000UL
 #define FLIP_MDSS_SIZE          0x94000UL
@@ -42,7 +45,16 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 0);
 #define FLIP_CTL_FLUSH_CTL      (1u << 17)
 #define FLIP_LM(n)              (FLIP_MDP + 0x44000u + 0x1000u * (n))
 #define FLIP_INTF(n)            (FLIP_MDP + 0x34000u + 0x1000u * (n))
+#define FLIP_INTF_MDP_FRAMES    0xa4
 #define FLIP_INTF_FRAME_COUNT   0xac
+#define FLIP_INTF_TEAR_COUNT    0x298
+#define FLIP_INTF_TEAR_VSYNC    0x288
+#define FLIP_INTF_AUTOREFRESH   0x2b4
+#define FLIP_AUTOREFRESH_ENABLE (1u << 31)
+#define FLIP_EXTERNAL_TE        (1u << 20)
+#define FLIP_DISP_AHB_CBCR      0x80b0
+#define FLIP_DISP_MDP_CBCR      0x8010
+#define FLIP_DISP_GDSCR         0x9000
 #define FLIP_SSPP_SRC_SIZE      0x00
 #define FLIP_SSPP_SRC_XY        0x08
 #define FLIP_SSPP_OUT_SIZE      0x0c
@@ -67,6 +79,7 @@ static const struct {
 
 static struct {
 	vm_offset_t     mdss;
+	vm_offset_t     dispcc;
 	uint32_t        ctl, pipes, flush, intf;
 	uint32_t        offset[FLIP_PIPES];     /* where each pipe reads, from the start of a buffer */
 	uint64_t        pa[2];                  /* A, the boot framebuffer, and B */
@@ -85,6 +98,9 @@ static struct {
 	uint64_t        watch_kicked;             /* when the flip was first pointed again for it */
 	uint64_t        watch_last;               /* when it was last pointed again */
 	bool            watch_dumped, watch_ceased;
+	uint32_t        probe_auto, probe_te;
+	thread_call_t   probe_timer;
+	uint64_t        probe_deadline;
 } flip;
 
 static inline uint32_t
@@ -130,8 +146,8 @@ flip_clocks(void)
 		const char *    name;
 		bool            needed;
 	} branches[] = {
-		{ 0x80b0, "disp_cc_mdss_ahb_clk", true }, { 0xc004, "disp_cc_mdss_non_gdsc_ahb_clk", false },
-		{ 0xa028, "disp_cc_mdss_ahb1_clk", false }, { 0x8010, "disp_cc_mdss_mdp_clk", true },
+		{ FLIP_DISP_AHB_CBCR, "disp_cc_mdss_ahb_clk", true }, { 0xc004, "disp_cc_mdss_non_gdsc_ahb_clk", false },
+		{ 0xa028, "disp_cc_mdss_ahb1_clk", false }, { FLIP_DISP_MDP_CBCR, "disp_cc_mdss_mdp_clk", true },
 		{ 0x8030, "disp_cc_mdss_vsync_clk", false },
 	};
 	vm_offset_t gcc = ml_io_map(0x127000UL, 0x1000), dispcc;
@@ -144,7 +160,7 @@ flip_clocks(void)
 	if (dispcc == 0) {
 		return false;
 	}
-	gdsc = *(volatile uint32_t *) (dispcc + 0x9000);
+	gdsc = *(volatile uint32_t *) (dispcc + FLIP_DISP_GDSCR);
 	IOLog("MiniIOMobileFramebuffer: flip: mdss_gdsc %08x (%s)\n", gdsc, (gdsc >> 31) ? "on" : "off");
 	if (!(gdsc >> 31)) {
 		return false;
@@ -154,6 +170,7 @@ flip_clocks(void)
 			return false;
 		}
 	}
+	flip.dispcc = dispcc;
 	return true;
 }
 
@@ -168,17 +185,17 @@ flip_look_intfs(void)
 	uint32_t frames[3], reads[3];
 
 	for (unsigned n = 1; n <= 2; n++) {
-		frames[n] = flip_rd(FLIP_INTF(n) + 0xac);
-		reads[n] = flip_rd(FLIP_INTF(n) + 0x298);
+		frames[n] = flip_rd(FLIP_INTF(n) + FLIP_INTF_FRAME_COUNT);
+		reads[n] = flip_rd(FLIP_INTF(n) + FLIP_INTF_TEAR_COUNT);
 	}
 	IOSleep(200);
 	for (unsigned n = 1; n <= 2; n++) {
-		uint32_t i = FLIP_INTF(n), r = flip_rd(i + 0x298);
+		uint32_t i = FLIP_INTF(n), r = flip_rd(i + FLIP_INTF_TEAR_COUNT);
 
 		IOLog("MiniIOMobileFramebuffer: flip: intf%u: status %08x engine %08x config %08x tear check %08x autorefresh "
 		    "%08x write line %u; frames %u -> %u, read pointer frame %u line %u -> frame %u line %u in 200 ms\n", n,
-		    flip_rd(i + 0x26c), flip_rd(i + 0x0), flip_rd(i + 0x4), flip_rd(i + 0x284), flip_rd(i + 0x2b4),
-		    flip_rd(i + 0x2b0), frames[n], flip_rd(i + 0xac), reads[n] >> 16, reads[n] & 0xffff, r >> 16, r & 0xffff);
+		    flip_rd(i + 0x26c), flip_rd(i + 0x0), flip_rd(i + 0x4), flip_rd(i + 0x284), flip_rd(i + FLIP_INTF_AUTOREFRESH),
+		    flip_rd(i + 0x2b0), frames[n], flip_rd(i + FLIP_INTF_FRAME_COUNT), reads[n] >> 16, reads[n] & 0xffff, r >> 16, r & 0xffff);
 	}
 }
 
@@ -288,7 +305,7 @@ flip_latch(uint32_t *swap, uint64_t *at, uint32_t *frame)
 
 /* The pipes onto buffer WHICH, taken at the next refresh. */
 static void
-flip_point(int which)
+flip_program(int which)
 {
 	__builtin_arm_dsb(0xf);         /* (the frame's writes out of the write buffers before the display reads them) */
 	for (unsigned p = 0; p < FLIP_PIPES; p++) {
@@ -300,9 +317,18 @@ flip_point(int which)
 	if (flip.needStart) {
 		flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
 	}
+}
+
+static void
+flip_point(int which)
+{
+	flip_program(which);
 	flip.shown = which;
 	dpu_scale_report_scanout(flip.pa[which]);
 }
+
+static bool flip_resume_probe_locked(const char * reason, bool retry_brightness);
+static bool flip_resume_probe(const char * reason);
 
 #include "MiniFramebufferDim.inc"
 #include "MiniFramebufferDCS.inc"
@@ -371,6 +397,9 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 		return;
 	}
 	flip.intf = (flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_INTF_ACTIVE) & (1u << 2)) != 0 ? 2 : 1;
+	if (gFBIdleProbe != 0) {
+		__atomic_store_n(&gFBIdleProbeIntf, flip.intf, __ATOMIC_RELEASE);
+	}
 	for (uint64_t at = fb + ((bytes + 0xfffffULL) & ~0xfffffULL); at < b + slot_bytes; at += 0x100000) {
 		if (pmap_valid_address(at)) {
 			IOLog("MiniIOMobileFramebuffer: flip: %#llx is the kernel's memory: no second buffer\n", at);
@@ -419,6 +448,9 @@ flip_target(uint8_t * base)
 {
 	if (!flip.ready) {
 		return base;
+	}
+	if (!flip_resume_probe("swap")) {
+		return NULL;
 	}
 	if (flip.pending && !flip_taken(40000, true)) {
 		flip.late++;
@@ -477,53 +509,241 @@ flip_present(uint32_t swap)
 	}
 }
 
+static bool
+flip_restore_autorefresh(void)
+{
+	uint32_t saved = __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE);
+	if (saved == 0) {
+		return true;
+	}
+	uint32_t base = FLIP_INTF(flip.intf);
+	flip_wr(base + FLIP_INTF_TEAR_VSYNC, flip.probe_te);
+	flip_wr(base + FLIP_INTF_AUTOREFRESH, saved);
+	if (flip_rd(base + FLIP_INTF_TEAR_VSYNC) != flip.probe_te ||
+	    flip_rd(base + FLIP_INTF_AUTOREFRESH) != saved) {
+		return false;
+	}
+	__atomic_store_n(&flip.probe_auto, 0, __ATOMIC_RELEASE);
+	return true;
+}
+
+/* The timed probe restores before any client can submit a frame or DCS packet. */
+static bool
+flip_resume_probe_locked(const char * reason, bool retry_brightness)
+{
+	if (__atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) == 0) {
+		return true;
+	}
+	bool restored = flip_restore_autorefresh();
+	if (restored) {
+		flip.probe_deadline = 0;
+		uint32_t want = MiniIOMobileFramebufferDCSWanted();
+		if (retry_brightness && want != 0 && want != dcs.sent) {
+			thread_call_enter(dcs.call);
+		}
+	}
+	uint32_t base = FLIP_INTF(flip.intf);
+	annibale_tl("fb power: resume=%s cfg=%08x frame=%u at=%llu us\n", reason,
+	    flip_rd(base + FLIP_INTF_AUTOREFRESH), flip_rd(base + FLIP_INTF_FRAME_COUNT), micros(mach_absolute_time()));
+	return restored;
+}
+
+static bool
+flip_resume_probe(const char * reason)
+{
+	if (__atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) == 0) {
+		return true;
+	}
+	IOLockLock(dcs.lock);
+	bool restored = flip_resume_probe_locked(reason, true);
+	IOLockUnlock(dcs.lock);
+	return restored;
+}
+
+static void
+flip_probe_timeout(thread_call_param_t, thread_call_param_t)
+{
+	IOLockLock(dcs.lock);
+	if (flip.probe_deadline > mach_absolute_time()) {
+		thread_call_enter_delayed(flip.probe_timer, flip.probe_deadline);
+	} else {
+		flip_resume_probe_locked("timeout", true);
+	}
+	IOLockUnlock(dcs.lock);
+}
+
+struct flip_refresh_sample {
+	uint32_t frames, mdp_frames, busy;
+};
+
+static struct flip_refresh_sample
+flip_sample_refresh(uint32_t base)
+{
+	uint32_t frames = flip_rd(base + FLIP_INTF_FRAME_COUNT);
+	uint32_t mdp_frames = flip_rd(base + FLIP_INTF_MDP_FRAMES);
+	uint32_t busy = 0;
+	for (unsigned i = 0; i < 50; i++) {
+		IOSleep(2);
+		busy += (dcs_rd(DSI_STATUS) & DSI_STATUS_MDP_BUSY) != 0;
+	}
+	return {flip_rd(base + FLIP_INTF_FRAME_COUNT) - frames,
+	        flip_rd(base + FLIP_INTF_MDP_FRAMES) - mdp_frames, busy};
+}
+
+/* The caller holds the presenter and DCS locks. Only the inherited INTF1 command path is tested. */
+static int
+flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
+{
+	if (__atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0) {
+		return EBUSY;
+	}
+	if (!flip.ready || flip.intf != 1 || flip.needStart || dim.ready || dpuScale.active ||
+	    dcs.state != DCS_READY) {
+		return ENOTSUP;
+	}
+	uint32_t gdsc = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_GDSCR);
+	uint32_t ahb = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_AHB_CBCR);
+	uint32_t mdp = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_MDP_CBCR);
+	if ((gdsc >> 31) == 0 || ((ahb | mdp) >> 31) != 0 || flip_rd(FLIP_MDP) != 0xc0000000u) {
+		return ENOTSUP;
+	}
+	uint32_t base = FLIP_INTF(flip.intf);
+	uint32_t refresh = flip_rd(base + FLIP_INTF_AUTOREFRESH);
+	if (!(refresh & FLIP_AUTOREFRESH_ENABLE) || flip_rd(base) != 0) {
+		return ENOTSUP;
+	}
+	bool timed = pause_seconds != 0;
+	if (timed || until_wake) {
+		if (flip.pending || dcs.sent != DCS_PANEL_MIN || MiniIOMobileFramebufferDCSWanted() > DCS_PANEL_MIN ||
+		    (flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) != 0 ||
+		    (dcs_rd(DSI_STATUS) & DSI_STATUS_DMA_BUSY) != 0) {
+			return EBUSY;
+		}
+		if (timed && flip.probe_timer == NULL) {
+			flip.probe_timer = thread_call_allocate(flip_probe_timeout, NULL);
+			if (flip.probe_timer == NULL) {
+				return ENOMEM;
+			}
+		}
+	} else if (!flip_taken(40000, true)) {
+		return EBUSY;
+	}
+	struct flip_refresh_sample before = (timed || until_wake) ? flip_refresh_sample{} : flip_sample_refresh(base);
+	flip.probe_te = flip_rd(base + FLIP_INTF_TEAR_VSYNC);
+	__atomic_store_n(&flip.probe_auto, refresh, __ATOMIC_RELEASE);
+	/* MiCode's SM8750 command encoder disconnects external TE while disabling auto-refresh. */
+	flip_wr(base + FLIP_INTF_TEAR_VSYNC, flip.probe_te & ~FLIP_EXTERNAL_TE);
+	flip_wr(base + FLIP_INTF_AUTOREFRESH, refresh & ~FLIP_AUTOREFRESH_ENABLE);
+	flip_wr(base + FLIP_INTF_TEAR_VSYNC, flip.probe_te);
+	uint32_t paused = flip_rd(base + FLIP_INTF_AUTOREFRESH);
+	if (timed || until_wake) {
+		if (paused != (refresh & ~FLIP_AUTOREFRESH_ENABLE)) {
+			flip_restore_autorefresh();
+			return EIO;
+		}
+		if (timed) {
+			clock_interval_to_deadline(pause_seconds, NSEC_PER_SEC, &flip.probe_deadline);
+			thread_call_enter_delayed(flip.probe_timer, flip.probe_deadline);
+		}
+		annibale_tl("fb power: pause cfg=%08x frame=%u at=%llu us\n", paused,
+		    flip_rd(base + FLIP_INTF_FRAME_COUNT), micros(mach_absolute_time()));
+		return 0;
+	}
+	IOSleep(25);
+	struct flip_refresh_sample during = flip_sample_refresh(base);
+	flip_restore_autorefresh();
+	uint32_t restored = flip_rd(base + FLIP_INTF_AUTOREFRESH);
+	uint32_t restored_te = flip_rd(base + FLIP_INTF_TEAR_VSYNC);
+	struct flip_refresh_sample after = flip_sample_refresh(base);
+	IOLog("MiniIOMobileFramebuffer: autorefresh probe: cfg %08x/%08x/%08x te %08x/%08x "
+	    "frames %u/%u/%u mdp %u/%u/%u dsi_busy %u/%u/%u of 50\n", refresh, paused, restored,
+	    flip.probe_te, restored_te, before.frames, during.frames, after.frames,
+	    before.mdp_frames, during.mdp_frames, after.mdp_frames, before.busy, during.busy, after.busy);
+	if (paused != (refresh & ~FLIP_AUTOREFRESH_ENABLE) || restored != refresh || restored_te != flip.probe_te ||
+	    before.frames == 0 || after.frames == 0) {
+		return EIO;
+	}
+	return 0;
+}
+
 /*
  * Before the kernel gives the machine back to the loader (loader_return): the picture on screen into
  * the boot framebuffer and the pipes onto it, and the mixers' blending as the loader had it (fb_dim),
  * for the loader's screen and screenshots and for the next kernel. Other processors are stopped by
  * then; nothing here sleeps.
  */
-extern "C" void
+extern "C" bool
 MiniIOMobileFramebufferQuiesce(void)
 {
-	dim_quiesce();
+	if (dcs.dsi != 0 && dcs.state != DCS_OFF &&
+	    ((dcs_rd(DSI_STATUS) & DSI_STATUS_DMA_BUSY) != 0 || dcs_rd(DSI_TPG_CTRL) != 0)) {
+		annibale_tl("fb return: DCS command path still in use\n");
+		return false;
+	}
+	uint32_t paused = __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE);
+	uint32_t frame_reg = FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT;
+	uint32_t frame = paused != 0 ? flip_rd(frame_reg) : 0;
+	flip_resume_probe_locked("loader", false);
+	if (!flip_restore_autorefresh() || !dim_quiesce()) {
+		annibale_tl("fb return: refresh or mixer restore unconfirmed\n");
+		return false;
+	}
 	if (!flip.ready) {
 		loader_set_scanout_pa(0);
-		return;
+		return true;
 	}
-	bool accepted = !flip.pending || flip_taken(40000, false);
-	if (flip_dpu_scale_quiesce(false)) {
-		loader_set_scanout_pa(0);
-		flip.ready = false;
-		return;
+	if (!flip_taken(40000, false)) {
+		annibale_tl("fb return: previous flush still pending\n");
+		return false;
 	}
-	if (flip.shown == 1 && accepted) {
+	bool scaled = flip_dpu_scale_restore(false);
+	if (!scaled && flip.shown == 1) {
 		memcpy(flip.va[0], flip.va[1], flip.bytes);
 	}
-	if (flip.shown == 1 || !accepted) {
-		/* Request A even if the previous flush timed out. Both buffers are
-		 * reserved across handoff, and A may still be scanned in that case. */
-		flip_point(0);
+	if (scaled || flip.shown == 1) {
+		flip_program(0);
 		if (!flip_taken(40000, false)) {
-			IOLog("MiniIOMobileFramebuffer: boot framebuffer flush still pending at handoff\n");
+			annibale_tl("fb return: boot framebuffer flush still pending\n");
+			return false;
 		}
 	}
+	for (unsigned p = 0; p < FLIP_PIPES; p++) {
+		if ((flip.pipes & (1u << p)) &&
+		    flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR) != (uint32_t)(flip.pa[0] + flip.offset[p])) {
+			annibale_tl("fb return: boot framebuffer address did not latch\n");
+			return false;
+		}
+	}
+	if (paused != 0) {
+		for (unsigned i = 0; i < 400 && flip_rd(frame_reg) == frame; i++) {
+			delay(50);
+		}
+		if (flip_rd(frame_reg) == frame) {
+			annibale_tl("fb return: frame counter did not advance after refresh restore\n");
+			return false;
+		}
+		annibale_tl("fb return: boot framebuffer and refresh verified\n");
+	}
 	loader_set_scanout_pa(0);
+	flip.shown = 0;
 	flip.ready = false;
+	return true;
 }
 
 extern "C" void
 MiniIOMobileFramebufferPowerOff(void)
 {
+	flip_resume_probe_locked("poweroff", false);
+	flip_restore_autorefresh();
 	dim_poweroff();
 	if (flip.ready) {
 		flip_taken(40000, false);
-		if (!flip_dpu_scale_quiesce(true)) {
+		if (!flip_dpu_scale_restore(true)) {
 			bzero(flip.va[0], flip.bytes);
 			bzero(flip.va[1], flip.bytes);
-			flip_point(0);
-			flip_taken(40000, false);
 		}
+		flip_point(0);
+		flip_taken(40000, false);
 		flip.ready = false;
 	} else {
 		if (flip.va[0] != NULL && flip.bytes != 0) {

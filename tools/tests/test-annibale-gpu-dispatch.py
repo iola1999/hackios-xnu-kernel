@@ -49,6 +49,7 @@ static bool PE_parse_boot_argn(const char *key, void *value, unsigned size) {
     assert(!strcmp(key, "gpu_log") && size == 4); *(uint32_t *)value = 1; return true;
 }
 void adreno8_speed_tick(void);
+void adreno8_speed_idle_tick(void);
 void adreno8_speed_state(uint32_t *mhz, uint32_t *changes);
 static void adreno8_to_memory(vm_offset_t address, uint64_t size) {
     assert((address == 0x1000 && size == 4096) || (!address && !size)); cache_calls++;
@@ -137,6 +138,7 @@ void adreno8_hfi_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us)
 bool adreno8_context_close(void) { assert(bo_open); close_calls++; return true; }
 bool adreno8_gpu_faulted(void) { return !bo_open; }
 void adreno8_speed_tick(void) { assert(bo_open); speed_ticks++; }
+void adreno8_speed_idle_tick(void) { assert(bo_open); }
 void adreno8_speed_state(uint32_t *mhz, uint32_t *changes) { *mhz = 342; *changes = 2; }
 void adreno8_hfi_worked(uint64_t *u, uint32_t *c, uint32_t by[7]) { *u = *c = 3; for (unsigned i=0;i<7;i++) by[i]=3; }
 bool AnnibaleGPUStart(void) { assert(bo_open); publish_calls++; return publish_ok; }

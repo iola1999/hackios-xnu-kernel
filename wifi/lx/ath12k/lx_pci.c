@@ -9,8 +9,8 @@
  *   - power up: the kernel's steps 7 and 8 (lx_os_rproc_boot()), the firmware through MHI to mission
  *     mode and QRTR on the IPCR channels, over which qmi.c then talks to the firmware;
  *   - registers: BAR0, with the window that ath12k's pci.c moves for offsets past 512 KiB;
- *   - interrupts: none. A thread looks at the copy engines every millisecond, and at the data path's
- *     ring groups once the driver has enabled them.
+ *   - interrupts: no CE/DP vectors are configured. A thread polls the copy engines and enabled
+ *     data path groups, and can also be woken by a transmit.
  *
  * The rest -- what to do with the radio once it is registered: scan, join, carry frames -- is the
  * station of src/lx_80211.c.
@@ -49,6 +49,8 @@
 #define WCN7850_DEVICE		0x1107
 #define DATA_BUDGET		64
 
+enum ring_wake { RING_OTHER, RING_TIMEOUT, RING_SIGNAL, RING_IRQ, RING_WAKE_COUNT };
+
 static struct {
 	u8 __iomem *mem;			/* BAR0 */
 	u32 window;				/* what the window register was last set to; ~0: not known */
@@ -58,8 +60,27 @@ static struct {
 	volatile bool looks;			/* ... and runs */
 	volatile bool data;			/* ... and looks at the data path's groups as well */
 	volatile bool in_pass;			/* ... and is in the middle of a look */
-	volatile bool wake_pending;		/* wake requested while in pass or before sleep */
+	unsigned long long msi_probe_address;
+	unsigned msi_probe_data;
+	enum ring_wake wake_pending;		/* wake requested while in pass or before sleep */
+	struct {
+		unsigned long long scans, work;
+	} wake_stats[RING_WAKE_COUNT];
 } bus;
+
+int
+lx_ring_report(char *text, unsigned size)
+{
+	__typeof__(bus.wake_stats) stats;
+
+	lx_os_lock();
+	memcpy(stats, bus.wake_stats, sizeof(stats));
+	lx_os_unlock();
+	return snprintf(text, size, "timeout=%llu timeout_work=%llu signal=%llu signal_work=%llu "
+	    "irq=%llu irq_work=%llu other=%llu other_work=%llu",
+	    stats[RING_TIMEOUT].scans, stats[RING_TIMEOUT].work, stats[RING_SIGNAL].scans, stats[RING_SIGNAL].work,
+	    stats[RING_IRQ].scans, stats[RING_IRQ].work, stats[RING_OTHER].scans, stats[RING_OTHER].work);
+}
 
 /* ---- what the driver says (debug.c is not built) ------------------------------------------------- */
 
@@ -343,38 +364,52 @@ tx_watch(struct ath12k_base *ab)
 static spinlock_t ce_locks[16];
 static spinlock_t srng_locks[ATH12K_EXT_IRQ_GRP_NUM_MAX];
 
+static void
+ring_wake(enum ring_wake reason)
+{
+	lx_os_lock();
+	if (reason > bus.wake_pending) {
+		bus.wake_pending = reason;
+	}
+	lx_os_wakeup(&bus.looks);
+	lx_os_unlock();
+}
+
 void
 lx_pci_wake_rings(void)
 {
-	lx_os_lock();
-	bus.wake_pending = true;
-	lx_os_wakeup(&bus.looks);
-	lx_os_unlock();
+	ring_wake(RING_SIGNAL);
 }
 
 static void
 ce_irq_handler(__unused void *context)
 {
-	lx_pci_wake_rings();
+	ring_wake(RING_IRQ);
 }
 
 static void
 dp_irq_handler(__unused void *context)
 {
-	lx_pci_wake_rings();
+	ring_wake(RING_IRQ);
 }
 
 static void
 bus_looks(void *argument)
 {
 	struct ath12k_base *ab = argument;
+	const unsigned idle_poll_ms = lx_os_option("wifi_idle_poll_ms") == 10 ? 10 : 5;
 	unsigned long long said = lx_os_nanoseconds();
 	unsigned active_loops = 0;
+	enum ring_wake reason = RING_OTHER;
 
+	if (idle_poll_ms == 10) {
+		lx_tell("lx: Wi-Fi idle data polling interval: %u ms\n", idle_poll_ms);
+	}
 	bus.looks = true;
 	while (bus.looking) {
 		bool more = false;
 		bool had_traffic = false;
+		unsigned work = 0;
 
 		if (lx_os_nanoseconds() - said > 300000000000ull) {	/* every five minutes: how the station and memory stand */
 			said = lx_os_nanoseconds();
@@ -396,6 +431,7 @@ bus_looks(void *argument)
 			int serviced = ath12k_dp_service_srng(ath12k_ab_to_dp(ab), &ab->ext_irq_grp[i], DATA_BUDGET);
 			if (serviced > 0) {
 				had_traffic = true;
+				work += (unsigned)serviced;
 			}
 			more |= (serviced >= DATA_BUDGET);
 			spin_unlock_bh(&srng_locks[i]);
@@ -403,6 +439,8 @@ bus_looks(void *argument)
 		bus.in_pass = false;
 
 		lx_os_lock();
+		bus.wake_stats[reason].scans++;
+		bus.wake_stats[reason].work += work;
 		if (bus.wake_pending) {
 			had_traffic = true;
 		}
@@ -410,6 +448,7 @@ bus_looks(void *argument)
 			active_loops = 100;
 		}
 
+		reason = RING_OTHER;	/* A full budget causes another pass without sleeping. */
 		if (!more) {
 			if (!bus.wake_pending && bus.looking) {
 				unsigned long long sleep_ns;
@@ -418,14 +457,19 @@ bus_looks(void *argument)
 						sleep_ns = 1000000ull; /* 1 ms */
 						active_loops--;
 					} else {
-						sleep_ns = 5000000ull; /* 5 ms */
+						sleep_ns = idle_poll_ms * 1000000ull;
 					}
 				} else {
 					sleep_ns = 20000000ull; /* 20 ms */
 				}
-				lx_os_sleep(&bus.looks, sleep_ns);
+				if (lx_os_sleep(&bus.looks, sleep_ns)) {
+					reason = RING_TIMEOUT;
+				}
 			}
-			bus.wake_pending = false;
+			if (reason != RING_TIMEOUT) {
+				reason = bus.wake_pending;
+			}
+			bus.wake_pending = RING_OTHER;
 		}
 		lx_os_unlock();
 	}
@@ -485,7 +529,7 @@ bus_start(struct ath12k_base *ab)
 		spin_lock_init(&srng_locks[i]);
 	}
 	ath12k_ce_rx_post_buf(ab);
-	bus.wake_pending = false;
+	bus.wake_pending = RING_OTHER;
 	bus.looking = true;
 	if (lx_os_thread("wifi-rings", bus_looks, ab) != 0) {
 		bus.looking = false;
@@ -567,7 +611,27 @@ bus_irq_disable(struct ath12k_base *ab)
 	}
 }
 
-/* (no interrupt vectors are offered: ce.c and dp.c then set the rings up without any) */
+static int
+bus_get_user_msi_vector(__unused struct ath12k_base *ab, char *user, int *count,
+    u32 *data, u32 *first)
+{
+	/* WCN7850 wifi7/pci.c: DP gets vectors 8..15. Leave CE and MHI on their current paths. */
+	if (bus.msi_probe_address == 0 || strcmp(user, "DP") != 0) {
+		return -EOPNOTSUPP;
+	}
+	*count = 8;
+	*first = 8;
+	*data = bus.msi_probe_data + *first;
+	return 0;
+}
+
+static void
+bus_get_msi_address(__unused struct ath12k_base *ab, u32 *lo, u32 *hi)
+{
+	*lo = (u32)bus.msi_probe_address;
+	*hi = (u32)(bus.msi_probe_address >> 32);
+}
+
 static const struct ath12k_hif_ops bus_ops = {
 	.read32 = bus_read32,
 	.write32 = bus_write32,
@@ -578,6 +642,8 @@ static const struct ath12k_hif_ops bus_ops = {
 	.map_service_to_pipe = bus_map_service_to_pipe,
 	.power_up = bus_power_up,
 	.power_down = bus_power_down,
+	.get_user_msi_vector = bus_get_user_msi_vector,
+	.get_msi_address = bus_get_msi_address,
 };
 
 /* ---- what the driver asks of a Linux kernel and its device tree, of which there is none --------------- */
@@ -665,6 +731,11 @@ probe(struct ath12k_base **out)
 		return (ENODEV);
 	}
 	ab->hw_rev = ATH12K_HW_WCN7850_HW20;
+	unsigned msi_probe = lx_os_option("wifi_msi_probe");
+	if (msi_probe == 1) {
+		lx_os_irq_msi(&bus.msi_probe_address, &bus.msi_probe_data);
+		lx_tell("lx: wifi_msi_probe=%u: program DP vectors 8..15, keep ring polling\n", msi_probe);
+	}
 	if ((ret = ath12k_wifi7_hw_init(ab)) != 0 || (ret = ath12k_core_pre_init(ab)) != 0 ||
 	    (ret = ath12k_hal_srng_init(ab)) != 0 || (ret = ath12k_ce_alloc_pipes(ab)) != 0) {
 		lx_tell("lx: the driver does not get as far as its exchange with the firmware: %d\n", ret);

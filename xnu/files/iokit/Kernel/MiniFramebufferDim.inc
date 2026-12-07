@@ -195,15 +195,17 @@ MiniIOMobileFramebufferDimShown(void)
 }
 
 /* The loader's blending back before the kernel returns to it (MiniIOMobileFramebufferQuiesce: nothing sleeps). */
-static void
+static bool
 dim_quiesce(void)
 {
 	if (!dim.ready || !dim.dimmed) {
-		return;
+		return true;
 	}
-	dim_taken(40000, false);
+	if (dim_taken(40000, false) < 0) {
+		return false;
+	}
 	dim_write(DIM_ALPHA_FULL);
-	dim_taken(40000, false);
+	return dim_taken(40000, false) >= 0;
 }
 
 /* Darken the panel to black on OS shutdown and keep dim_quiesce() from restoring full alpha on loader_return(). */

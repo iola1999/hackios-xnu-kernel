@@ -1,20 +1,26 @@
+#define NAS_REGISTER_INDICATIONS    0x0003u
 #define NAS_BIND_SUBSCRIPTION       0x0045u
 #define NAS_GET_SUBSCRIPTION_INFO   0x007cu
+#define NAS_NETWORK_REJECT          0x0068u
 #define NAS_GET_RF_BAND             0x0031u
 #define NAS_GET_SELECTION_PREF      0x0034u
 #define NAS_GET_CELL_LOCATION       0x0043u
+#define NAS_GET_DUAL_STANDBY_PREF    0x005cu
+#define DSD_SERVICE                 0x2au
+#define DSD_GET_CURRENT_DDS         0x004fu
 #define NAS_SUB_RECHECK_SECONDS     20u
 
 /* The modem applies Bind to the source QRTR client. Never bind the status client's port. */
 static uint32_t nas_subscription_arg;
 static struct {
 	struct annibale_qrtr_port *client;
-	uint64_t deadline, recheck_at;
-	uint32_t port, uim_port, restart;
+	uint64_t deadline, recheck_at, ready_interval;
+	uint32_t port, uim_port, dsd_port, restart;
 	uint32_t nr_cell_arfcn;
+	unsigned serving_events, reject_events;
 	uint16_t message, txn;
 	uint8_t role;
-	bool pending, done;
+	bool pending, done, active, indications, switch_client;
 } nas_sub;
 
 static bool
@@ -25,21 +31,56 @@ modem_nas_subscription_enabled(void)
 }
 
 static bool
-modem_nas_subscription_ready(void)
+modem_subscription_card_current(void)
 {
-	return qmi_slots[SLOT_NAS].online && qmi_slots[SLOT_NAS].node == QRTR_NODE_MPSS &&
-	       qmi_slots[SLOT_DMS].online && qmi_slots[SLOT_DMS].node == QRTR_NODE_MPSS &&
-	       modem_loc_diag.dms_mode == 0 && uim_requeried_online &&
-	       qmi_slots[SLOT_UIM].online && qmi_slots[SLOT_UIM].queried && uim_events.card_txn == 0 &&
-	       modem_status.sim_state == 2;
+	return modem_nas_trace_dms_online() &&
+	       qmi_slots[SLOT_UIM].online && qmi_slots[SLOT_UIM].node == QRTR_NODE_MPSS &&
+	       qmi_slots[SLOT_UIM].queried && uim_events.card_txn == 0 &&
+	       modem_status.sim_state != 0 && (!modem_enroll_enabled() || modem_observation.ready_interval != 0);
+}
+
+static uint64_t
+modem_subscription_ready_interval(void)
+{
+	return modem_status.sim_state == 2 && nas_trace.observation_invalidated_ready == 0 ?
+	       nas_trace.ready : 0;
 }
 
 static bool
 modem_nas_subscription_current(void)
 {
-	return modem_nas_subscription_ready() && nas_sub.port == qmi_slots[SLOT_NAS].port &&
+	uint32_t node, port;
+	return !nas_sub.done && modem_subscription_card_current() &&
+	       (nas_sub.ready_interval == 0 || nas_sub.ready_interval == modem_subscription_ready_interval()) &&
+	       qmi_slots[SLOT_NAS].online && qmi_slots[SLOT_NAS].node == QRTR_NODE_MPSS &&
+	       nas_sub.port == qmi_slots[SLOT_NAS].port &&
 	       nas_sub.uim_port == qmi_slots[SLOT_UIM].port &&
-	       nas_sub.restart == mpss_restart_count;
+	       nas_sub.restart == mpss_restart_count && (!nas_sub.dsd_port ||
+	       (annibale_qrtr_mpss_server_find(DSD_SERVICE, &node, &port) && port == nas_sub.dsd_port));
+}
+
+static void
+modem_nas_subscription_invalidate(const char *reason)
+{
+	if (nas_sub.port != 0 && !nas_sub.done) {
+		nas_sub.done = true;
+		printf("annibale-modem: NAS subscription stopped after %s\n", reason);
+	}
+}
+
+static void
+modem_nas_subscription_server(__unused void *arg, bool arrived, uint32_t service,
+    __unused uint32_t version, __unused uint32_t instance, uint32_t node, uint32_t port)
+{
+	if (service != DSD_SERVICE || node != QRTR_NODE_MPSS) {
+		return;
+	}
+	lck_mtx_lock(&modem_lock);
+	if (nas_sub.dsd_port != 0 && ((!arrived && port == nas_sub.dsd_port) ||
+	    (arrived && !modem_nas_subscription_current()))) {
+		modem_nas_subscription_invalidate("DSD endpoint change");
+	}
+	lck_mtx_unlock(&modem_lock);
 }
 
 /* Subscription Info's priority, active and default-data TLVs are optional one-byte fields. */
@@ -64,42 +105,68 @@ modem_nas_subscription_flag(const uint8_t *tlvs, uint16_t len, uint8_t tag)
 	return flag;
 }
 
-static void
-modem_nas_subscription_selection(const char *role, const uint8_t *tlvs, uint16_t len)
+static bool
+modem_nas_subscription_standby(const uint8_t *tlvs, uint16_t len)
 {
-	/* Only report selection settings; skip identities and the selected PLMN. */
-	static const struct { uint8_t tag, width; } fields[] = {
-		{0x10, 1}, {0x11, 2}, {0x16, 1}, {0x18, 4}, {0x1d, 4}, {0x22, 2},
-	};
-	int values[sizeof(fields) / sizeof(fields[0])];
+	int mode = -1, active = -1, dds = -1;
+	uint64_t mask = 0;
 	unsigned seen = 0;
-	for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
-		values[i] = -1;
-	}
-	/* The caller already validated framing and the unique Result TLV. */
+	/* Called only after the response's TLV framing and Result have been checked. */
 	for (; len != 0;) {
-		unsigned width = tlvs[1] | ((unsigned)tlvs[2] << 8);
-		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
-			if (tlvs[0] != fields[i].tag) {
-				continue;
+		unsigned tag = tlvs[0], width = tlvs[1] | ((unsigned)tlvs[2] << 8);
+		const uint8_t *value = tlvs + 3;
+		if (tag == 0x10 || tag == 0x12 || tag == 0x13 || tag == 0x15) {
+			unsigned bit = 1u << (tag - 0x10);
+			if ((seen & bit) || width != (tag == 0x15 ? 8u : 1u)) {
+				return false;
 			}
-			if (width != fields[i].width || (seen & (1u << i))) {
-				printf("annibale-modem: NAS subscription %s invalid selection preference\n", role);
-				return;
+			seen |= bit;
+			switch (tag) {
+			case 0x10:
+				mode = value[0];
+				break;
+			case 0x12:
+				active = value[0];
+				break;
+			case 0x13:
+				dds = value[0];
+				break;
+			case 0x15:
+				for (unsigned i = 0; i < 8; i++) {
+					mask |= (uint64_t)value[i] << (8u * i);
+				}
+				break;
 			}
-			seen |= 1u << i;
-			uint32_t value = 0;
-			for (unsigned j = 0; j < width; j++) {
-				value |= (uint32_t)tlvs[3 + j] << (8u * j);
-			}
-			values[i] = value <= 0xffffu ? (int)value : -1;
-			break;
 		}
 		tlvs += 3u + width;
 		len -= 3u + width;
 	}
-	printf("annibale-modem: NAS subscription %s selection emergency=%d mode_mask=%d network=%d domain=%d restriction=%d disabled_mask=%d\n",
-	    role, values[0], values[1], values[2], values[3], values[4], values[5]);
+	printf("annibale-modem: NAS standby mode=%d single_active=%d default_data=%d active_mask_present=%u active_mask=%#llx\n",
+	    mode, active, dds, (seen >> 5) & 1u, (unsigned long long)mask);
+	return true;
+}
+
+static void
+modem_dsd_report_current_dds(const uint8_t *tlvs, uint16_t len)
+{
+	int64_t values[] = {-1, -1};
+	/* The caller validated TLV framing. DSD numbers subscriptions from 1. */
+	for (; len != 0;) {
+		unsigned tag = tlvs[0], width = tlvs[1] | ((unsigned)tlvs[2] << 8);
+		if (tag == 0x10u || tag == 0x11u) {
+			int64_t *value = &values[tag - 0x10u];
+			if (*value != -1 || width != 4u) {
+				printf("annibale-modem: DSD invalid current DDS\n");
+				return;
+			}
+			const uint8_t *v = tlvs + 3;
+			*value = v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24);
+		}
+		tlvs += 3u + width;
+		len -= 3u + width;
+	}
+	printf("annibale-modem: DSD current DDS subscription=%lld switch_type=%lld\n",
+	    (long long)values[0], (long long)values[1]);
 }
 
 static void
@@ -232,10 +299,47 @@ modem_nas_subscription_signal(const char *role, const uint8_t *tlvs, uint16_t le
 }
 
 static void
+modem_nas_subscription_indication(uint16_t id, const uint8_t *tlvs, uint16_t len)
+{
+	const char *role = nas_sub.role == 0 ? "primary" : "secondary";
+	if (id == QMI_NAS_GET_SERVING_SYSTEM) {
+		uint8_t reg, rat, ps_attach;
+		if (modem_nas_serving_tlvs(tlvs, len, false, &ps_attach) && ps_attach <= 2u &&
+		    annibale_qmi_nas_parse_serving(tlvs, len, &reg, &rat, NULL, NULL, NULL, 0)) {
+			nas_sub.serving_events++;
+			printf("annibale-modem: NAS subscription %s serving indication reg=%u rat=%s ps_attach=%u ready=%llu\n",
+			    role, reg, modem_rat_to_string(rat), ps_attach, (unsigned long long)nas_sub.ready_interval);
+		}
+	} else if (id == NAS_NETWORK_REJECT &&
+	    modem_nas_reject_report(nas_sub.role == 0 ? "NAS subscription primary" : "NAS subscription secondary", tlvs, len)) {
+		nas_sub.reject_events++;
+	}
+}
+
+static void
+modem_nas_subscription_next(void)
+{
+	if (nas_sub.role == 0) {
+		/* Give the second Bind a new client if the first was subscribed to indications. */
+		nas_sub.switch_client = nas_sub.active;
+		nas_sub.role = 1;
+		nas_sub.message = NAS_BIND_SUBSCRIPTION;
+	} else {
+		nas_sub.message = NAS_GET_DUAL_STANDBY_PREF;
+	}
+	nas_sub.active = false;
+	nas_sub.indications = false;
+	nas_sub.serving_events = 0;
+	nas_sub.reject_events = 0;
+	nas_sub.recheck_at = 0;
+}
+
+static void
 modem_nas_subscription_rx(__unused void *arg, uint32_t node, uint32_t port, const void *data, size_t size)
 {
 	const uint8_t *msg = data;
-	if (node != QRTR_NODE_MPSS || size < QMI_HEADER_SIZE || msg[0] != QMI_RESPONSE) {
+	if (node != QRTR_NODE_MPSS || size < QMI_HEADER_SIZE ||
+	    (msg[0] != QMI_RESPONSE && msg[0] != QMI_INDICATION)) {
 		return;
 	}
 	uint16_t txn = msg[1] | ((uint16_t)msg[2] << 8);
@@ -245,7 +349,15 @@ modem_nas_subscription_rx(__unused void *arg, uint32_t node, uint32_t port, cons
 		return;
 	}
 	lck_mtx_lock(&modem_lock);
-	if (nas_sub.pending && port == nas_sub.port && txn == nas_sub.txn && id == nas_sub.message &&
+	if (msg[0] == QMI_INDICATION) {
+		if (nas_sub.indications && !nas_sub.done && port == nas_sub.port &&
+		    modem_nas_subscription_current()) {
+			modem_nas_subscription_indication(id, msg + QMI_HEADER_SIZE, len);
+		}
+		goto out;
+	}
+	uint32_t expected_port = nas_sub.dsd_port ? nas_sub.dsd_port : nas_sub.port;
+	if (nas_sub.pending && port == expected_port && txn == nas_sub.txn && id == nas_sub.message &&
 	    modem_nas_subscription_current() && mach_absolute_time() < nas_sub.deadline) {
 		const uint8_t *tlvs = msg + QMI_HEADER_SIZE;
 		uint16_t result, error;
@@ -253,26 +365,43 @@ modem_nas_subscription_rx(__unused void *arg, uint32_t node, uint32_t port, cons
 		if (!svc_qmi_read_exact_result(tlvs, len, &result, &error)) {
 			goto out;
 		}
+		nas_sub.pending = false;
+		if (nas_sub.dsd_port) {
+			printf("annibale-modem: DSD Get Current DDS txn=%u result=%u error=%u\n", txn, result, error);
+			if (result == 0) {
+				modem_dsd_report_current_dds(tlvs, len);
+			}
+			nas_sub.done = true;
+			goto out;
+		}
 		printf("annibale-modem: NAS subscription %s msg=%#x txn=%u result=%u error=%u\n",
 		    role, id, txn, result, error);
-		nas_sub.pending = false;
-		if (id == NAS_BIND_SUBSCRIPTION && result == 0) {
-			nas_sub.message = NAS_GET_SUBSCRIPTION_INFO;
+		if (id == NAS_BIND_SUBSCRIPTION) {
+			if (result == 0) {
+				nas_sub.message = NAS_GET_SUBSCRIPTION_INFO;
+			} else {
+				modem_nas_subscription_next();
+			}
+		} else if (id == NAS_REGISTER_INDICATIONS) {
+			nas_sub.indications = result == 0;
+			nas_sub.message = QMI_NAS_GET_SERVING_SYSTEM;
 		} else if (id == NAS_GET_SUBSCRIPTION_INFO) {
 			if (result == 0) {
+				int active = modem_nas_subscription_flag(tlvs, len, 0x11u);
+				nas_sub.active = active == 1;
 				printf("annibale-modem: NAS subscription %s priority=%d active=%d default_data=%d\n",
 				    role, modem_nas_subscription_flag(tlvs, len, 0x10u),
-				    modem_nas_subscription_flag(tlvs, len, 0x11u),
-				    modem_nas_subscription_flag(tlvs, len, 0x12u));
+				    active, modem_nas_subscription_flag(tlvs, len, 0x12u));
 			}
-			nas_sub.message = QMI_NAS_GET_SERVING_SYSTEM;
+			nas_sub.message = nas_sub.active ? NAS_REGISTER_INDICATIONS : QMI_NAS_GET_SERVING_SYSTEM;
 		} else if (id == QMI_NAS_GET_SERVING_SYSTEM) {
 			uint8_t reg, rat, ps_attach;
 			if (result == 0) {
-				if (modem_nas_serving_tlvs(tlvs, len, true, &ps_attach) &&
+				if (modem_nas_serving_tlvs(tlvs, len, true, &ps_attach) && ps_attach <= 2u &&
 				    annibale_qmi_nas_parse_serving(tlvs, len, &reg, &rat, NULL, NULL, NULL, 0)) {
-					printf("annibale-modem: NAS subscription %s reg=%u rat=%s ps_attach=%u sample=%u\n",
-					    role, reg, modem_rat_to_string(rat), ps_attach, nas_sub.recheck_at != 0 ? 2u : 1u);
+					printf("annibale-modem: NAS subscription %s reg=%u rat=%s ps_attach=%u sample=%u ready=%llu\n",
+					    role, reg, modem_rat_to_string(rat), ps_attach, nas_sub.recheck_at != 0 ? 2u : 1u,
+					    (unsigned long long)nas_sub.ready_interval);
 				} else {
 					printf("annibale-modem: NAS subscription %s invalid serving data\n", role);
 				}
@@ -287,7 +416,8 @@ modem_nas_subscription_rx(__unused void *arg, uint32_t node, uint32_t port, cons
 			nas_sub.message = nas_sub.recheck_at != 0 ? NAS_GET_CELL_LOCATION : NAS_GET_SELECTION_PREF;
 		} else if (id == NAS_GET_SELECTION_PREF) {
 			if (result == 0) {
-				modem_nas_subscription_selection(role, tlvs, len);
+				modem_nas_selection_report(nas_sub.role == 0 ? "NAS subscription primary" :
+				    "NAS subscription secondary", tlvs, len);
 			}
 			nas_sub.message = NAS_GET_CELL_LOCATION;
 		} else if (id == NAS_GET_CELL_LOCATION) {
@@ -301,17 +431,31 @@ modem_nas_subscription_rx(__unused void *arg, uint32_t node, uint32_t port, cons
 				modem_nas_subscription_bands(role, tlvs, len);
 			}
 			nas_sub.message = QMI_NAS_GET_SIG_INFO;
-		} else {
-			if (id == QMI_NAS_GET_SIG_INFO && result == 0) {
+		} else if (id == NAS_GET_DUAL_STANDBY_PREF) {
+			if (result == 0 && !modem_nas_subscription_standby(tlvs, len)) {
+				printf("annibale-modem: NAS standby invalid preference\n");
+			}
+			uint32_t dsd_node;
+			if (annibale_qrtr_mpss_server_find(DSD_SERVICE, &dsd_node, &nas_sub.dsd_port)) {
+				nas_sub.message = DSD_GET_CURRENT_DDS;
+			} else {
+				nas_sub.done = true;
+				printf("annibale-modem: DSD Get Current DDS no MPSS service\n");
+			}
+		} else if (id == QMI_NAS_GET_SIG_INFO) {
+			if (result == 0) {
 				modem_nas_subscription_signal(role, tlvs, len);
 			}
-			if (id == QMI_NAS_GET_SIG_INFO && nas_sub.role == 1 && nas_sub.recheck_at == 0) {
+			if (nas_sub.active && nas_sub.recheck_at == 0) {
 				clock_interval_to_deadline(NAS_SUB_RECHECK_SECONDS, NSEC_PER_SEC, &nas_sub.recheck_at);
 				nas_sub.message = QMI_NAS_GET_SERVING_SYSTEM;
-				goto out;
+			} else {
+				if (nas_sub.indications) {
+					printf("annibale-modem: NAS subscription %s recheck serving_events=%u reject_events=%u\n",
+					    role, nas_sub.serving_events, nas_sub.reject_events);
+				}
+				modem_nas_subscription_next();
 			}
-			nas_sub.done = ++nas_sub.role == 2;
-			nas_sub.message = NAS_BIND_SUBSCRIPTION;
 		}
 	}
 out:
@@ -321,25 +465,45 @@ out:
 static void
 modem_nas_subscription_poll(void)
 {
-	if (!modem_nas_subscription_enabled() || nas_sub.done) {
+	if (!modem_nas_subscription_enabled() || nas_sub.switch_client) {
 		return;
 	}
-	if (nas_sub.client == NULL) {
-		if (!modem_nas_subscription_ready()) {
+	if (nas_sub.done) {
+		/* Only a new confirmed interval may start another probe after the old client closes. */
+		uint64_t ready = modem_subscription_ready_interval();
+		if (nas_sub.client != NULL || ready == 0 || ready == nas_sub.ready_interval ||
+		    !modem_subscription_card_current()) {
 			return;
 		}
-		nas_sub.client = annibale_qrtr.open(modem_nas_subscription_rx, NULL, NULL);
+		bzero(&nas_sub, sizeof(nas_sub));
+	}
+	if (nas_sub.client == NULL) {
+		if (!qmi_slots[SLOT_NAS].online || qmi_slots[SLOT_NAS].node != QRTR_NODE_MPSS ||
+		    !modem_subscription_card_current()) {
+			return;
+		}
+		if (nas_sub.port != 0 && !modem_nas_subscription_current()) {
+			nas_sub.done = true;
+			return;
+		}
+		nas_sub.ready_interval = modem_subscription_ready_interval();
+		nas_sub.client = annibale_qrtr.open(modem_nas_subscription_rx, modem_nas_subscription_server, NULL);
 		if (nas_sub.client == NULL) {
 			nas_sub.done = true;
 			printf("annibale-modem: NAS subscription no QRTR client\n");
 			return;
 		}
+		if (annibale_qrtr.lookup(nas_sub.client, DSD_SERVICE, 0, 0) != 0) {
+			nas_sub.done = true;
+			printf("annibale-modem: NAS subscription cannot watch DSD service\n");
+			return;
+		}
 		nas_sub.port = qmi_slots[SLOT_NAS].port;
 		nas_sub.uim_port = qmi_slots[SLOT_UIM].port;
 		nas_sub.restart = mpss_restart_count;
-		nas_sub.message = NAS_BIND_SUBSCRIPTION;
-		printf("annibale-modem: NAS subscription probe port=%u restart=%u dms_online=1 sim_ready=1 wds=off\n",
-		    nas_sub.port, nas_sub.restart);
+		nas_sub.message = nas_sub.ready_interval ? NAS_BIND_SUBSCRIPTION : NAS_GET_DUAL_STANDBY_PREF;
+		printf("annibale-modem: NAS subscription probe port=%u restart=%u dms_online=1 sim_ready=%u wds=off\n",
+		    nas_sub.port, nas_sub.restart, nas_sub.ready_interval != 0);
 	}
 	if (!modem_nas_subscription_current() ||
 	    (nas_sub.pending && mach_absolute_time() >= nas_sub.deadline)) {
@@ -348,11 +512,21 @@ modem_nas_subscription_poll(void)
 		    nas_sub.role, nas_sub.message, nas_sub.txn);
 	} else if (!nas_sub.pending && (nas_sub.recheck_at == 0 || mach_absolute_time() >= nas_sub.recheck_at)) {
 		const uint8_t binding[] = {1, 1, 0, nas_sub.role};
-		uint8_t buf[QMI_HEADER_SIZE + sizeof(binding)];
-		bool bind = nas_sub.message == NAS_BIND_SUBSCRIPTION;
+		const uint8_t indications[] = {0x13, 1, 0, 1, 0x21, 2, 0, 1, 0};
+		uint8_t buf[QMI_HEADER_SIZE + sizeof(indications)];
+		const uint8_t *tlvs = NULL;
+		size_t tlv_len = 0;
+		if (nas_sub.message == NAS_BIND_SUBSCRIPTION) {
+			tlvs = binding;
+			tlv_len = sizeof(binding);
+		} else if (nas_sub.message == NAS_REGISTER_INDICATIONS) {
+			tlvs = indications;
+			tlv_len = sizeof(indications);
+		}
 		size_t len = annibale_qmi_encode_msg(buf, sizeof(buf), QMI_REQUEST, ++nas_sub.txn,
-		    nas_sub.message, bind ? binding : NULL, bind ? sizeof(binding) : 0);
-		int error = annibale_qrtr.send(nas_sub.client, QRTR_NODE_MPSS, nas_sub.port, buf, len);
+		    nas_sub.message, tlvs, tlv_len);
+		uint32_t port = nas_sub.dsd_port ? nas_sub.dsd_port : nas_sub.port;
+		int error = annibale_qrtr.send(nas_sub.client, QRTR_NODE_MPSS, port, buf, len);
 		if (error == 0) {
 			nas_sub.pending = true;
 			clock_interval_to_deadline(5u, NSEC_PER_SEC, &nas_sub.deadline);
@@ -372,10 +546,11 @@ modem_nas_subscription_close(bool stopping)
 	}
 	lck_mtx_lock(&modem_lock);
 	struct annibale_qrtr_port *client = NULL;
-	if (nas_sub.done || stopping) {
+	if (nas_sub.done || stopping || nas_sub.switch_client) {
 		client = nas_sub.client;
 		nas_sub.client = NULL;
 		nas_sub.pending = false;
+		nas_sub.switch_client = false;
 	}
 	lck_mtx_unlock(&modem_lock);
 	if (client != NULL) {

@@ -62,8 +62,12 @@ export KERNEL_UUID=${KERNEL_UUID:-c71f02b3-2965-3ecc-9398-8915830464c4}
 # change, so the linked kernel is thrown away when it has.
 LX=$XNU26_ROOT/xnu-deps/build/ath12k/out/ath12k.o
 if [ -z "$NO_WIFI" ] && [ -d "$XNU26_ROOT/wifi/lx" ]; then
-  if [ ! -f "$LX" ] || [ -n "$(find "$XNU26_ROOT/wifi/lx" -type f -newer "$LX" 2>/dev/null | head -1)" ]; then
-    echo "build-macos.sh: ath12k.o missing or wifi/lx changed, running tools/mk-ath12k.sh..."
+  if [ ! -f "$LX" ] || [ "$XNU26_ROOT/tools/mk-ath12k.sh" -nt "$LX" ] ||
+     [ "$XNU26_ROOT/xnu/files/bsd/sys/annibale_lx.h" -nt "$LX" ] ||
+     [ "$XNU26_ROOT/xnu/files/bsd/sys/annibale_qmi.h" -nt "$LX" ] ||
+     [ "$XNU26_ROOT/xnu/files/bsd/sys/annibale_sta.h" -nt "$LX" ] ||
+     [ -n "$(find "$XNU26_ROOT/wifi/lx" -type f -newer "$LX" 2>/dev/null | head -1)" ]; then
+    echo "build-macos.sh: ath12k.o missing or inputs changed, running tools/mk-ath12k.sh..."
     bash "$XNU26_ROOT/tools/mk-ath12k.sh" || exit 1
   fi
 fi

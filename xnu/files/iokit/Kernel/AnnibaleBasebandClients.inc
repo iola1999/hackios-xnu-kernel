@@ -132,8 +132,11 @@ AppleBasebandPCIUserClient::write(IOExternalMethodArguments *args)
 		return kIOReturnBadArgument;
 	}
 	IOLockLock(bb_lock);
-	bb_host_write(fChannel, copy, len);
+	bool completed = bb_host_write(fChannel, copy, len);
 	IOLockUnlock(bb_lock);
+	if (completed) {
+		bb_sahara_stage_complete();
+	}
 	IOFreeData(copy, len);
 	if (bb_is_async(args)) {
 		bb_reply(args, kIOReturnSuccess, 1, len);
@@ -148,10 +151,8 @@ AppleBasebandPCIUserClient::read(IOExternalMethodArguments *args)
 
 	IOLockLock(bb_lock);
 	/*
-	 * Stock AppleBasebandPCI shares one channel across the pci_client and pci_bh connections: its read impl
-	 * (sub_FFFFFE000875EE3C) checks the channel is open and the client is live, with no opener identity check. The
-	 * bottom-half client opens and posts the Hello read separately from the top-half client, so gate on the channel
-	 * being open, not on this client being the opener.
+	 * The stock read path (0xFFFFFE000875EE3C) checks whether the channel is open
+	 * and the client is live. It does not require the reader to be the opener.
 	 */
 	if (ch->openers == 0) {
 		if (ch->rd_notopen++ < 8u) {
@@ -211,8 +212,11 @@ AppleBasebandPCIUserClient::read(IOExternalMethodArguments *args)
 	uint64_t deadline = 0;
 	int waited = THREAD_AWAKENED;
 
+	if (fChannel == BBB_SAHARA) {
+		ch->sync_reads++;
+	}
 	clock_interval_to_deadline(BB_SYNC_READ_SECONDS, kSecondScale, &deadline);
-	while (ch->count == 0 && ch->read_epoch == epoch && fReadEpoch == clientEpoch && waited == THREAD_AWAKENED) {
+	while (ch->read_epoch == epoch && fReadEpoch == clientEpoch && !bb_frame_ready(fChannel) && waited == THREAD_AWAKENED) {
 		waited = IOLockSleepDeadline(bb_lock, ch, deadline, THREAD_INTERRUPTIBLE);
 	}
 	if (ch->read_epoch != epoch || fReadEpoch != clientEpoch) {
@@ -226,6 +230,11 @@ AppleBasebandPCIUserClient::read(IOExternalMethodArguments *args)
 	}
 	IOReturn result = bb_copy_out(args, frame.data, frame.len);
 	IOFreeData(frame.data, frame.len);
+	if (result == kIOReturnSuccess && fChannel == BBB_SAHARA) {
+		IOLockLock(bb_lock);
+		ch->reads_completed++;
+		IOLockUnlock(bb_lock);
+	}
 	return result;
 }
 
@@ -270,16 +279,14 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 		bb_channel *ch = &bb_ch[fChannel];
 
 		IOLockLock(bb_lock);
-		/*
-		 * Shared open: stock lets the pci_client and pci_bh connections both open one channel. The bottom-half
-		 * treats kIOReturnExclusiveAccess as a failed open and then never arms its Hello read (libPCITransport bh
-		 * init_block_invoke sub_2A357AFB4), so a second opener must succeed. Only the first opener of a fresh
-		 * exchange queues a new Hello.
-		 */
+		/* Only the first opener of a fresh exchange queues a new Hello. */
 		if (!fOpen) {
 			fOpen = true;
 			if (ch->openers++ == 0 && fChannel == BBB_SAHARA) {
 				bb_sahara_open(fChannel);
+			}
+			if (ch->openers > ch->peak_openers) {
+				ch->peak_openers = ch->openers;
 			}
 			if (ch->opens++ == 0) {
 				IOLog("annibale-bb: %s opened\n", bbb_channels[fChannel].name);
@@ -330,6 +337,9 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 			IOReturn result = bb_reply(args, kIOReturnSuccess, 0);
 			if (result != kIOReturnSuccess) {
 				/* MIG releases the request's wake-port right on error. */
+				IOLockLock(bb_lock);
+				bb_ch[fChannel].start_errors++;
+				IOLockUnlock(bb_lock);
 				return result;
 			}
 			releaseAsyncReference64(args->asyncReference);
@@ -695,7 +705,7 @@ void
 annibale_bb_start(void)
 {
 	IOService *provider = IOService::getPlatform();
-	uint32_t enabled = 0, made = 0, wanted = 4u + BBB_CHANNEL_COUNT;
+	uint32_t enabled = 0, no_wds = 0, made = 0, wanted = 4u + BBB_CHANNEL_COUNT;
 
 	if (!PE_parse_boot_argn("bb", &enabled, sizeof(enabled)) || enabled == 0 || bb_published || provider == NULL) {
 		return;
@@ -707,6 +717,8 @@ annibale_bb_start(void)
 		return;
 	}
 	bbq_init(&bb_qmux, bb_find_server, NULL);
+	PE_parse_boot_argn("modem_no_wds", &no_wds, sizeof(no_wds));
+	bb_qmux.no_wds = no_wds == 1;
 	bbb_control_init(&bb_board);
 	bbs_init(&bb_sahara);
 	bb_exec_stage = BBS_EXEC_PBL;

@@ -298,6 +298,14 @@ annibale_gpu_speed(uint32_t *mhz, uint32_t *changes)
 }
 
 void
+annibale_gpu_speed_idle(void)
+{
+	if (annibale_platform_is_annibale() && adreno8_bo_ready()) {
+		adreno8_speed_idle_tick();
+	}
+}
+
+void
 annibale_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 {
 	if (!annibale_platform_is_annibale()) {

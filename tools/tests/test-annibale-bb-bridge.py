@@ -22,15 +22,17 @@ HARNESS = r'''
 #include "annibale_bb_board.h"
 #include "annibale_bb_sahara.h"
 
-/* The modem's services in this test: WDS 1 at 0:40, NAS 3 at 0:41, UIM 0x0b at 0:42. */
+/* The modem's services in this test: WDS, NAS, UIM and DSD at node 0. */
 static int servers_gone;
-static int find_server(void *ctx, uint32_t service, uint32_t *node, uint32_t *port) {
+static uint64_t uim_generation = 1;
+static uint64_t find_server(void *ctx, uint32_t service, uint32_t *node, uint32_t *port) {
     assert(ctx == (void *)0x1234);
     if (servers_gone) return 0;
     switch (service) {
     case 0x01: *node = 0; *port = 40; return 1;
     case 0x03: *node = 0; *port = 41; return 1;
-    case 0x0b: *node = 0; *port = 42; return 1;
+    case 0x0b: *node = 0; *port = 42; return uim_generation;
+    case 0x2a: *node = 0; *port = 43; return 1;
     default: return 0;
     }
 }
@@ -57,6 +59,39 @@ static uint32_t qmi_request(uint8_t *f, uint8_t service, uint8_t cid, uint32_t t
 }
 /* the result TLV of a CTL response in out[] */
 static uint32_t ctl_error(void) { assert(out[12] == 0x02 && bbq_rd16(out + 13) == 4); return bbq_rd16(out + 17); }
+
+static void test_qmux_client_id_wrap(void) {
+    struct bbq_bridge b;
+    uint8_t f[32];
+    uint32_t n;
+
+    bbq_init(&b, find_server, (void *)0x1234);
+    n = get_client(f, 1, 0x03);
+    struct bbq_result r = bbq_host(&b, 0, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && r.slot >= 0 && r.cid == 1);
+    struct bbq_client original = b.client[r.slot];
+    n = qmi_request(f, 0x03, original.cid, 0x1234, 0x0024, 0, 0);
+    struct bbq_result queued = bbq_host(&b, 0, f, n, out, sizeof out);
+    assert(queued.action == BBQ_FORWARD && queued.slot == r.slot);
+    assert(bbq_queued_client_current(&b, (unsigned)queued.slot, original.generation));
+
+    for (unsigned i = 0; i < 254; i++) {
+        uint8_t t[5] = {0x01, 2, 0, 0x03, r.cid};
+        n = ctl_request(f, 2, BBQ_CTL_RELEASE_CLIENT_ID, t, sizeof(t));
+        r = bbq_host(&b, 0, f, n, out, sizeof out);
+        assert(r.action == BBQ_REPLY && r.slot == queued.slot && ctl_error() == 0);
+        assert(bbq_next_closing(&b) == queued.slot);
+        bbq_slot_free(&b, (unsigned)r.slot);
+        n = get_client(f, 3, 0x03);
+        r = bbq_host(&b, 0, f, n, out, sizeof out);
+        assert(r.action == BBQ_REPLY && r.slot == queued.slot && ctl_error() == 0);
+    }
+
+    assert(r.cid == original.cid);
+    assert(b.client[r.slot].node == original.node && b.client[r.slot].port == original.port);
+    assert(!bbq_queued_client_current(&b, (unsigned)queued.slot, original.generation));
+    assert(bbq_queued_client_current(&b, (unsigned)r.slot, b.client[r.slot].generation));
+}
 
 static void test_qmux(void) {
     struct bbq_bridge b;
@@ -130,7 +165,7 @@ static void test_qmux(void) {
     { n = qmi_request(f, 0xe2, bsp_cid, 0x0102, 0xb001, 0, 0);
       r = bbq_host(&b, 0, f, n, out, sizeof out);
       assert(r.action == BBQ_PRIVATE && r.slot == bsp && r.message == 0xb001 && r.len == 7);
-      uint32_t m = bbq_private_message(BBQ_RESPONSE, bbq_rd16(f + 7), r.message, r.service, r.cid, BBQ_ERR_NOT_SUPPORTED, 0, 0, out, sizeof out);
+      uint32_t m = bbq_service_message(BBQ_RESPONSE, bbq_rd16(f + 7), r.message, r.service, r.cid, BBQ_ERR_NOT_SUPPORTED, 0, 0, out, sizeof out);
       assert(m == 20 && out[4] == 0xe2 && out[5] == bsp_cid && out[6] == BBQ_RESPONSE && bbq_rd16(out + 7) == 0x0102);
       assert(bbq_rd16(out + 9) == 0xb001 && bbq_rd16(out + 11) == 7 && out[13] == 2 && bbq_rd16(out + 16) == 1 && bbq_rd16(out + 18) == BBQ_ERR_NOT_SUPPORTED); }
 
@@ -159,6 +194,58 @@ static void test_qmux(void) {
     assert(b.client[nas_q2].state == BBQ_OPEN);
     for (int s; (s = bbq_next_closing(&b)) >= 0;) bbq_slot_free(&b, (unsigned)s);
 
+    /* A native caller still gets WDS read and stop access in no-data mode. */
+    n = get_client(f, 18, 0x01);
+    r = bbq_host(&b, 1, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && r.slot >= 0 && ctl_error() == 0);
+    uint8_t wds_cid = r.cid;
+    /* Start Network, Set Autoconnect Settings, and Set LTE Attach PDN List. */
+    const uint16_t write_msgs[] = {0x0020, 0x0051, 0x0093};
+    for (unsigned i = 0; i < sizeof write_msgs / sizeof *write_msgs; i++) {
+        n = qmi_request(f, 0x01, wds_cid, 0x1234, write_msgs[i], 0, 0);
+        b.no_wds = 0;
+        r = bbq_host(&b, 1, f, n, out, sizeof out);
+        assert(r.action == BBQ_FORWARD && r.node == 0 && r.port == 40);
+        b.no_wds = 1;
+        r = bbq_host(&b, 1, f, n, out, sizeof out);
+        assert(r.action == BBQ_REPLY && r.channel == 1 && r.len == 20);
+        assert(out[4] == 0x01 && out[5] == wds_cid && out[6] == BBQ_RESPONSE);
+        assert(bbq_rd16(out + 7) == 0x1234 && bbq_rd16(out + 9) == write_msgs[i]);
+        assert(bbq_rd16(out + 16) == 1 && bbq_rd16(out + 18) == BBQ_ERR_NOT_SUPPORTED);
+        r = bbq_host(&b, 1, f, n, out, 19);
+        assert(r.action == BBQ_DROP);
+    }
+    const uint16_t allowed_msgs[] = {0x0021, 0x0022, 0x002d, 0x0034};
+    for (unsigned i = 0; i < sizeof allowed_msgs / sizeof *allowed_msgs; i++) {
+        n = qmi_request(f, 0x01, wds_cid, 0x1235, allowed_msgs[i], 0, 0);
+        r = bbq_host(&b, 1, f, n, out, sizeof out);
+        assert(r.action == BBQ_FORWARD && r.port == 40);
+    }
+
+    /* No-data sessions may inspect subscriptions, but must not activate or switch them. */
+    const struct { uint8_t service; uint16_t query, write; } subscriptions[] = {
+        {0x0b, 0x002f, 0x0038},
+        {0x0b, 0x002f, 0x0046},
+        {0x2a, 0x004f, 0x004e},
+    };
+    for (unsigned i = 0; i < sizeof subscriptions / sizeof *subscriptions; i++) {
+        uint8_t service = subscriptions[i].service;
+        n = get_client(f, 19, service);
+        r = bbq_host(&b, 0, f, n, out, sizeof out);
+        assert(r.action == BBQ_REPLY && r.slot >= 0 && ctl_error() == 0);
+        uint8_t cid = r.cid;
+        n = qmi_request(f, service, cid, 0x5678, subscriptions[i].write, 0, 0);
+        b.no_wds = 0;
+        assert(bbq_host(&b, 0, f, n, out, sizeof out).action == BBQ_FORWARD);
+        b.no_wds = 1;
+        r = bbq_host(&b, 0, f, n, out, sizeof out);
+        assert(r.action == BBQ_REPLY && r.len == 20 && out[4] == service && out[5] == cid);
+        assert(bbq_rd16(out + 7) == 0x5678 && bbq_rd16(out + 9) == subscriptions[i].write);
+        assert(bbq_rd16(out + 16) == 1 && bbq_rd16(out + 18) == BBQ_ERR_NOT_SUPPORTED);
+        n = qmi_request(f, service, cid, 0x5679, subscriptions[i].query, 0, 0);
+        assert(bbq_host(&b, 0, f, n, out, sizeof out).action == BBQ_FORWARD);
+    }
+
     /* SetDataFormat echoes the link-layer TLV; the power-save requests are accepted and counted */
     { uint8_t t[9] = { 0x01, 1, 0, 0, 0x10, 2, 0, 0x01, 0x00 };
       n = ctl_request(f, 15, BBQ_CTL_SET_DATA_FORMAT, t, 9); }
@@ -171,17 +258,29 @@ static void test_qmux(void) {
     r = bbq_host(&b, 1, f, n, out, sizeof out);
     assert(r.action == BBQ_REPLY && ctl_error() == 0 && b.ctl_accepted == accepted + 1 && b.last_ctl == 0x29);
 
-    /* the UIM server goes: its client on qmux2 is revoked by indication, others stay */
+    /* UIM is withdrawn and returns on the same port before the next poll. */
     n = get_client(f, 17, 0x0b);
     r = bbq_host(&b, 1, f, n, out, sizeof out);
     int uim = r.slot;
     uint8_t uim_cid = r.cid;
-    r = bbq_revoke_next(&b, 0x0b, 0, 42, out, sizeof out);
+    assert(bbq_client_current(&b, &b.client[uim]));
+    uint64_t queued_generation = b.client[uim].generation;
+    uim_generation++;
+    assert(!bbq_client_current(&b, &b.client[uim]));
+    assert(!bbq_queued_client_current(&b, (unsigned)uim, queued_generation));
+    const uint8_t late[] = { BBQ_INDICATION, 0, 0, 0x32, 0, 0, 0 };
+    assert(bbq_modem(&b, (unsigned)uim, 0, 42, late, sizeof(late), out, sizeof(out)).action == BBQ_DROP);
+    r = bbq_host(&b, 1, f, n, out, sizeof out);
+    int current_uim = r.slot;
+    assert(r.action == BBQ_REPLY && current_uim >= 0 && current_uim != uim && r.cid != uim_cid);
+    r = bbq_revoke_stale(&b, (unsigned)uim, out, sizeof out);
     assert(r.action == BBQ_REPLY && r.slot == uim && r.channel == 1 && out[6] == BBQ_CTL_INDICATION);
     assert(bbq_rd16(out + 8) == BBQ_CTL_REVOKE_CLIENT_ID);
     { const uint8_t *v = bbq_tlv(out + 12, bbq_rd16(out + 10), 0x01, &vlen); assert(v && vlen == 2 && v[0] == 0x0b && v[1] == uim_cid); }
-    r = bbq_revoke_next(&b, 0x0b, 0, 42, out, sizeof out);
+    r = bbq_revoke_stale(&b, (unsigned)uim, out, sizeof out);
     assert(r.action == BBQ_DROP && b.client[uim].state == BBQ_CLOSING && b.client[nas_q2].state == BBQ_OPEN);
+    assert(bbq_revoke_stale(&b, (unsigned)current_uim, out, sizeof out).action == BBQ_DROP);
+    assert(bbq_modem(&b, (unsigned)current_uim, 0, 42, late, sizeof(late), out, sizeof(out)).action == BBQ_REPLY);
 
     /* the MPSS restarts: every client is released and the host gets CTL Sync */
     n = bbq_restart(&b, out, sizeof out);
@@ -482,6 +581,7 @@ static void test_sahara_staging(void) {
 
 int main(void) {
     test_qmux();
+    test_qmux_client_id_wrap();
     test_board();
     test_device_tree_node();
     test_sahara();
@@ -525,7 +625,7 @@ def check_node_order():
 
 def check_start_channel(tmp):
     bridge = (IOKIT / "AnnibaleBaseband.cpp").read_text()
-    helpers = bridge[bridge.index("static void\nbb_copy_reference"):bridge.index("static void\nbb_finish_read")]
+    helpers = bridge[bridge.index("static void\nbb_copy_reference"):bridge.index("static bool\nbb_finish_read")]
     clients = (IOKIT / "AnnibaleBasebandClients.inc").read_text()
     dispatch = clients[clients.index("IOReturn\nAppleBasebandPCIUserClient::externalMethod"):].split("\n}\n", 1)[0] + "\n}\n"
     source = r'''
@@ -549,7 +649,7 @@ struct IOExternalMethodArguments {
 };
 struct IOExternalMethodDispatch {};
 struct OSObject {};
-struct bb_channel { unsigned openers, opens, start_calls; };
+struct bb_channel { unsigned openers, peak_openers, opens, start_calls, start_errors; };
 static bb_channel bb_ch[1];
 static uint64_t bb_images;
 static int bb_lock;
@@ -626,6 +726,7 @@ int main() {
     fail_send = true;
     assert(call() == kIOReturnIPCError);
     assert(!owned && sends == 3 && releases == 2 && mig_releases == 1);
+    assert(bb_ch[0].start_calls == 4 && bb_ch[0].start_errors == 1);
 }
 '''
     src = Path(tmp) / "start-channel.cpp"
@@ -661,7 +762,8 @@ def check_sahara_staging():
     # bootstage property window on the control service
     assert 'setProperty("bootstage"' in clients and "OSNumber::withNumber" in clients
     # SBL->AMSS when the image transfer completes
-    assert "bb_sahara_stage_complete();" in cpp and "if (bb_sahara.state == BBS_COMPLETE)" in cpp
+    write = grab(clients, "AppleBasebandPCIUserClient::write")
+    assert write.index("bb_host_write(") < write.index("IOLockUnlock(bb_lock);") < write.index("bb_sahara_stage_complete();")
     complete = clients[clients.index("bb_sahara_stage_complete(void)\n{"):].split("\n}\n", 1)[0]
     assert "bbs_stage_on_complete" in complete
     # forward declarations precede the #include of Clients.inc
@@ -686,20 +788,19 @@ def grab(text, name):
 
 
 def check_shared_open_read(tmp):
-    """The open->read read-trigger contract: stock shares one channel across pci_client and pci_bh.
+    """Two clients sharing one Sahara channel should receive one Hello per exchange.
 
-    The bottom-half client opens and posts the Hello read separately from the top-half client. With the old single-owner
-    gate the bh open returned ExclusiveAccess and its read returned NotOpen, so Hello queued unconsumed (round 2: sahara
-    opens 16, reads 0). The fix lets a second opener succeed and any client read an open channel. This exercises the real
-    open/read/close/queue/completion source, including the Hello response and last close.
+    Exercise the bridge's open, read, completion and close paths, including
+    the Hello response and the final close.
     """
     cpp = (IOKIT / "AnnibaleBaseband.cpp").read_text()
     clients = (IOKIT / "AnnibaleBasebandClients.inc").read_text()
     structs = cpp[cpp.index("struct bb_frame {"):cpp.index("struct bb_tx {")]
     funcs = "\n".join(grab(cpp, n) for n in (
-        "bb_push", "bb_pop", "bb_sahara_open", "bb_host_write", "bb_copy_reference", "bb_is_async", "bb_reply",
+        "bb_push", "bb_pop", "bb_frame_ready", "bb_sahara_open", "bb_host_write", "bb_copy_reference", "bb_is_async", "bb_reply",
         "bb_finish_read", "bb_complete", "bb_detach_reads"))
     read_m = grab(clients, "AppleBasebandPCIUserClient::read")
+    write_m = grab(clients, "AppleBasebandPCIUserClient::write")
     close_m = grab(clients, "AppleBasebandPCIUserClient::cancelReads")
     dispatch = clients[clients.index("IOReturn\nAppleBasebandPCIUserClient::externalMethod"):].split("\n}\n", 1)[0] + "\n}\n"
 
@@ -710,6 +811,7 @@ def check_shared_open_read(tmp):
 #include <cstdlib>
 #include <cstdio>
 #include "annibale_bb_board.h"
+#include "annibale_bb_qmux.h"
 #include "annibale_bb_sahara.h"
 constexpr uint32_t BB_FRAME_MAX = 65536u, BB_QUEUE = 1024u, BB_READS = 8u, BB_SYNC_READ_SECONDS = 30u;
 using IOReturn = int;
@@ -733,8 +835,13 @@ struct IOExternalMethodArguments {
 struct IOExternalMethodDispatch {};
 struct OSObject {};
 static int bb_lock;
-static void IOLockLock(int) {}
-static void IOLockUnlock(int) {}
+static bool locked, scheduled;
+static void bb_complete(unsigned, unsigned);
+static void IOLockLock(int) { assert(!locked); locked = true; }
+static void IOLockUnlock(int) {
+    assert(locked); locked = false;
+    if (scheduled) { scheduled = false; bb_complete(0, 0); }
+}
 static void IOLockWakeup(int, void *, bool) {}
 static int IOLockSleepDeadline(int, void *, uint64_t, int) { return THREAD_TIMED_OUT; }
 static void clock_interval_to_deadline(uint32_t, int, uint64_t *d) { *d = 0; }
@@ -754,17 +861,27 @@ struct IOMemoryDescriptor {
     void complete() {}
     void release() { delete this; }
 };
-static void bb_complete(unsigned, unsigned);
 using thread_call_param_t = unsigned;
 using thread_call_t = void *;
 static thread_call_t bb_complete_call = (thread_call_t)1;
-static void thread_call_enter(thread_call_t) { bb_complete(0, 0); }
+static void thread_call_enter(thread_call_t) { assert(locked); scheduled = true; }
 static uint8_t bb_out[BB_FRAME_MAX];
 static struct bbs_dev bb_sahara;
 static uint64_t bb_images;
 static void bb_host_qmux(uint32_t, const uint8_t *, uint32_t) {}
-static void bb_sahara_stage_complete(void) {}
+static unsigned stage_completions;
+static void bb_sahara_stage_complete(void) {
+    IOLockLock(bb_lock);
+    ++stage_completions;
+    IOLockUnlock(bb_lock);
+}
 static void bb_enter_sbl(void) {}
+static uint8_t *bb_copy_in(task_t, uint64_t, uint32_t) { return nullptr; }
+static uint8_t *bb_copy_struct(IOExternalMethodArguments *args, uint32_t *len) {
+    *len = args->structureInputSize;
+    auto *copy = static_cast<uint8_t *>(malloc(*len));
+    return static_cast<uint8_t *>(memcpy(copy, args->structureInput, *len));
+}
 static IOReturn bb_copy_out(IOExternalMethodArguments *, const uint8_t *, uint32_t) { return kIOReturnSuccess; }
 struct AnnibaleBBAsync {
     static IOReturn send(OSAsyncReference64, IOReturn result, io_user_reference_t *args, uint32_t) {
@@ -774,7 +891,7 @@ struct AnnibaleBBAsync {
 struct IOUserClient { static IOReturn releaseAsyncReference64(OSAsyncReference64) { return kIOReturnSuccess; } };
 template<class T> static void OSSafeReleaseNULL(T *&p) { if (p) { p->release(); p = nullptr; } }
 '''
-    glue = structs + "\nstatic bb_channel bb_ch[BBB_CHANNEL_COUNT];\n" + funcs + "\n"
+    glue = structs + "\nstatic bb_channel bb_ch[BBB_CHANNEL_COUNT];\nstatic bbq_bridge bb_qmux;\n" + funcs + "\n"
     ucclass = r'''
 class AppleBasebandPCIUserClient {
 public:
@@ -784,13 +901,13 @@ public:
     uint64_t fReadEpoch = 0;
     void cancelReads(bool);
     IOReturn read(IOExternalMethodArguments *);
-    IOReturn write(IOExternalMethodArguments *) { return kIOReturnSuccess; }
+    IOReturn write(IOExternalMethodArguments *);
     IOReturn readRegister(IOExternalMethodArguments *) { return kIOReturnSuccess; }
     static IOReturn releaseAsyncReference64(OSAsyncReference64) { return kIOReturnSuccess; }
     IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *, OSObject *, void *);
 };
 '''
-    body = read_m + "\n" + close_m + "\n" + dispatch + "\n"
+    body = read_m + "\n" + write_m + "\n" + close_m + "\n" + dispatch + "\n"
     helpers = r'''
 static uint64_t ref_store[8];
 static IOExternalMethodArguments mkread(uint64_t addr, uint64_t len) {
@@ -804,10 +921,15 @@ static IOReturn open_uc(AppleBasebandPCIUserClient &c) {
     IOExternalMethodArguments a{}; uint64_t opt = 0; a.scalarInputCount = 1; a.scalarInput = &opt;
     return c.externalMethod(BBB_IF_OPEN, &a, nullptr, nullptr, nullptr);
 }
+static IOReturn write_uc(AppleBasebandPCIUserClient &c, void *data, uint32_t len) {
+    IOExternalMethodArguments args{};
+    args.structureInput = data; args.structureInputSize = len;
+    return c.externalMethod(BBB_IF_WRITE, &args, nullptr, nullptr, nullptr);
+}
 '''
     scenario_fixed = helpers + r'''
 int main() {
-    AppleBasebandPCIUserClient top, bh;   /* pci_client and pci_bh: two connections, one sahara channel */
+    AppleBasebandPCIUserClient top, bh;
     bb_channel *ch = &bb_ch[BBB_SAHARA];
     { auto a = mkread(0x1000, 48); assert(bh.read(&a) == kIOReturnNotOpen); }   /* read before any open */
     assert(ch->rd_notopen == 1 && ch->reads_posted == 0);
@@ -818,17 +940,26 @@ int main() {
     assert(ch->reads_posted == 1 && ch->count == 0 && completions == 1);
     assert(captured_len == 48 && bbs_rd32(captured) == BBS_CMD_HELLO);
     { uint8_t hr[48] = {0}; bbs_wr32(hr, BBS_CMD_HELLO_RESP); bbs_wr32(hr + 4, 48);
-      bb_host_write(BBB_SAHARA, hr, 48); }            /* top writes HelloResponse -> device ReadData */
+      assert(write_uc(top, hr, sizeof(hr)) == kIOReturnSuccess); }
     assert(ch->count == 1);
     { auto a = mkread(0x2000, 20); assert(bh.read(&a) == kIOReturnSuccess); }
     assert(ch->reads_posted == 2 && captured_len == 20 && bbs_rd32(captured) == BBS_CMD_READ_DATA
            && bbs_rd32(captured + 8) == BBS_IMAGE_ID);
+    uint8_t image[BBS_CHUNK] = {};
+    assert(write_uc(top, image, sizeof(image)) == kIOReturnSuccess && stage_completions == 0);
+    { auto a = mkread(0x2000, 16); assert(bh.read(&a) == kIOReturnSuccess); }
+    assert(captured_len == 16 && bbs_rd32(captured) == BBS_CMD_END_IMAGE);
+    uint8_t done[8] = {}; bbs_wr32(done, BBS_CMD_DONE); bbs_wr32(done + 4, sizeof(done));
+    assert(write_uc(top, done, sizeof(done)) == kIOReturnSuccess && stage_completions == 1);
+    { auto a = mkread(0x2000, 12); assert(bh.read(&a) == kIOReturnSuccess); }
+    assert(captured_len == 12 && bbs_rd32(captured) == BBS_CMD_DONE_RESP);
     { auto a = mkread(0x3000, 64); assert(bh.read(&a) == kIOReturnSuccess); }   /* a pending bh read */
     assert(ch->reads_waiting == 1);
     top.cancelReads(true);
     assert(ch->openers == 1 && ch->reads_waiting == 1);   /* top close leaves the bh read pending */
     bh.cancelReads(true);
-    assert(ch->openers == 0 && ch->reads_waiting == 0);   /* last close aborts the remaining read */
+    assert(ch->openers == 0 && ch->peak_openers == 2 && ch->reads_waiting == 0);
+    assert(ch->reads_posted == 5 && ch->reads_completed == 4);   /* aborted reads are not deliveries */
     assert(open_uc(top) == kIOReturnSuccess);
     assert(open_uc(top) == kIOReturnSuccess && ch->openers == 1 && ch->count == 1);
     top.cancelReads(true);

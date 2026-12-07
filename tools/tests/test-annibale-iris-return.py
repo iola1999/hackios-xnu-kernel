@@ -211,7 +211,8 @@ static void loader_panic_sync_ufs(const char *reason, unsigned flags)
     assert(!strcmp(reason, "loader_return") && flags == 1 && stopped == 1);
     save_calls++;
 }
-static void annibale_ufs_quiesce(void) { }
+static unsigned ufs_calls;
+static bool annibale_ufs_quiesce(void) { ufs_calls++; return !named("ufs_unquiesced"); }
 static void adreno8_return_quiesce(void) { }
 static void annibale_wifi_quiesce(void) { }
 static void annibale_haptic_quiesce(void) { }
@@ -219,7 +220,9 @@ static void annibale_torch_quiesce(void) { }
 static bool annibale_camera_return_quiesce(void) { return !named("camera_unquiesced"); }
 static bool annibale_modem_return_quiesce(void) { return true; }
 static void MiniIOMobileFramebufferPowerOff(void) { display_calls++; }
-static void MiniIOMobileFramebufferQuiesce(void) { display_calls++; }
+static bool MiniIOMobileFramebufferQuiesce(void) { display_calls++; return !named("display_unquiesced"); }
+#define GENERIC_GIC_V3_IRQ 1
+static bool gic_v3_its_queue_close(void) { return !named("its_unquiesced"); }
 static void hv_wdt_pet_NOW(void) { }
 static void loader_jump(uint64_t reason, uint64_t code)
 {
@@ -258,7 +261,8 @@ int main(int argc, char **argv)
         g_iris.mmio = 3;
     }
     bool expected = true;
-    if (named("never_started") || named("camera_unquiesced")) {
+    if (named("never_started") || named("camera_unquiesced") ||
+        named("display_unquiesced") || named("its_unquiesced") || named("ufs_unquiesced")) {
         g_iris.pas_shutdown_required = g_iris.pas_authed = false;
         g_iris.smmu_owned = g_iris.smmu_ready = false;
         g_iris.dma_shutdown_unconfirmed = false;
@@ -291,7 +295,8 @@ int main(int argc, char **argv)
         named("sctlr_rejected") || named("tlb_timeout")) expected = false;
     auth_case = !strncmp(case_name, "auth_", 5);
     bool want_shutdown = !named("never_started") && !named("smmu_only") &&
-        !named("previously_shutdown") && !named("camera_unquiesced") && !named("stop_timeout");
+        !named("previously_shutdown") && !named("camera_unquiesced") && !named("stop_timeout") &&
+        !named("display_unquiesced") && !named("its_unquiesced") && !named("ufs_unquiesced");
     if (auth_case) {
         g_iris.pas_authed = g_iris.pas_shutdown_required = false;
         g_iris.dma_shutdown_unconfirmed = false;
@@ -307,14 +312,16 @@ int main(int argc, char **argv)
     }
     bool want_dma_retained = (g_iris.dma_shutdown_unconfirmed || want_shutdown) && !expect_power_off;
     bool want_cam_retained = named("camera_unquiesced");
-    bool want_normal_return = expected && !want_dma_retained && !want_cam_retained;
+    uint64_t want_return_code = !expected || want_dma_retained ? 9u : want_cam_retained ? 10u :
+        named("its_unquiesced") ? 11u : named("display_unquiesced") ? 12u : named("ufs_unquiesced") ? 13u : 0u;
     bool original_required = g_iris.pas_shutdown_required;
     memcpy(initial, registers, sizeof(registers));
     loader_return();
-    assert(stopped == 1 && save_calls == 1 && display_calls == 1);
+    assert(stopped == 1 && save_calls == 1 && display_calls == !named("stop_timeout"));
+    assert(ufs_calls == !named("stop_timeout"));
     if (expect_power_off) assert(domains_off == 3 && noc_acks == 3);
-    assert(return_reason == (want_normal_return ? 0u : 3u));
-    assert(return_code == (want_normal_return ? 0u : (want_cam_retained ? 10u : 9u)));
+    assert(return_reason == (want_return_code == 0 ? 0u : 3u));
+    assert(return_code == want_return_code);
     assert(shutdown_calls == (want_shutdown ? 1u : 0u));
     assert(g_iris.dma_shutdown_unconfirmed == want_dma_retained);
     assert(g_iris.table_count == 1 && g_iris.tables[0].kva == (uintptr_t)retained);
@@ -328,8 +335,7 @@ int main(int argc, char **argv)
     } else {
         assert(!g_iris.pas_shutdown_required && !g_iris.pas_authed);
         assert(g_iris.smmu_owned == !expected);
-        if (expected && !named("never_started") && !named("previously_shutdown") &&
-            !named("camera_unquiesced")) {
+        if (expected && (want_shutdown || named("smmu_only"))) {
             assert(registers[0x82cu / 4u] == 0x80001940u);
             assert(registers[0x830u / 4u] == 0x80001947u);
             assert(registers[0xc2cu / 4u] == 0x20300u);
@@ -368,7 +374,7 @@ CASES = ['never_started', 'smmu_only', 'pending_auth', 'authed_only', 'success',
          'sctlr_rejected', 'tlb_timeout', 'tlb_delayed', 'auth_success',
          'auth_init_fail', 'auth_mem_fail', 'auth_transport_fail', 'auth_firmware_fail',
          'camera_unquiesced', 'power_off', 'pipe_busy', 'noc_timeout', 'domain_timeout', 'clock_invalid',
-         'stop_timeout']
+         'stop_timeout', 'display_unquiesced', 'its_unquiesced', 'ufs_unquiesced']
 
 
 def function(source, name):
@@ -447,9 +453,9 @@ def verify(args, directory):
         name = 'auth_request_unrecorded'
         results['variants'][name] = run(args.source_root, modified, returning, directory / name)
         if all(c['passed'] for c in results['variants'][name]): failures.append(name + '_accepted')
-        old = 'loader_jump((iris_quiesced && cam_quiesced && modem_quiesced) ? 0 : 3,\n\t    !iris_quiesced ? 9 : (!cam_quiesced ? 10 : (modem_quiesced ? 0 : 4)));'
+        old = 'loader_jump(held_device == 0 ? 0 : 3, held_device);'
         if returning.count(old) != 1: raise AssertionError('Loader reason boundary changed')
-        modified = returning.replace(old, '(void)iris_quiesced; (void)cam_quiesced; (void)modem_quiesced; loader_jump(0, 0);')
+        modified = returning.replace(old, '(void)held_device; loader_jump(0, 0);')
         name = 'discard_resource_failure'
         results['variants'][name] = run(args.source_root, hardware, modified, directory / name)
         if all(c['passed'] for c in results['variants'][name]): failures.append(name + '_accepted')

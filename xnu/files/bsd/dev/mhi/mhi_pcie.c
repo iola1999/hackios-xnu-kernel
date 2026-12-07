@@ -94,6 +94,8 @@ extern void loader_log_line(const char *line);
 extern bool disable_serial_output;
 extern bool disable_kprintf_output;
 extern uint64_t mhi_pcie_get_sink_pa(void);
+extern bool gic_v3_spi_state(uint32_t intid, unsigned *enabled, unsigned *pending);
+extern int gic_v3_spi_route_report(uint32_t intid, const char *label, char *text, unsigned size);
 void mhi_pcie_msi_init(uint64_t msi_phys);
 
 static bool leaving;
@@ -167,6 +169,11 @@ wr(vm_offset_t address, uint32_t value)
 #define PCIE_MSI_INTR_MASK(g)     (0x082c + (g) * 12)
 #define PCIE_MSI_INTR_STATUS(g)   (0x0830 + (g) * 12)
 #define PCIE_MSI_PHYS             0x40200000UL      /* dedicated MSI address outside WCN7850 BAR0 (0x40400000) */
+#define PARF_INT_ALL_STATUS       0x0224
+#define PARF_INT_ALL_MASK         0x022c
+#define PARF_INT_ALL_2_STATUS     0x0500
+#define PARF_INT_ALL_2_MASK       0x0508
+#define PCIE_GLOBAL_INTID         172             /* int_global_int, level high */
 
 /*
  * The clock controller's power domains for root complex 0: gcc_pcie_0_gdsc at 0x6b004 and
@@ -325,18 +332,23 @@ domain_state(uint32_t value)
 
 /* Whether the root complex's registers may be read: both domains on and the needed clocks running. */
 static bool
-show_power(void)
+pcie_regs_readable(bool report)
 {
 	uint32_t a = rd(gcc + GDSC_PCIE0), b = rd(gcc + GDSC_PCIE0_PHY);
 	bool readable = (a & GDSC_PWR_ON) && (b & GDSC_PWR_ON);
 
-	printf("pcie: the clock controller's PCIe power domains: root complex %#010x is %s, the phy %#010x is %s\n",
-	    a, domain_state(a), b, domain_state(b));
-	for (unsigned i = 0; i < sizeof(pcie0_clocks) / sizeof(pcie0_clocks[0]); i++) {
+	if (report) {
+		printf("pcie: the clock controller's PCIe power domains: root complex %#010x is %s, the phy %#010x is %s\n",
+		    a, domain_state(a), b, domain_state(b));
+	}
+	unsigned clocks = report ? sizeof(pcie0_clocks) / sizeof(pcie0_clocks[0]) : PCIE0_CLOCKS_NEEDED;
+	for (unsigned i = 0; i < clocks; i++) {
 		uint32_t cbcr = rd(gcc + pcie0_clocks[i].offset);
 
-		printf("pcie: clock %s (CBCR %#lx) %#010x: %s\n", pcie0_clocks[i].name,
-		    (unsigned long)(GCC_PHYS + pcie0_clocks[i].offset), cbcr, (cbcr & CBCR_CLK_OFF) ? "off" : "running");
+		if (report) {
+			printf("pcie: clock %s (CBCR %#lx) %#010x: %s\n", pcie0_clocks[i].name,
+			    (unsigned long)(GCC_PHYS + pcie0_clocks[i].offset), cbcr, (cbcr & CBCR_CLK_OFF) ? "off" : "running");
+		}
 		if (i < PCIE0_CLOCKS_NEEDED && (cbcr & CBCR_CLK_OFF)) {
 			readable = false;
 		}
@@ -574,7 +586,7 @@ mhi_pcie_msi_init(uint64_t msi_phys)
 		wr(dm_core + PCIE_MSI_INTR_MASK(g), 0);
 		wr(dm_core + PCIE_MSI_INTR_STATUS(g), 0xffffffffu);
 	}
-	printf("pcie: RC0 DesignWare MSI receiver initialized at target %#llx (GICv3 edge SPI INTID 181..184)\n",
+	printf("pcie: RC0 DesignWare MSI receiver initialized at target %#llx\n",
 	    (unsigned long long)msi_phys);
 }
 
@@ -594,6 +606,34 @@ mhi_pcie_msi_ack(unsigned g, uint32_t mask)
 		return;
 	}
 	wr(dm_core + PCIE_MSI_INTR_STATUS(g), mask);
+}
+
+int
+mhi_pcie_msi_report(char *text, unsigned size)
+{
+	unsigned enabled, pending, intx_pending = 0, intx_enabled = 0;
+	char route[240];
+
+	if (!mhi_pcie_radio() || gcc == 0 || parf == 0 || dm_core == 0 ||
+	    !pcie_regs_readable(false) || !gic_v3_spi_state(PCIE_GLOBAL_INTID, &enabled, &pending) ||
+	    gic_v3_spi_route_report(PCIE_GLOBAL_INTID, "global", route, sizeof(route)) < 0) {
+		return -1;
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		unsigned e, p;
+		if (!gic_v3_spi_state(181 + i, &e, &p)) {
+			return -1;
+		}
+		intx_enabled |= e << i;
+		intx_pending |= p << i;
+	}
+	return snprintf(text, size,
+	    "dw_status=%#x dw_enable=%#x dw_mask=%#x parf_status=%#x parf_mask=%#x "
+	    "global_enable=%u global_pending=%u intx_enabled=%#x intx_pending=%#x "
+	    "parf2_status=%#x parf2_mask=%#x %s",
+	    mhi_pcie_msi_status(0), rd(dm_core + PCIE_MSI_INTR_ENABLE(0)), rd(dm_core + PCIE_MSI_INTR_MASK(0)),
+	    rd(parf + PARF_INT_ALL_STATUS), rd(parf + PARF_INT_ALL_MASK), enabled, pending, intx_enabled, intx_pending,
+	    rd(parf + PARF_INT_ALL_2_STATUS), rd(parf + PARF_INT_ALL_2_MASK), route);
 }
 
 static void
@@ -760,7 +800,7 @@ read_apps_smmu_header(void)
 	uint32_t scr0, gbpa, gfsr, gfsynr0, gfsynr1, idr0, idr1;
 
 	mhi_pcie_pause("step 6: map apps SMMU global registers");
-	if (!show_power() || !(rd(dm_core + PCIE20_LINKCTRLSTATUS) & LINK_ACTIVE) ||
+	if (!pcie_regs_readable(true) || !(rd(dm_core + PCIE20_LINKCTRLSTATUS) & LINK_ACTIVE) ||
 	    ep_vendor != WCN_VENDOR || ep_device != WCN7850_DEVICE) {
 		printf("pcie: step 6: PCIe power, link or endpoint check failed; apps SMMU left unread\n");
 		return;
@@ -816,7 +856,7 @@ read_mhi_boot(vm_offset_t mhi, uint32_t where)
 	uint32_t bhi, bhie;
 
 	mhi_pcie_pause("step 5: BHI, BHIe and RID-to-SID registers");
-	if (!show_power()) {
+	if (!pcie_regs_readable(true)) {
 		printf("pcie: step 5: power or clocks unavailable; stopped\n");
 		return;
 	}
@@ -1027,7 +1067,7 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 	mhi_pcie_pause("read the clock controller");
-	readable = show_power();
+	readable = pcie_regs_readable(true);
 	for (unsigned i = 0; i < sizeof(card_pins) / sizeof(card_pins[0]); i++) {
 		char what[48];
 
@@ -1046,7 +1086,7 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 			printf("pcie: the power-up stopped; nothing more is read\n");
 			goto out;
 		}
-		readable = show_power();
+		readable = pcie_regs_readable(true);
 	}
 	if (!readable) {
 		printf("pcie: root complex 0 is powered down or unclocked, so its registers are left unread;\n"
@@ -1083,7 +1123,8 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 			/* (the driver asks for the WLFW service before it powers the card up and the router has a link) */
 			radio_card = card;
 			annibale_qmi_set_transport(&annibale_qrtr);
-			printf("pcie: step 10: the driver starts (annibale_lx.c): %d\n", annibale_lx_start());
+			int error = annibale_lx_start();
+			printf("pcie: step 10: the driver starts (annibale_lx.c): %d\n", error);
 		} else if (mhi_pcie_firmware(&card) && steps >= 8 && mhi_pcie_ipcr() && steps >= 9) {
 			mhi_pcie_wlfw();
 		}

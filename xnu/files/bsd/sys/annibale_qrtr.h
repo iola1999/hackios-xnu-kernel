@@ -55,7 +55,8 @@ extern const struct annibale_qrtr_ops annibale_qrtr;
 void annibale_qrtr_attach(int (*send)(const void *data, uint32_t length));
 void annibale_qrtr_input(const void *data, uint32_t length);
 void annibale_qrtr_fresh(void);
-int annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port);
+/* Returns the selected announcement's generation, or zero if the service is absent. */
+uint64_t annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port);
 
 struct annibale_qrtr_counts {
 	uint32_t peer;                          /* the other side's node, 0 before it has sent anything */

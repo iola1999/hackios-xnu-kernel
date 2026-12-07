@@ -88,6 +88,7 @@ void annibale_cpufreq_init(void);       /* ... on annibale: cpufreq=1 a governor
 void annibale_cpufreq_touch(void);      /* a touch: the governor's boost */
 bool annibale_gpu_temperature(int32_t *tenths); /* the hottest GPU sensor; false without cpufreq=N or a valid reading */
 uint64_t annibale_cpufreq_touched(void);        /* mach_absolute_time() of the last touch, 0 for none */
+void AnnibaleGPUIdleSpeed(void);                /* iokit/Kernel/AnnibaleGPU.cpp: lowers an idle A830's speed vote */
 void annibale_freeze_check(uint64_t touched);    /* bsd/dev/annibale_threads.c: thread dumps when a touched screen gets no frame */
 uint32_t annibale_touch_unread(void);              /* bsd/dev/annibale_input.c: touch samples the input service has not read */
 uint64_t annibale_touch_last(void);                /* ... mach_absolute_time() of the last finger sample (no buttons), 0 for none */

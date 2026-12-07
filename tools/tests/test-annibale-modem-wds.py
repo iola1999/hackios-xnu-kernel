@@ -60,7 +60,6 @@ static struct {
     modem_status = { .reg_state = 1, .state = MODEM_STATE_REGISTERED };
 static uint16_t dms_pending_txn, dms_pending_message;
 static uint8_t dms_retry_count;
-static bool uim_requeried_online;
 static unsigned ipa_count, modem_lock;
 static uint32_t ipa_ip, ipa_mask;
 static void modem_sync_sysctls(void) { assert(modem_lock == 1); }
@@ -73,8 +72,9 @@ static struct {
     unsigned role;
     uint64_t ready, serving_ready, system_info_deadline;
     uint16_t system_info_txn, slots_txn;
-    bool system_info_attempted, refresh_card_after_mapping;
+    bool system_info_attempted, refresh_card_after_mapping, card_after_dms_online;
 } nas_trace;
+static struct { enum { ENROLL_UNUSED, ENROLL_REREAD } phase; } modem_enroll;
 static bool nas_trace_enabled;
 static bool modem_nas_trace_enabled(void) { return nas_trace_enabled; }
 static void modem_nas_trace_log(const char *event, unsigned port, unsigned txn, unsigned value)
@@ -91,6 +91,7 @@ static void modem_nas_trace_rx(uint32_t node, uint32_t port, uint16_t txn, const
 }
 static uint16_t modem_uim_config_txn;
 static void modem_pin_invalidate(bool session) { assert(session); }
+static void modem_nas_trace_dms_lost(void) { assert(modem_lock); }
 static bool modem_pin_wds_ready(void) { return true; }
 static void modem_nas_trace_service(unsigned slot, bool arrived, uint32_t node, uint32_t port)
 {
@@ -100,6 +101,8 @@ static void modem_nas_trace_service(unsigned slot, bool arrived, uint32_t node, 
 #define QRTR_NODE_MPSS 0u
 static bool rmtfs_diag_waiting_for_card(void) { return false; }
 static void rmtfs_diag_first_card(uint16_t message) { (void)message; }
+static void modem_nas_subscription_invalidate(const char *reason) { (void)reason; }
+static void modem_pdc_invalidate(const char *reason) { (void)reason; }
 static void annibale_ipa_configure_v4(uint32_t ip, uint32_t gw, uint32_t mask,
     uint32_t dns1, uint32_t dns2, uint32_t mtu)
 {
@@ -118,7 +121,7 @@ static uint64_t wds_pending_deadline, now;
 static bool wds_data_wanted = true, loc_reg_ok, loc_probe_started;
 static const uint8_t loc_start_tlvs[] = { 0 };
 static uint16_t sent[16];
-static unsigned sent_count, nas_count;
+static unsigned sent_count, nas_count, loc_starts, modem_loc_probe_arg;
 
 #define NSEC_PER_SEC 1000000000u
 static uint64_t mach_absolute_time(void) { return now; }
@@ -161,6 +164,11 @@ static int modem_qmi_send(unsigned slot, uint16_t message, const void *tlvs, uin
     }
     if (slot == SLOT_UIM) {
         qmi_slots[slot].next_txn++;
+        return 0;
+    }
+    if (slot == SLOT_LOC) {
+        assert(message == QMI_LOC_START);
+        loc_starts++;
         return 0;
     }
     assert(slot == SLOT_WDS && sent_count < sizeof(sent) / sizeof(sent[0]));
@@ -259,8 +267,10 @@ static void check_endpoint(void)
         assert(wds_pending_txn == settings_txn && wds_pending_deadline == deadline && ipa_count == previous);
         receive_wds(0, first, settings_txn, QMI_WDS_GET_RUNTIME_SETTINGS, settings, sizeof(settings));
         assert(ipa_count == previous + 1 && ipa_ip == 0xc0000208 && wds_pkt_handle == 42);
+        unsigned before_repeat = sent_count;
         modem_qmi_server_cb(ctx, true, 1, 1, 1, QRTR_NODE_MPSS, first);
-        assert(ipa_count == previous + 1 && wds_pkt_handle == 42);
+        modem_wds_poll();
+        assert(ipa_count == previous + 1 && wds_pkt_handle == 42 && sent_count == before_repeat);
         slot->queried = false;
         modem_wds_poll();
         uint16_t stale_txn = wds_pending_txn;
@@ -564,7 +574,13 @@ static void check_manual(void)
     assert(sent_count == 0 && wds_refresh == WDS_REFRESH_NONE);
     modem_no_wds_arg = 1;
     assert(modem_wds_request(true) == ENOTSUP && !wds_data_wanted);
+    modem_wds_manual_arg = 0;
+    assert(modem_wds_request(true) == ENOTSUP && !wds_data_wanted && sent_count == 0);
     modem_no_wds_arg = 0;
+    modem_bb_arg = 1;
+    assert(modem_wds_request(true) == ENOTSUP && !wds_data_wanted && sent_count == 0);
+    modem_bb_arg = 0;
+    modem_wds_manual_arg = 1;
     assert(modem_wds_request(true) == 0 && wds_data_wanted);
     assert(sent_count == 1 && sent[0] == QMI_WDS_START_NET_IF);
     const uint8_t start_rejected[] = { 2, 4, 0, 1, 0, 70, 0 };
@@ -1139,6 +1155,16 @@ int main(int argc, char **argv)
     puts("PASS: standalone WDS lifecycle, IPv4 publication and boot suppression");
     check_read_only_wds();
     check_wds_registration_phases();
+    modem_no_wds_arg = 1;
+    qmi_slots[SLOT_LOC] = (struct qmi_svc_slot){ .online = true, .queried = true };
+    loc_reg_ok = true;
+    modem_qmi_poll_services();
+    assert(loc_starts == 0 && !loc_probe_started);
+    modem_loc_probe_arg = 1;
+    modem_qmi_poll_services();
+    modem_qmi_poll_services();
+    assert(loc_starts == 1 && loc_probe_started && loc_stop_tick == modem_tick + 600u);
+    puts("PASS: automatic LOC start is opt-in and bounded");
     return 0;
 }
 '''

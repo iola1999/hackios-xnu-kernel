@@ -464,9 +464,10 @@ static int64_t host_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t 
 
 {discovery_inc}
 
-static uint32_t modem_boot_arg, modem_bb_arg, modem_uim_extended_arg, modem_no_wds_arg;
+static uint32_t modem_boot_arg, modem_bb_arg, modem_uim_extended_arg, modem_no_wds_arg, modem_enroll_arg;
 static uint32_t modem_nas_trace_arg, modem_pin_verify_arg, modem_uim_config_arg, modem_nas_system_info_arg, nas_subscription_arg;
-static uint32_t modem_wds_manual_arg, boot_manual, boot_bb, boot_no_wds = 1;
+static uint32_t modem_nas_usage_arg;
+static uint32_t modem_wds_manual_arg, modem_loc_probe_arg, boot_manual, boot_bb, boot_no_wds = 1;
 static bool wds_data_wanted = true;
 static bool bb_started;
 static void annibale_bb_start(void) {{ bb_started = true; }}

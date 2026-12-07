@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host ASan+UBSan test for G8 IOMFB selectors (18/78/88) and S6 l10r_to_bgra conversion."""
+"""Host ASan+UBSan test for IOMFB selectors and S6 l10r_to_bgra conversion."""
 from pathlib import Path
 import re
 import subprocess
@@ -32,6 +32,7 @@ HARNESS = r"""
 
 #define kIOReturnSuccess 0
 #define kIOReturnBadArgument (-536870206)
+#define kIOReturnIOError (-536870198)
 #define kFBNotifyTypes 8
 #define kFBNotifyVSync 5
 #define kFBColorID 1
@@ -87,14 +88,27 @@ typedef struct {
 static uint64_t gFBLogged[2];
 static uint8_t gFBCalls[128];
 static uint32_t gFBTrace = 0;
+static uint32_t gFBIdleProbe = 0;
 static uint32_t gFBPitch = 460;
 static bool gTouchLat = false;
 static unsigned gNotImplLogs = 0;
+static unsigned resumeCalls = 0;
+static bool resumeOK = true;
+static constexpr uint32_t kMillisecondScale = 1000000u;
+struct FakeCall { uint64_t pendingDeadline; };
 
 static void IOLockLock(IOLock *l) { (void)l; }
 static void IOLockUnlock(IOLock *l) { (void)l; }
 static uint64_t mach_absolute_time(void) { return 12345678ULL; }
 static uint64_t micros(uint64_t t) { return t; }
+static void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline)
+{
+    *deadline = mach_absolute_time() + (uint64_t)interval * scale;
+}
+static void thread_call_cancel(FakeCall *call) { call->pendingDeadline = 0; }
+static void thread_call_enter_delayed(FakeCall *call, uint64_t deadline) { call->pendingDeadline = deadline; }
+static bool flip_resume_probe(const char *) { resumeCalls++; return resumeOK; }
+static void annibale_touch_display_power(bool) {}
 static void proc_selfname(char *b, int n) { snprintf(b, (size_t)n, "test"); }
 static int proc_selfpid(void) { return 1; }
 static int proc_pid(void *p) { (void)p; return 1; }
@@ -108,6 +122,13 @@ static const uint8_t *miniFramebufferSwapPayload(const void *p, uint32_t n) { (v
 #define IOLog(...) do { gNotImplLogs++; } while (0)
 
 struct FakeOwner {
+    IOLock *fLock;
+    uint32_t fLastFrameRefresh;
+    uint64_t fLastFrame;
+    bool fTraceNextPowerLatch;
+    bool fPowerOffRequested;
+    FakeCall *fScreenOffCall;
+    uint64_t fScreenOffDeadline;
     uint32_t fWidth, fHeight;
     volatile int32_t fSwapID;
     MiniIOSurface *defaultSurface(void) { return NULL; }
@@ -138,6 +159,23 @@ main(void)
     FakeOwner owner = { .fWidth = 1206, .fHeight = 2622 };
     IOLock lock = { 0 };
     IOMobileFramebufferUserClient uc = { .fOwner = &owner, .fLock = &lock, .fDisplayType = 0xdead };
+
+    FakeCall call = {};
+    owner.fScreenOffCall = &call;
+    uint64_t power = 0;
+    IOExternalMethodArguments powerArgs = { .scalarInput = &power, .scalarInputCount = 1 };
+    assert(uc.externalMethod(kFBMethodRequestPowerChange, &powerArgs, NULL, NULL, NULL) == kIOReturnSuccess);
+    assert(!owner.fPowerOffRequested && !call.pendingDeadline && !resumeCalls);
+    gFBIdleProbe = 3;
+    assert(uc.externalMethod(kFBMethodRequestPowerChange, &powerArgs, NULL, NULL, NULL) == kIOReturnSuccess);
+    assert(owner.fPowerOffRequested && call.pendingDeadline > mach_absolute_time() && !resumeCalls);
+    power = 1;
+    resumeOK = false;
+    assert(uc.externalMethod(kFBMethodRequestPowerChange, &powerArgs, NULL, NULL, NULL) == kIOReturnIOError);
+    assert(!owner.fPowerOffRequested && !owner.fScreenOffDeadline && !call.pendingDeadline);
+    resumeOK = true;
+    assert(uc.externalMethod(kFBMethodRequestPowerChange, &powerArgs, NULL, NULL, NULL) == kIOReturnSuccess);
+    assert(resumeCalls == 2);
 
     /* Selector 18: IsMainDisplay returns 1, rejects 0 scalarOutputCount. */
     uint64_t out[2] = { 99, 99 };

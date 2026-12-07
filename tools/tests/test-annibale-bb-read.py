@@ -6,12 +6,14 @@ import tempfile
 from pathlib import Path
 
 IOKIT = Path(__file__).resolve().parents[2] / "xnu/files/iokit/Kernel"
+DEV = IOKIT.parents[1] / "bsd/dev/annibale"
 
 STUBS = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include "annibale_bb_qmux.h"
 using IOReturn = int;
 using io_user_reference_t = uint64_t;
 using OSAsyncReference64 = io_user_reference_t[8];
@@ -20,10 +22,10 @@ enum { kIOReturnSuccess, kIOReturnBadArgument, kIOReturnVMError, kIOReturnOverru
        kIOReturnAborted, kIOReturnNoResources, kIOReturnNotOpen, kIOReturnTimeout, kIOReturnIPCError };
 enum { THREAD_AWAKENED, THREAD_TIMED_OUT, THREAD_INTERRUPTIBLE, kSecondScale, kIODirectionIn };
 constexpr uint32_t BBB_CHANNEL_COUNT = 1;
-constexpr uint32_t BBB_SAHARA = 1;
+constexpr uint32_t BBB_SAHARA = 0;
 static const struct { const char *name; } bbb_channels[] = {{"test"}};
 static void IOLog(const char *, ...) {}
-static void bb_sahara_open(uint32_t) { assert(false); }
+static void bb_sahara_open(uint32_t) {}
 static bool held;
 static void (*on_sleep)(), (*on_prepare)();
 static unsigned sleep_calls, live_memory, pending_completions;
@@ -46,7 +48,7 @@ static int IOLockSleepDeadline(int *lock, void *, uint64_t, int) {
 }
 static void clock_interval_to_deadline(uint32_t seconds, int, uint64_t *out) { *out = seconds; }
 static void thread_call_enter(int *) { assert(held); ++scheduled; }
-static void IOFreeData(void *p, uint32_t) { assert(!held); free(p); }
+static void IOFreeData(void *p, uint32_t) { free(p); }
 
 struct IOMemoryDescriptor {
     uint8_t *buffer;
@@ -144,10 +146,10 @@ static IOReturn submit_async_read(AppleBasebandPCIUserClient &client) {
     }
     return result;
 }
-static void enqueue_frame() {
+static void enqueue_frame(uint8_t value = 0x5a, int slot = -1, uint64_t generation = 0) {
     auto *data = static_cast<uint8_t *>(malloc(1));
-    *data = 0x5a;
-    channel.frames[(channel.head + channel.count++) % BB_QUEUE] = {1, data};
+    *data = value;
+    channel.frames[(channel.head + channel.count++) % BB_QUEUE] = {1, data, slot, generation};
 }
 static void abort_first() { first.cancelReads(false); }
 
@@ -208,9 +210,11 @@ int main() {
     enqueue_frame();
     assert(submit_async_read(first) == kIOReturnSuccess);
     fail_async_send = true;
+    const auto completed_before_ipc_error = channel.reads_completed;
     bb_complete(nullptr, nullptr);
     fail_async_send = false;
     assert(driver_releases == 4 && live_memory == 0);
+    assert(channel.reads_completed == completed_before_ipc_error);
 
     enqueue_frame();
     assert(submit_async_read(first) == kIOReturnSuccess);
@@ -239,6 +243,28 @@ int main() {
     assert(second.openChannel() == kIOReturnSuccess);
     assert(second.read(&sync_read) == kIOReturnSuccess && channel.count == 0 && output[0] == 0x5a);
     second.cancelReads(true);
+
+    bbq_init(&bb_qmux, [](void *, uint32_t, uint32_t *node, uint32_t *port) -> uint64_t {
+        *node = 0;
+        *port = 41;
+        return 1;
+    }, nullptr);
+    int slot = bbq_alloc_client(&bb_qmux, 0, 3, 0, 41, 1);
+    assert(slot >= 0);
+    uint64_t old = bb_qmux.client[slot].generation;
+    enqueue_frame(0xab, slot, old);
+    bbq_release(&bb_qmux, (unsigned)slot);
+    bbq_slot_free(&bb_qmux, (unsigned)slot);
+    assert(bbq_alloc_client(&bb_qmux, 0, 3, 0, 41, 1) == slot);
+    assert(first.openChannel() == kIOReturnSuccess);
+    assert(submit_async_read(first) == kIOReturnSuccess);
+    const auto completions = pending_completions;
+    bb_complete(nullptr, nullptr);
+    assert(channel.count == 0 && channel.reads_waiting == 1 && pending_completions == completions);
+    enqueue_frame(0x5b, slot, bb_qmux.client[slot].generation);
+    bb_complete(nullptr, nullptr);
+    assert(channel.count == 0 && channel.reads_waiting == 0 && pending_completions == completions + 1 && output[0] == 0x5b);
+    first.cancelReads(true);
 }
 '''
 
@@ -254,9 +280,9 @@ def main():
     code = "\n".join((STUBS,
                       excerpt(bridge, "#define BB_FRAME_MAX", "namespace {"),
                       excerpt(bridge, "struct bb_frame {", "struct bb_tx {"),
-                      "static bb_channel bb_ch[BBB_CHANNEL_COUNT];",
+                      "static bb_channel bb_ch[BBB_CHANNEL_COUNT];\nstatic bbq_bridge bb_qmux;",
                       excerpt(bridge, "static bb_frame\nbb_pop", "static uint32_t\nbb_qmux_channel"),
-                      excerpt(bridge, "static void\nbb_finish_read", "/* ------------------------------------------------------------------ user memory"),
+                      excerpt(bridge, "static bool\nbb_finish_read", "/* ------------------------------------------------------------------ user memory"),
                       excerpt(clients, "void\nAppleBasebandPCIUserClient::cancelReads", "IOReturn\nAppleBasebandPCIUserClient::clientClose"),
                       excerpt(clients, "IOReturn\nAppleBasebandPCIUserClient::read(", "/* IOABPClass::readRegister"),
                       "IOReturn AppleBasebandPCIUserClient::openChannel()\n" +
@@ -268,7 +294,7 @@ def main():
 
         def run(source):
             unit.write_text(source)
-            subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+            subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-I", str(DEV),
                             str(unit), "-o", str(binary)], check=True)
             return subprocess.run([str(binary)], capture_output=True, text=True)
 

@@ -91,6 +91,7 @@ uint32_t annibale_gpu_depth_target(int32_t slot, uint32_t depth);
 uint32_t adreno8_context_depth(void);
 void annibale_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void annibale_gpu_speed(uint32_t * mhz, uint32_t * changes);
+void annibale_gpu_speed_idle(void);
 void annibale_gpu_report(const char * why);
 bool annibale_gpu_recover(void);
 void annibale_gpu_stop(void);
@@ -384,6 +385,19 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 		}
 	}
 	return done;
+}
+
+/* The processor governor's tick (annibale_cpufreq.c): lower an idle GPU's speed vote, never waiting for the lock. */
+extern "C" void
+AnnibaleGPUIdleSpeed(void)
+{
+	if (gGPULock == NULL || !annibale_gpu_accepting() || !IOLockTryLock(gGPULock)) {
+		return;
+	}
+	if (!gGPUReported) {
+		annibale_gpu_speed_idle();
+	}
+	IOLockUnlock(gGPULock);
 }
 
 bool

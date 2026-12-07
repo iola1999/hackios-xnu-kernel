@@ -64,7 +64,7 @@ enum { SLOT_VOICE, SLOT_WMS, SLOT_UIM, SLOT_NAS, SLOT_WDS, SLOT_LOC, SLOT_DMS, S
 struct qmi_svc_slot { uint32_t node, port; bool online, queried; uint16_t next_txn; void *qrtr_port; };
 static struct qmi_svc_slot qmi_slots[SLOT_COUNT];
 static struct annibale_modem_status modem_status;
-static struct { uint8_t uim_card, uim_err; } modem_loc_diag;
+static struct { uint8_t dms_mode, uim_card, uim_err; } modem_loc_diag;
 struct proc;
 static bool modem_lock;
 #define NSEC_PER_SEC 1000000000u
@@ -76,9 +76,8 @@ static void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64
 }
 static uint16_t modem_uim_status_txn, wds_pending_txn, nas_serving_txn;
 static uint32_t wds_pkt_handle, dms_retry_at_tick, modem_wds_manual_arg, modem_no_wds_arg, modem_bb_arg;
-static uint32_t modem_tick, loc_stop_tick;
+static uint32_t modem_tick, loc_stop_tick, modem_loc_probe_arg;
 static uint16_t dms_pending_txn, dms_pending_message;
-static bool uim_requeried_online;
 static uint8_t dms_retry_count, rmtfs_callers[1];
 static void rmtfs_diag_reset(void) {}
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
@@ -89,6 +88,8 @@ static void lck_mtx_lock(bool *lock) { assert(!*lock); *lock = true; }
 static void lck_mtx_unlock(bool *lock) { assert(*lock); *lock = false; }
 static void modem_sync_sysctls(void) { assert(modem_lock); }
 static void modem_nas_forget_endpoint(void) { assert(0); }
+static void modem_nas_subscription_invalidate(const char *reason) { (void)reason; }
+static void modem_pdc_invalidate(const char *reason) { (void)reason; }
 static void modem_wds_refresh_uim(void) { assert(0); }
 static bool modem_pin_wds_ready(void) { assert(0); return false; }
 static void modem_uim_change_endpoint(bool was_online) { (void)was_online; assert(0); }
@@ -131,6 +132,7 @@ static void modem_wds_poll(void)
 static void modem_uim_poll_status(void) { assert(!qmi_slots[SLOT_UIM].online); }
 static void modem_uim_events_reset(void) { assert(modem_lock); }
 static void modem_uim_events_poll(void) { assert(!qmi_slots[SLOT_UIM].online); }
+static void modem_nas_usage_poll(void) {}
 static int modem_qmi_send(unsigned, uint16_t, const void *, uint16_t);
 static unsigned effective_uid;
 static unsigned kauth_cred_get(void) { return effective_uid; }

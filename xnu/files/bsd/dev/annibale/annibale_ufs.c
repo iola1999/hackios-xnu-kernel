@@ -548,6 +548,10 @@ ufs_native_map(bool all_units)
 	if (good && ufs_native_in(true) != 0) {
 		good = false;
 	}
+	if (good && n != 0 && !ufshc_check_link((uint8_t)ufs_page->part[units[0]].unit, theirs, mine)) {
+		loader_return(); /* The link has not been verified for hand-back. */
+		good = false;
+	}
 	for (uint32_t k = 0; good && k < n; k++) {
 		volatile struct loader_block_part *e = &ufs_page->part[units[k]];
 

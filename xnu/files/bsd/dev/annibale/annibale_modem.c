@@ -223,6 +223,20 @@ struct annibale_modem_sms_cmd {
 
 SYSCTL_DECL(_kern_annibale);
 
+extern int annibale_bb_sahara_status(char *text, unsigned size);
+
+static int
+modem_sahara_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char text[448];
+	int length = annibale_bb_sahara_status(text, sizeof(text));
+
+	return length < 0 ? ENXIO : SYSCTL_OUT(req, text, MIN((size_t)length + 1, sizeof(text)));
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, bb_sahara, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, modem_sahara_sysctl, "A", "Baseband bridge Sahara counters");
+
 static int sysctl_modem_state = MODEM_STATE_OFF;
 static int sysctl_cellular_bars = 0;
 static int sysctl_cellular_sim_state = 0;
@@ -329,11 +343,10 @@ static uint32_t wds_pkt_handle;
 static uint16_t wds_pending_txn, wds_pending_message;
 static uint64_t wds_pending_deadline;
 static bool wds_data_wanted = true;
-static uint32_t modem_wds_manual_arg;
+static uint32_t modem_wds_manual_arg, modem_loc_probe_arg;
 static uint8_t dms_retry_count;
 static uint32_t modem_tick, dms_retry_at_tick, loc_stop_tick;
 static uint16_t dms_pending_txn, dms_pending_message;
-static bool uim_requeried_online;
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
 static const uint8_t loc_start_tlvs[] = { 0x01, 0x01, 0x00, 0x01, 0x10, 0x04, 0x00, 0x01, 0, 0, 0,
     0x12, 0x04, 0x00, 0x01, 0, 0, 0, 0x13, 0x04, 0x00, 0xe8, 0x03, 0, 0 };
@@ -745,6 +758,11 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		bool indication = msg_id == 0x0032u && qmi_flags == 0x04u;
 		bool card_reply = msg_id == QMI_UIM_GET_CARD_STATUS && qmi_flags == 0x02u &&
 		    uim_events.card_txn != 0 && txn_id == uim_events.card_txn;
+		if (current && (indication || card_reply || (msg_id == 0x0048u && qmi_flags == 0x04u))) {
+			/* READY and the UIM port can survive a card or application replacement. */
+			modem_nas_subscription_invalidate("UIM state update");
+			modem_pdc_invalidate("UIM state update");
+		}
 		if (rmtfs_diag_waiting_for_card() && current && (card_reply || indication) &&
 		    modem_uim_valid_card_status(tlvs, tlv_len, indication)) {
 			rmtfs_diag_first_card(msg_id);
@@ -767,16 +785,20 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		}
 		uint8_t mode = 0xffu;
 		bool want_online = false, requery = false;
+		bool was_online = modem_loc_diag.dms_mode == 0;
 		if (!modem_dms_handle_rx(qmi_flags, msg_id, tlvs, tlv_len, &mode, &want_online, &requery)) {
 			break;
 		}
 		dms_pending_txn = 0;
+		if (mode != 0 && msg_id == QMI_DMS_GET_OPERATING_MODE) {
+			modem_loc_diag.dms_mode = mode;
+			modem_nas_trace_dms_lost();
+		}
 		if (modem_uim_config_arg == 2 && msg_id == QMI_DMS_GET_OPERATING_MODE) {
 			modem_wds_diag_dms_mode(from_node == QRTR_NODE_MPSS && mode == 0);
 		}
-		if (mode == 0 && from_node == QRTR_NODE_MPSS && modem_bb_arg == 0 &&
-		    !uim_requeried_online && qmi_slots[SLOT_UIM].online) {
-			uim_requeried_online = true;
+		if (!was_online && mode == 0 && from_node == QRTR_NODE_MPSS && modem_bb_arg == 0 &&
+		    qmi_slots[SLOT_UIM].online) {
 			qmi_slots[SLOT_UIM].queried = false;
 		}
 		if (want_online && modem_bb_arg == 0 && dms_retry_count < 4u) {
@@ -889,14 +911,20 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 	}
 	lck_mtx_lock(&modem_lock);
 	bool had_ipv4 = modem_status.ipv4_addr != 0;
+	const struct qmi_svc_slot *slot = &qmi_slots[slot_idx];
+	bool selected = slot->online && slot->node == node && slot->port == port;
+	if (slot->online && arrived != selected && (slot_idx == SLOT_NAS || slot_idx == SLOT_DMS || slot_idx == SLOT_UIM)) {
+		modem_nas_subscription_invalidate("QMI endpoint change");
+		modem_pdc_invalidate("QMI endpoint change");
+	}
 	modem_nas_trace_service(slot_idx, arrived, node, port);
+	if (arrived && selected && (slot_idx == SLOT_NAS || slot_idx == SLOT_DMS ||
+	    slot_idx == SLOT_UIM || slot_idx == SLOT_WDS || slot_idx == SLOT_WMS)) {
+		/* A duplicate announcement must not schedule a second query on the same endpoint. */
+		lck_mtx_unlock(&modem_lock);
+		return;
+	}
 	if (slot_idx == SLOT_NAS) {
-		bool selected = qmi_slots[slot_idx].online && qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port;
-		if (arrived && selected) {
-			/* A repeated announcement does not replace the selected service. */
-			lck_mtx_unlock(&modem_lock);
-			return;
-		}
 		if (arrived || selected) {
 			if (modem_wds_manual_arg == 1 && qmi_slots[SLOT_NAS].online) {
 				modem_wds_refresh_uim();
@@ -906,35 +934,26 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 		}
 	}
 	if (slot_idx == SLOT_DMS) {
-		bool selected = qmi_slots[SLOT_DMS].online && qmi_slots[SLOT_DMS].node == node &&
-		    qmi_slots[SLOT_DMS].port == port;
 		if (arrived != selected) {
 			modem_wds_diag_dms_mode(false);
 			dms_pending_txn = 0;
 			dms_retry_count = 0;
 			dms_retry_at_tick = 0;
-			uim_requeried_online = false;
+			modem_loc_diag.dms_mode = UINT8_MAX;
 		}
 	}
 	if (slot_idx == SLOT_UIM) {
-		bool selected = qmi_slots[slot_idx].online && qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port;
-		if (arrived && selected) {
-			lck_mtx_unlock(&modem_lock);
-			return;
-		}
 		if (arrived != selected) {
 			modem_uim_status_txn = 0;
 			modem_uim_config_txn = 0;
 			modem_uim_events_reset();
-			uim_requeried_online = false;
 			modem_pin_invalidate(true);
 			modem_loc_diag.uim_card = modem_loc_diag.uim_err = UINT8_MAX;
 			modem_uim_change_endpoint(qmi_slots[slot_idx].online);
 		}
 	}
 	if (slot_idx == SLOT_WDS) {
-		bool selected = qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port;
-		if ((arrived && !selected) || (!arrived && selected)) {
+		if (arrived || selected) {
 			/* A lost endpoint's handle cannot be stopped through another endpoint. */
 			if (modem_wds_manual_arg == 1) {
 				if (qmi_slots[SLOT_WDS].online && (wds_pkt_handle != 0 || wds_pending_txn != 0)) {
@@ -952,11 +971,6 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 		}
 	}
 	if (slot_idx == SLOT_VOICE || slot_idx == SLOT_WMS) {
-		bool selected = qmi_slots[slot_idx].online && qmi_slots[slot_idx].node == node && qmi_slots[slot_idx].port == port;
-		if (slot_idx == SLOT_WMS && arrived && selected) {
-			lck_mtx_unlock(&modem_lock);
-			return;
-		}
 		if (arrived != selected) {
 			if (slot_idx == SLOT_VOICE) {
 				modem_status.call_state = 0;
@@ -1067,6 +1081,7 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 		lck_mtx_lock(&modem_lock);
 		modem_tick = tick;
 		if (is_open && (tick % 20 == 0)) {
+			modem_enroll_poll();
 			modem_qmi_poll_services();
 			modem_uim_config_poll();
 			modem_wds_diag_poll();
@@ -1131,11 +1146,14 @@ annibale_modem_init(void)
 	PE_parse_boot_argn("modem_no_wds", &modem_no_wds_arg, sizeof(modem_no_wds_arg));
 	PE_parse_boot_argn("modem_nas_subscription", &nas_subscription_arg, sizeof(nas_subscription_arg));
 	PE_parse_boot_argn("modem_nas_system_info", &modem_nas_system_info_arg, sizeof(modem_nas_system_info_arg));
+	PE_parse_boot_argn("modem_nas_usage", &modem_nas_usage_arg, sizeof(modem_nas_usage_arg));
 	PE_parse_boot_argn("mpss_diag", &modem_mpss_discovery_arg, sizeof(modem_mpss_discovery_arg));
 	PE_parse_boot_argn("modem_nas_trace", &modem_nas_trace_arg, sizeof(modem_nas_trace_arg));
 	PE_parse_boot_argn("modem_pin_verify", &modem_pin_verify_arg, sizeof(modem_pin_verify_arg));
+	PE_parse_boot_argn("modem_enroll", &modem_enroll_arg, sizeof(modem_enroll_arg));
 	PE_parse_boot_argn("modem_uim_config", &modem_uim_config_arg, sizeof(modem_uim_config_arg));
 	PE_parse_boot_argn("modem_uim_extended", &modem_uim_extended_arg, sizeof(modem_uim_extended_arg));
+	PE_parse_boot_argn("modem_loc_probe", &modem_loc_probe_arg, sizeof(modem_loc_probe_arg));
 	PE_parse_boot_argn("bb", &modem_bb_arg, sizeof(modem_bb_arg));
 	PE_parse_boot_argn("modem_wds_manual", &modem_wds_manual_arg, sizeof(modem_wds_manual_arg));
 	if (modem_wds_manual_arg == 1 && modem_no_wds_arg != 1 && modem_bb_arg == 0) {

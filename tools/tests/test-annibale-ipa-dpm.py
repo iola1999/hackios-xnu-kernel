@@ -66,6 +66,8 @@ static void test_state_machine(void)
 
     /* No server yet: no request may be built. */
     assert(ipa_dpm_open_port_request(&c, buf, sizeof(buf)) == 0);
+    ipa_dpm_server_cb(&c, true, QMI_SVC_DPM, 7, 90);
+    assert(!c.server_present && ipa_dpm_open_port_request(&c, buf, sizeof(buf)) == 0);
     ipa_dpm_server_cb(&c, true, QMI_SVC_DPM, 0, 90);
     assert(c.server_present && c.node == 0 && c.remote_port == 90);
     /* A different service does not replace the DPM endpoint. */
@@ -81,6 +83,8 @@ static void test_state_machine(void)
     uint8_t stray[14] = { 0x02, 2, 0, 0x20, 0, 7, 0, 0x02, 4, 0, 0, 0, 0, 0 };
     assert(ipa_dpm_rx(&c, 0, 91, stray, sizeof(stray)) == 0 && !c.pending_done); /* wrong port */
     assert(ipa_dpm_rx(&c, 0, 90, stray, sizeof(stray)) == 0 && !c.pending_done); /* wrong txn */
+    stray[1] = 1;
+    assert(ipa_dpm_rx(&c, 7, 90, stray, sizeof(stray)) == 0 && !c.pending_done);
     feed_response(&c, 1, 0, 0);
     assert(c.pending_done && c.opened && c.pending_txn == 0);
 
@@ -94,6 +98,28 @@ static void test_state_machine(void)
     assert(n != 0 && c.pending_txn == 2);
     feed_response(&c, 2, 1, 70);
     assert(c.pending_done && !c.opened && c.pending_result == 1 && c.pending_error == 70);
+
+    assert(ipa_dpm_open_port_request(&c, buf, sizeof(buf)) != 0 && c.pending_txn == 3);
+    ipa_dpm_server_cb(&c, true, QMI_SVC_DPM, 0, 92);
+    assert(c.pending_txn == 3 && !c.pending_done);
+    ipa_dpm_server_cb(&c, false, QMI_SVC_DPM, 0, 92);
+    assert(c.pending_txn == 0 && c.pending_done && !c.opened);
+    ipa_dpm_server_cb(&c, true, QMI_SVC_DPM, 0, 92);
+    stray[1] = 3;
+    assert(ipa_dpm_rx(&c, 0, 92, stray, sizeof(stray)) == 0 && !c.opened);
+    assert(ipa_dpm_open_port_request(&c, buf, sizeof(buf)) != 0 && c.pending_txn == 4);
+    uint8_t invalid[] = { 0x02, 4, 0, 0x20, 0, 7, 0, 0x02, 4, 0, 0, 0, 0, 0,
+                         0x02, 4, 0, 1, 0, 70, 0 };
+    invalid[5] = 14;
+    assert(ipa_dpm_rx(&c, 0, 92, invalid, sizeof(invalid)) == 0);
+    invalid[5] = 8;
+    assert(ipa_dpm_rx(&c, 0, 92, invalid, 15) == 0);
+    invalid[5] = 7;
+    invalid[12] = 70;
+    assert(ipa_dpm_rx(&c, 0, 92, invalid, 14) == 0);
+    assert(!c.pending_done && !c.opened && c.pending_txn == 4);
+    feed_response(&c, 4, 0, 0);
+    assert(c.opened);
 }
 
 int main(void)

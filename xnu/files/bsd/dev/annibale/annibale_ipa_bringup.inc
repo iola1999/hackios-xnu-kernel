@@ -6,7 +6,7 @@
  *
  * Order follows the vendor probe and the P13 pre-power checklist: interconnect vote, AP SMMU stream
  * mapping, IPA firmware (PAS 15) into ipa_gsi_region, GSI enable + WAN ring/channel allocation, then
- * the DPM Open Port handshake with MPSS. Each stage is a separable step so a failure stops the
+ * the DPM Open Port handshake with MPSS and WAN endpoint setup. A failure stops the
  * sequence at a known point and the reason is recorded. Stages that depend on a contract not yet
  * confirmed on device (AP SID 0x4a0 SMMU domain ownership, IP0 CMD_DB address / boot-leftover DRV2
  * request, AP EE GSI reserved ranges, and the IPA endpoint/filter/routing + modem IPA-QMI handshake
@@ -36,6 +36,7 @@ enum ipa_bringup_stop {
 	IPA_STOP_PAS,                   /* ipa_fws PAS 15 staging/auth failed */
 	IPA_STOP_GSI_ALLOC,             /* event ring / channel allocation failed */
 	IPA_STOP_DPM,                   /* DPM Open Port refused or timed out */
+	IPA_STOP_ENDPOINTS,             /* WAN endpoint configuration unavailable or failed */
 };
 
 struct ipa_bringup {
@@ -54,6 +55,7 @@ struct ipa_bringup_preflight {
 	bool ip0_quantize_ok;
 	bool smmu_sid_owned;
 	bool gsi_ee_confirmed;
+	bool endpoints_valid;
 };
 
 static int
@@ -75,6 +77,10 @@ ipa_bringup_preflight(struct ipa_bringup *b, const struct ipa_bringup_preflight 
 		b->stop = IPA_STOP_GSI_EE;
 		return EIO;
 	}
+	if (!p->endpoints_valid) {
+		b->stop = IPA_STOP_ENDPOINTS;
+		return ENOTSUP;
+	}
 	return 0;
 }
 
@@ -90,6 +96,7 @@ struct ipa_bringup_ops {
 	int (*pas_load)(void);
 	int (*gsi_setup)(void);
 	int (*dpm_open)(void);
+	int (*endpoint_setup)(void);
 };
 
 static int
@@ -155,6 +162,12 @@ ipa_bringup_step(struct ipa_bringup *b, const struct ipa_bringup_ops *ops,
 			return rc;
 		}
 		b->dpm_opened = true;
+		rc = ops->endpoint_setup();
+		if (rc != 0) {
+			b->stop = IPA_STOP_ENDPOINTS;
+			b->stage = IPA_BRINGUP_FAILED;
+			return rc;
+		}
 		b->stage = IPA_BRINGUP_READY;
 		return 0;
 	default:

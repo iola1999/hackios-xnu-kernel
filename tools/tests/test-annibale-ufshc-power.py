@@ -18,17 +18,19 @@ proxy_inc = (ANNIBALE / "annibale_modem_proxy.inc").read_text()
 
 
 def between(text, start, end):
-    return text[text.index(start):text.index(end)]
+    offset = text.index(start)
+    return text[offset:text.index(end, offset)]
 
 
-# Wiring: the votes go in at the probe, the bandwidth with the first request and out from the watchdog.
+# Wiring: a slot reserves bandwidth before submission; only the last release arms the timer.
 assert ufshc_c.index('#include "annibale_ufshc_power.inc"') < ufshc_c.index('#include "annibale_ufshc_rw.inc"')
 probe_tail = between(ufshc_c, "\thc_usable = true;\n", 'hc_say("ufs: native: usable:')
 assert "ufshc_power_resident();" in probe_tail
-take = between(rw_inc, "static struct hc_slot *\nhc_take(bool wait)", "static void\nhc_give(")
-assert take.index("uint64_t t0 = ufshc_power_busy();") < take.index("lck_mtx_lock(&hc_lock);")
-watchdog = intr_inc[intr_inc.index("static void\nhc_watchdog("):]
-assert watchdog.index("if (hc_dead || hc_closed) {") < watchdog.index("ufshc_power_idle();")
+slots = between(ufshc_c, "static struct hc_slot *\nhc_take(bool wait)", '#include "annibale_ufshc_rw.inc"')
+watchdog = between(intr_inc, "static void\nhc_watchdog(", "#endif")
+hibern8 = between(ufshc_c, "static int\nufshc_hibern8_sysctl(", "SYSCTL_PROC(_kern_annibale, OID_AUTO, ufs_native_hibern8")
+ufs_registers = "\n".join(line for line in ufshc_c.splitlines()
+                          if line.startswith(("#define UFSHC_", "#define CAP_AH8")))
 assert len(rw_inc.splitlines()) <= 1200
 
 aggregate = rpmh_src[rpmh_src.index("/*\n * One APPS DRV2 request per resource"):].split("/* K90 IPA SVS2 active-set ICC paths", 1)[0]
@@ -37,6 +39,7 @@ defines = "\n".join(l for l in rpmh_h.splitlines() if l.startswith("#define ANNI
 
 harness = rf'''
 #include <assert.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -47,8 +50,16 @@ typedef uintptr_t vm_offset_t;
 typedef size_t vm_size_t;
 {defines}
 #define LCK_MTX_DECLARE(n, g) int n
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
 #define os_atomic_load(p, m) (*(p))
 #define os_atomic_store(p, v, m) (*(p) = (v))
+#define os_atomic_andnot(p, v, m) (*(p) &= ~(v))
+#define os_atomic_or(p, v, m) (*(p) |= (v))
+#define os_atomic_inc_orig(p, m) ((*(p))++)
+#define os_atomic_dec_orig(p, m) ((*(p))--)
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
 static int locks_held;
 static void lck_mtx_lock(int *l) {{ assert(*l == 0); *l = 1; locks_held++; }}
 static void lck_mtx_unlock(int *l) {{ assert(*l == 1); *l = 0; locks_held--; }}
@@ -115,14 +126,86 @@ static unsigned maps, unmaps;
 static vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t sz) {{
     assert(pa == 0x174000u && sz == 0x4000u); maps++; return (vm_offset_t)gcc_page;
 }}
-static uint32_t hc_in_flight;
+static int hc_lock;
+static uint32_t hc_in_flight, hc_free = 3;
+static uint64_t hc_lock_ticks, hc_slot_waits, hc_slot_wait_ticks, hc_most_in_flight, hc_flight_hist[6];
+static bool hc_in = true, hc_closed, hc_dead, hc_usable;
+static uint32_t take_back;
+static struct {{ uint32_t *take_back; }} hc_loader = {{ &take_back }};
+static struct hc_slot {{ bool done, is_async; void *bp; uint64_t start_time; }} hc_slots[2];
+static void wakeup(void *event) {{ assert(event == &hc_free && hc_lock); }}
+#define msleep(...) assert(!"slot wait not expected in this test")
+typedef void *thread_call_t;
+typedef void *thread_call_param_t;
 static uint64_t now_us;
+static uint64_t scheduled_us;
+#define NSEC_PER_MSEC 1000000
 static uint64_t mach_absolute_time(void) {{ return now_us; }}
-static uint64_t hc_us_since(uint64_t start) {{ return now_us - start; }}
+static void clock_interval_to_deadline(unsigned interval, unsigned scale, uint64_t *deadline) {{
+    *deadline = now_us + (uint64_t)interval * scale / 1000;
+}}
+static void thread_call_enter_delayed(thread_call_t call, uint64_t deadline) {{
+    (void)call;
+    assert(hc_lock);
+    scheduled_us = deadline;
+}}
+static void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) {{ *ns = ticks * 1000; }}
 #define extern static
 {power_inc}
 #undef extern
+{slots}
 __attribute__((unused)) static void ml_io_unmap(vm_offset_t a, vm_size_t s) {{ assert(a == (vm_offset_t)gcc_page && s == 0x4000u); unmaps++; }}
+
+typedef void *event_t;
+typedef unsigned wait_result_t;
+#define THREAD_UNINT 0
+#define THREAD_CONTINUE_NULL 0
+#define TIMEOUT_MS 10000
+{ufs_registers}
+static unsigned hc_watchdog_event, hc_completion_event, watchdog_wakes;
+static uint32_t hc_active_slots, hc_pending_slots, doorbell, completion, hc_nslots = 1;
+static void assert_wait_timeout(event_t event, int mode, unsigned interval, unsigned scale) {{
+    assert(event == &hc_watchdog_event && mode == THREAD_UNINT && interval == 500 && scale == NSEC_PER_MSEC);
+}}
+static void thread_block(int cont) {{
+    assert(cont == THREAD_CONTINUE_NULL && ++watchdog_wakes <= 2);
+    hc_closed |= watchdog_wakes == 2;
+}}
+static uint32_t hibern8_cap, hibern8_version;
+static unsigned hibern8_reads;
+static uint32_t hc_read(unsigned reg) {{
+    switch (reg) {{
+    case UFSHC_UTRLCNR: return completion;
+    case UFSHC_UTRLDBR: return doorbell;
+    case UFSHC_IS:
+    case UFSHC_HCS: return 0;
+    }}
+    assert(hc_lock != 0);
+    hibern8_reads++;
+    switch (reg) {{
+    case 0x00: return hibern8_cap;
+    case 0xe4: return hibern8_version;
+    case 0x18: return 0x1234;
+    case 0xfc: return 0x3c;
+    case 0x2700: return 11;
+    case 0x270c: return 12;
+    case 0x2704: return 13;
+    case 0x2710: return 14;
+    default: assert(!"unexpected MMIO read"); return 0;
+    }}
+}}
+struct sysctl_oid;
+struct sysctl_req {{ char text[256]; }};
+static int SYSCTL_OUT(struct sysctl_req *req, const char *text, size_t size) {{
+    assert(!hc_lock && size == strlen(text) + 1 && size <= sizeof(req->text));
+    memcpy(req->text, text, size);
+    return 0;
+}}
+static uint64_t hc_us_since(uint64_t start) {{ return now_us - start; }}
+static void thread_wakeup(event_t event) {{ assert(event == &hc_completion_event); }}
+static void hc_off(void) {{ hc_dead = true; }}
+{watchdog}
+{hibern8}
 
 static void rcg(uint32_t off, bool on, uint32_t src, uint32_t div2) {{
     gcc_page[(off - 0x74000u) / 4] = on ? 0u : 0x80000000u;
@@ -163,6 +246,29 @@ int main(void) {{
     ufshc_power_resident();
     assert(maps == 1 && unmaps == 0 && last_val[CX] == 5 && last_val[MX] == 5);
     assert(strstr(said, "cx.lvl=1 mx.lvl=1 at level 256 (axi 403, unipro 403, ice 100 MHz") != NULL);
+    gcc_page[0x3018 / 4] = 1;
+    gcc_page[0x306c / 4] = 2;
+    gcc_page[0x307c / 4] = 3;
+    gcc_page[0x30bc / 4] = 0x80000000u;
+    assert(*ufs_gcc_register(ufs_gcc_page, UFS_CBCR_AXI) == 1);
+    assert(*ufs_gcc_register(ufs_gcc_page, UFS_CBCR_UNIPRO) == 2);
+    assert(*ufs_gcc_register(ufs_gcc_page, UFS_CBCR_ICE) == 3);
+    assert(*ufs_gcc_register(ufs_gcc_page, UFS_CBCR_AUX) == 0x80000000u);
+    struct sysctl_req hibern8_report;
+    assert(ufshc_hibern8_sysctl(NULL, NULL, 0, &hibern8_report) == ENXIO && hibern8_reads == 0);
+    hc_usable = true;
+    take_back = 1;
+    assert(ufshc_hibern8_sysctl(NULL, NULL, 0, &hibern8_report) == ENXIO && hibern8_reads == 0);
+    take_back = 0;
+    hibern8_version = 0x60000000;
+    assert(ufshc_hibern8_sysctl(NULL, NULL, 0, &hibern8_report) == ENOTSUP && hibern8_reads == 2);
+    hibern8_cap = 1u << 23;
+    hibern8_version = 0x50000000;
+    assert(ufshc_hibern8_sysctl(NULL, NULL, 0, &hibern8_report) == ENOTSUP && hibern8_reads == 4);
+    hibern8_version = 0x60010000;
+    assert(ufshc_hibern8_sysctl(NULL, NULL, 0, &hibern8_report) == 0 && hibern8_reads == 12);
+    assert(strcmp(hibern8_report.text, "hw_version=0x60010000 ahit=0x1234 ah8_cfg=0x3c hw_enter=11 hw_exit=12 "
+        "sw_enter=13 sw_exit=14 axi=0x1 unipro=0x2 ice=0x3 aux=0x80000000") == 0);
     rcg(UFS_RCG_AXI, true, 6, 5); rcg(UFS_RCG_UNIPRO, true, 5, 7); rcg(UFS_RCG_ICE, false, 5, 3);
     ufshc_power_resident();
     assert(last_val[CX] == 3 && last_val[MX] == 3 && strstr(said, "at level 128 (axi 100, unipro 201, ice 0 MHz") != NULL);
@@ -178,26 +284,97 @@ int main(void) {{
     assert(sends == before && strstr(said, "cx.lvl=0 mx.lvl=0 at level 0") != NULL);
 
     /* 5. Bandwidth: MODE_MAX peak (no average) while requests come, the keepalive floor after the gating delay. */
+    ufs_bw_idle_call = &scheduled_us;
     now_us = 1000;
     before = sends;
-    assert(ufshc_power_busy() == 1000 && sends == before + 6);
+    struct hc_slot *first = hc_take(false);
+    assert(first && sends == before + 6);
     assert(last_val[SH0] == BCM(0, 0x3fff) && last_val[MC0] == BCM(0, 0x3fff) && last_val[SN0] == BCM(0, 0x3fff));
     assert(last_val[CN0] == BCM(0, 1) && last_val[6] == BCM(0, 1) && strstr(said, "bandwidth asked") != NULL);
     now_us = 1010;
-    assert(ufshc_power_busy() == 1010 && sends == before + 6);
-    hc_in_flight = 1; now_us = 200000;
-    ufshc_power_idle();
+    struct hc_slot *second = hc_take(false);
+    assert(second && second != first && hc_take(false) == NULL && sends == before + 6);
+    char power[128];
+    ufshc_power_report(power, sizeof(power));
+    assert(strcmp(power, "peak_requested=1 rises=1 requested_us=10 vote_errors=0") == 0);
+    lck_mtx_lock(&hc_lock);
+    hc_give(second);
+    lck_mtx_unlock(&hc_lock);
+    assert(!scheduled_us);
+    lck_mtx_lock(&hc_lock);
+    hc_give(first);
+    lck_mtx_unlock(&hc_lock);
+    assert(scheduled_us == 51010);
+    now_us = 51000;
+    first = hc_take(false);
+    assert(first);
+    now_us = 51010;
+    ufshc_power_idle(NULL, NULL);
     assert(sends == before + 6);
-    hc_in_flight = 0; now_us = 1010 + 49999;
-    ufshc_power_idle();
+    lck_mtx_lock(&hc_lock);
+    hc_give(first);
+    lck_mtx_unlock(&hc_lock);
+    assert(scheduled_us == 101010);
+    ufshc_power_idle(NULL, NULL);
     assert(sends == before + 6);
-    now_us = 1010 + 50000;
-    ufshc_power_idle();
+    now_us = scheduled_us;
+    ufshc_power_idle(NULL, NULL);
     assert(sends == before + 12 && last_val[SH0] == BCM(1, 1) && last_val[MC0] == BCM(1, 1) && last_val[CN0] == BCM(1, 1));
     assert(last_val[2] == 0x40000000u && last_val[6] == 0x40000000u && strstr(said, "given back after 50 ms") != NULL);
-    ufshc_power_idle();
+    ufshc_power_idle(NULL, NULL);
     assert(sends == before + 12);
-    assert(ufshc_power_busy() == 51010 && sends == before + 18);
+    ufshc_power_report(power, sizeof(power));
+    assert(strcmp(power, "peak_requested=0 rises=1 requested_us=100010 vote_errors=0") == 0);
+    first = hc_take(false);
+    assert(first && sends == before + 18);
+    lck_mtx_lock(&hc_lock);
+    hc_give(first);
+    lck_mtx_unlock(&hc_lock);
+    now_us = scheduled_us;
+    reject_before_trigger[SN0] = 1;
+    ufshc_power_idle(NULL, NULL);
+    ufshc_power_report(power, sizeof(power));
+    assert(strcmp(power, "peak_requested=0 rises=2 requested_us=150010 vote_errors=1") == 0);
+    ufs_bw_idle_call = NULL;
+    scheduled_us = 0;
+    first = hc_take(false);
+    lck_mtx_lock(&hc_lock);
+    hc_give(first);
+    lck_mtx_unlock(&hc_lock);
+    assert(scheduled_us == 0 && ufs_bw_on);
+    now_us += 500000;
+    ufshc_power_idle(NULL, NULL);
+    assert(!ufs_bw_on);
+
+    /* The fault watchdog is still active with the idle callout enabled. */
+    ufs_bw_idle_call = &scheduled_us;
+    hc_free = 2;
+    first = hc_take(false);
+    assert(first == &hc_slots[1] && ufs_bw_on);
+    first->start_time = now_us;
+    now_us += (TIMEOUT_MS + 1) * 1000ULL;
+    hc_active_slots = 2;
+    completion = 2;
+    hc_watchdog(NULL, 0);
+    assert(hc_pending_slots == 2 && !hc_dead && ufs_bw_on);
+    hc_closed = false;
+    watchdog_wakes = hc_pending_slots = completion = 0;
+    doorbell = 2;
+    hc_watchdog(NULL, 0);
+    assert(hc_dead && hc_pending_slots == 0 && strstr(said, "watchdog: slot 1 hung") != NULL);
+    lck_mtx_lock(&hc_lock);
+    hc_give(first);
+    lck_mtx_unlock(&hc_lock);
+    now_us = scheduled_us;
+    before = sends;
+    hc_closed = false;
+    ufshc_power_idle(NULL, NULL);
+    assert(sends == before && ufs_bw_on);
+    hc_dead = false;
+    hc_closed = true;
+    ufshc_power_idle(NULL, NULL);
+    assert(sends == before && ufs_bw_on);
+    hc_closed = false;
 
     /* 6. MPSS does not hold a proxy vote that was rejected before submission. */
     memset(rpmh_requests, 0, sizeof(rpmh_requests));

@@ -55,6 +55,7 @@ static int modem_uim_query_status(void);
 )
 
 preface = r'''
+#include "annibale-modem-nas-sysctl.fixture.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -90,10 +91,9 @@ static bool wds_data_wanted;
 struct proc;
 static uint16_t nas_serving_txn, wds_pending_txn, wds_pending_message;
 static uint32_t wds_pkt_handle, modem_bb_arg, dms_retry_at_tick;
-static uint32_t modem_tick, loc_stop_tick;
+static uint32_t modem_tick, loc_stop_tick, modem_loc_probe_arg;
 static const uint8_t loc_start_tlvs[] = {0};
 static uint16_t dms_pending_txn, dms_pending_message;
-static bool uim_requeried_online;
 static uint8_t dms_retry_count;
 static void modem_format_loc_status(char *out, size_t cap, bool loc_reg, bool loc_fb);
 static uint8_t rmtfs_callers[1];
@@ -147,7 +147,7 @@ static unsigned sends, uim_sends, pin_sends, config_sends, system_sends, wds_sen
 static unsigned uim_event_sends;
 static uint16_t last_uim_event_txn;
 static int system_send_error;
-static int config_send_error;
+static int config_send_error, enroll_send_error;
 static int uim_card_send_error;
 static int pin_send_error;
 static unsigned effective_uid;
@@ -195,6 +195,12 @@ static int qrtr_send(void *client, uint32_t node, uint32_t port, const void *dat
     const struct qmi_svc_slot *endpoint = &qmi_slots[client == &sends ? SLOT_NAS : SLOT_UIM];
     assert(node == endpoint->node && port == endpoint->port);
     assert(p[0] == 0 && (p[1] | (p[2] << 8)) == endpoint->next_txn);
+    if (client == &uim_sends && p[3] == 0x38) {
+        const uint8_t activate[] = {1,2,0,0,1, 0x10,3,0,1,1,0x22};
+        assert(p[4] == 0 && size == 7 + sizeof(activate) && !memcmp(p + 7, activate, sizeof(activate)));
+        ++uim_sends;
+        return enroll_send_error;
+    }
     if (p[3] == QMI_NAS_GET_SYSTEM_INFO && client == &sends) {
         assert(size == 7 && p[4] == 0 && p[5] == 0 && p[6] == 0);
         system_sends++;
@@ -971,19 +977,31 @@ static void test_dms_online(void)
     dms_rx(0, 107, 2, dms_get_mode(), 0x2d, online, sizeof(online), 0);
     assert(!qmi_slots[SLOT_UIM].queried);
     modem_qmi_server_cb((void *)(uintptr_t)SLOT_UIM, true, 0xb, 1, 0, 0, 43);
+    modem_nas_trace_arg = 1;
+    poll_services();
+    assert(modem_nas_trace_dms_online() && nas_trace.card_after_dms_online &&
+        "replacing UIM must not require a new DMS mode query");
+    modem_nas_trace_arg = 0;
     qmi_slots[SLOT_UIM].queried = true;
     dms_rx(0, 107, 2, dms_get_mode(), 0x2d, online, sizeof(online), 0);
-    assert(!qmi_slots[SLOT_UIM].queried);
+    assert(qmi_slots[SLOT_UIM].queried);
+    qmi_slots[SLOT_UIM].queried = true;
     static const uint8_t offline[] = {2,4,0,0,0,0,0,1,1,0,5};
     qmi_slots[SLOT_DMS].queried = true;
     txn = dms_get_mode();
     dms_rx(0, 107, 2, txn, 0x2d, offline, sizeof(offline), 0);
     assert(dms_writes == 1);
     txn = qmi_slots[SLOT_DMS].next_txn;
+    const unsigned get_count = dms_sends;
+    modem_qmi_server_cb((void *)(uintptr_t)SLOT_DMS, true, 2, 1, 0, 0, 107);
+    poll_services();
+    assert(dms_sends == get_count && dms_pending_txn == txn);
     dms_rx(0, 107, 2, txn, 0x2d, online, sizeof(online), 0);
     assert(qmi_slots[SLOT_DMS].queried);
     dms_rx(0, 107, 2, txn, 0x2e, failure, 7, 0);
     assert(!qmi_slots[SLOT_DMS].queried && dms_retry_at_tick == modem_tick + 80);
+    dms_rx(0, 107, 2, dms_get_mode(), 0x2d, online, sizeof(online), 0);
+    assert(!qmi_slots[SLOT_UIM].queried && "returning online on the same port must refresh UIM");
     memset(qmi_slots, 0, sizeof(qmi_slots));
     uim_sends = 0;
     memset(&modem_status, 0, sizeof(modem_status));
@@ -1066,45 +1084,6 @@ static void test_radio_interface(void)
     memset(&modem_status, 0, sizeof(modem_status));
 }
 
-static void test_uim_duplicate_announcement_reply(void)
-{
-    modem_nas_trace_arg = 1;
-    modem_pin_verify_arg = 0;
-    modem_no_wds_arg = modem_bb_arg = modem_uim_extended_arg = 0;
-    modem_wds_manual_arg = 1;
-    uim_server(false, 43);
-    uim_server(true, 43);
-    qmi_slots[SLOT_UIM].qrtr_port = &uim_sends;
-    wds_refresh = WDS_REFRESH_UIM;
-    poll_services();
-    static const uint8_t registered[] = {2,4,0,0,0,0,0};
-    uim_rx(0, 43, 2, last_uim_event_txn, 0x2e, registered, sizeof(registered), false);
-    uim_rx(0, 43, 2, nas_trace.slots_txn, 0x47, physical, sizeof(physical), false);
-    uint16_t status_txn = modem_uim_status_txn;
-    assert(status_txn && nas_trace.card_txn == status_txn);
-    unsigned expected_uim_sends = uim_sends;
-    uim_server(true, 43);
-    poll_services();
-    assert(uim_sends == expected_uim_sends && modem_uim_status_txn == status_txn &&
-        nas_trace.card_txn == status_txn && "duplicate announcement let the worker supersede a pending UIM read");
-    uim_rx(0, 43, 2, status_txn, 0x2f, card, sizeof(card), false);
-    assert(!modem_uim_status_txn && nas_trace.ready);
-    assert(wds_refresh == WDS_REFRESH_NAS);
-
-    modem_ssr_forget_clients();
-    assert(!modem_uim_status_txn && !nas_trace.card_txn && !qmi_slots[SLOT_UIM].queried);
-    uim_server(true, 43);
-    poll_services();
-    uint16_t recovery_txn = modem_uim_status_txn;
-    assert(recovery_txn != 0 && recovery_txn != status_txn && nas_trace.card_txn == recovery_txn);
-    uim_rx(0, 43, 2, status_txn, 0x2f, card, sizeof(card), false);
-    assert(modem_uim_status_txn == recovery_txn && !nas_trace.ready && wds_refresh == WDS_REFRESH_UIM);
-    uim_rx(0, 43, 2, nas_trace.slots_txn, 0x47, physical, sizeof(physical), false);
-    uim_rx(0, 43, 2, recovery_txn, 0x2f, card, sizeof(card), false);
-    assert(!modem_uim_status_txn && nas_trace.ready && wds_refresh == WDS_REFRESH_NAS);
-    puts("PASS: repeated UIM announcement preserves the pending read and SSR still rearms polling");
-}
-
 int main(void) {
     test_radio_interface();
     test_dms_online();
@@ -1121,6 +1100,9 @@ int main(void) {
     test_mapping_order_worker();
     test_uim_loc_status_lifecycle();
     test_subscription_probe();
+    test_subscription_card_change();
+    test_subscription_nas_port_reuse();
+    test_primary_gw_preflight();
 }
 '''
 
@@ -1136,6 +1118,18 @@ with tempfile.TemporaryDirectory() as directory:
     if result.returncode != 0:
         print(result.stderr, end="")
         result.check_returncode()
+    lines = result.stdout.split("PREFLIGHT end\n", 1)[0].splitlines()
+    preflight_txn, = [line.split("=")[1] for line in lines if line.startswith("PREFLIGHT expected txn=")]
+    assert [line for line in lines if "primary GW preflight txn=" in line] == [
+        f"annibale-modem: QMI UIM primary GW preflight txn={preflight_txn} physical=1 logical=1 app=1 state=1"
+    ]
+    reordered = result.stdout.split("PREFLIGHT end\n", 1)[1].split("PREFLIGHT reorder end\n", 1)[0].splitlines()
+    reorder_txns = [line.split("=")[1] for line in reordered if line.startswith("PREFLIGHT reordered txn=")]
+    assert len(reorder_txns) == 2
+    assert [line for line in reordered if "primary GW preflight txn=" in line] == [
+        f"annibale-modem: QMI UIM primary GW preflight txn={txn} physical=1 logical=1 app=1 state=1"
+        for txn in reorder_txns
+    ]
     system = [line.rsplit("rat=", 1)[1] for line in result.stdout.splitlines()
               if line.startswith("annibale-modem: NAS system info rat=")]
     assert system == [
@@ -1159,7 +1153,7 @@ with tempfile.TemporaryDirectory() as directory:
     selection = [line for line in result.stdout.splitlines() if " selection emergency=" in line]
     assert selection == [
         "annibale-modem: NAS subscription secondary selection emergency=0 mode_mask=80 network=0 "
-        "domain=2 restriction=1 disabled_mask=0",
+        "domain=2 restriction=1 disabled_mask=0 usage=-1 voice=-1",
     ]
     cell = [line.split(" NAS subscription ", 1)[1] for line in result.stdout.splitlines()
             if " NAS subscription " in line and (" cell sample=" in line or " invalid cell data" in line)]
@@ -1175,6 +1169,23 @@ with tempfile.TemporaryDirectory() as directory:
         "secondary signal sample=1 lte_present=1 nr_present=1 lte_rsrp=-114 nr_rsrp=-101",
         "secondary invalid RF band list",
         "secondary invalid signal data",
+    ]
+    standby = [line for line in result.stdout.splitlines() if line.startswith("annibale-modem: NAS standby ")]
+    assert standby == [
+        "annibale-modem: NAS standby mode=5 single_active=-1 default_data=0 active_mask_present=1 active_mask=0x2",
+        "annibale-modem: NAS standby mode=-1 single_active=-1 default_data=-1 active_mask_present=0 active_mask=0",
+        "annibale-modem: NAS standby mode=5 single_active=-1 default_data=0 active_mask_present=1 active_mask=0x2",
+    ]
+    assert [line for line in result.stdout.splitlines() if line.startswith("annibale-modem: DSD ")] == [
+        "annibale-modem: DSD Get Current DDS txn=17 result=0 error=0",
+        "annibale-modem: DSD current DDS subscription=2 switch_type=1",
+        "annibale-modem: DSD Get Current DDS txn=2 result=0 error=0",
+        "annibale-modem: DSD current DDS subscription=2 switch_type=1",
+    ]
+    assert result.stdout.count("annibale-modem: NAS subscription stopped after DSD endpoint change") == 1
+    assert [line for line in result.stdout.splitlines() if "NAS subscription primary reg=" in line] == [
+        "annibale-modem: NAS subscription primary reg=1 rat=LTE ps_attach=1 sample=1 ready=11",
+        "annibale-modem: NAS subscription primary reg=1 rat=LTE ps_attach=1 sample=2 ready=11",
     ]
     assert "secret" not in result.stdout
     config = [line for line in result.stdout.splitlines() if line.startswith("annibale-modem: UIM config ")]

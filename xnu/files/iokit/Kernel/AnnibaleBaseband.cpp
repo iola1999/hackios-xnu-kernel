@@ -7,7 +7,7 @@
  * BHI registers, the board lines) and bsd/dev/annibale/annibale_bb_qmux.h (QMUX on qmux1/qmux2 to QMI over QRTR). The design
  * and its open questions: docs/analysis/2026-11-29-baseband-commcenter.md in the top-level repository.
  *
- * Started only with the boot argument bb=1 (and modem=3, which starts the MPSS).
+ * bb=1 publishes the bridge. modem=3 also starts the physical MPSS worker.
  *
  * Threads. User threads (ABM's) only copy data and queue: answers to the host go to a channel's frame queue, requests for the
  * modem to the transmit queue. The modem's worker thread (annibale_modem.c) owns QRTR: it calls annibale_bb_poll() each cycle,
@@ -39,6 +39,7 @@ void annibale_bb_poll(void);
 int annibale_bb_pending(void);
 void annibale_bb_modem_reset(void);
 void annibale_bb_report(void);
+int annibale_bb_sahara_status(char *text, unsigned size);
 }
 
 #include "../../bsd/dev/annibale/annibale_bb_board.h"
@@ -58,6 +59,8 @@ namespace {
 struct bb_frame {
 	uint32_t len;
 	uint8_t *data;
+	int modem_slot;
+	uint64_t generation;
 };
 struct bb_read {
 	OSAsyncReference64 reference;
@@ -72,12 +75,14 @@ struct bb_channel {
 	uint32_t reads_waiting;
 	uint64_t read_epoch;
 	uint32_t openers;                  /* clients holding the channel open; stock shares it across pci_client and pci_bh */
+	uint32_t peak_openers, sync_reads, reads_completed, start_errors;
 	uint32_t opens, frames_in, frames_out, dropped, bytes_in, bytes_out;
 	uint32_t reads_posted, rd_notopen, rd_badarg, rd_nores, rd_vm, rd_aborted, start_calls;
 };
 struct bb_tx {
 	uint32_t slot, node, port, len, tries;
 	uint8_t cid, service;
+	uint64_t generation;
 	uint8_t *data;
 };
 }
@@ -122,7 +127,7 @@ bb_trace(const char *dir, uint32_t channel, uint32_t service, uint32_t cid, cons
 /* ------------------------------------------------------------------ frame queues (bb_lock held) */
 
 static void
-bb_push(uint32_t channel, const uint8_t *data, uint32_t len)
+bb_push(uint32_t channel, const uint8_t *data, uint32_t len, int modem_slot = -1)
 {
 	bb_channel *c = &bb_ch[channel];
 	uint8_t *copy = len != 0 && len <= BB_FRAME_MAX ? static_cast<uint8_t *>(IOMallocData(len)) : NULL;
@@ -138,7 +143,8 @@ bb_push(uint32_t channel, const uint8_t *data, uint32_t len)
 		return;
 	}
 	memcpy(copy, data, len);
-	c->frames[(c->head + c->count++) % BB_QUEUE] = { len, copy };
+	uint64_t generation = modem_slot >= 0 ? bb_qmux.client[modem_slot].generation : 0;
+	c->frames[(c->head + c->count++) % BB_QUEUE] = { len, copy, modem_slot, generation };
 	c->frames_out++;
 	c->bytes_out += len;
 	IOLockWakeup(bb_lock, c, false);
@@ -151,7 +157,7 @@ static bb_frame
 bb_pop(uint32_t channel)
 {
 	bb_channel *c = &bb_ch[channel];
-	bb_frame f = { 0, NULL };
+	bb_frame f{};
 
 	if (c->count != 0) {
 		f = c->frames[c->head];
@@ -159,6 +165,23 @@ bb_pop(uint32_t channel)
 		c->count--;
 	}
 	return f;
+}
+
+static bool
+bb_frame_ready(uint32_t channel)
+{
+	bb_channel *c = &bb_ch[channel];
+
+	while (c->count != 0) {
+		const bb_frame &f = c->frames[c->head];
+		if (f.modem_slot < 0 || bbq_queued_client_current(&bb_qmux, (unsigned)f.modem_slot, f.generation)) {
+			return true;
+		}
+		bb_frame stale = bb_pop(channel);
+		IOFreeData(stale.data, stale.len);
+		c->dropped++;
+	}
+	return false;
 }
 
 static uint32_t
@@ -169,7 +192,7 @@ bb_qmux_channel(uint32_t qmux)
 
 /* ------------------------------------------------------------------ QMUX from the host (bb_lock held) */
 
-static int
+static uint64_t
 bb_find_server(void *context, uint32_t service, uint32_t *node, uint32_t *port)
 {
 	(void)context;
@@ -189,7 +212,9 @@ bb_queue_tx(const struct bbq_result &r, const uint8_t *sdu)
 		return;
 	}
 	memcpy(copy, sdu, r.len);
-	bb_txq[(bb_tx_head + bb_tx_count++) % BB_TX] = { (uint32_t)r.slot, r.node, r.port, r.len, 0, r.cid, r.service, copy };
+	bb_txq[(bb_tx_head + bb_tx_count++) % BB_TX] = {
+		(uint32_t)r.slot, r.node, r.port, r.len, 0, r.cid, r.service, bb_qmux.client[r.slot].generation, copy,
+	};
 }
 
 /* Apple's private services: no message is implemented yet. Each (service, message) is logged once and answered unsupported. */
@@ -208,7 +233,7 @@ bb_private(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
 		}
 		IOLog("annibale-bb: private service 0x%x message 0x%x (%u bytes) answered not supported\n", r.service, r.message, r.len);
 	}
-	n = bbq_private_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), r.message, r.service, r.cid, BBQ_ERR_NOT_SUPPORTED, NULL, 0,
+	n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), r.message, r.service, r.cid, BBQ_ERR_NOT_SUPPORTED, NULL, 0,
 	    bb_out, sizeof(bb_out));
 	if (n != 0) {
 		bb_push(channel, bb_out, n);
@@ -264,25 +289,25 @@ bb_sahara_open(uint32_t channel)
 }
 
 /* One write from the host on a channel, after its bytes were copied in. */
-static void
+static bool
 bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
 {
 	bb_channel *c = &bb_ch[channel];
+	bool completed = false;
 
 	c->frames_in++;
 	c->bytes_in += len;
 	if (channel == BBB_QMUX1 || channel == BBB_QMUX2) {
 		bb_host_qmux(channel, data, len);
-		return;
+		return false;
 	}
 	if (channel == BBB_SAHARA) {
+		enum bbs_state previous = bb_sahara.state;
 		struct bbs_result r = bbs_host_write(&bb_sahara, data, len, bb_out, sizeof(bb_out));
 		if (r.action == BBS_SEND) {
 			bb_push(channel, bb_out, r.len);
 		}
-		if (bb_sahara.state == BBS_COMPLETE) {
-			bb_sahara_stage_complete();   /* image transfer done: SBL->AMSS */
-		}
+		completed = previous != BBS_COMPLETE && bb_sahara.state == BBS_COMPLETE;
 	}
 	/* The other channels have no device side yet. SAHARA packets start with command and length words; their first writes are logged. */
 	if (c->frames_in <= 16u) {
@@ -290,6 +315,7 @@ bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
 		    len >= 4 ? (uint32_t)(data[0] | data[1] << 8 | data[2] << 16 | (uint32_t)data[3] << 24) : 0u,
 		    len >= 8 ? (uint32_t)(data[4] | data[5] << 8 | data[6] << 16 | (uint32_t)data[7] << 24) : 0u);
 	}
+	return completed;
 }
 
 /* ------------------------------------------------------------------ the modem side (the worker thread) */
@@ -308,7 +334,7 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 	r = bbq_modem(&bb_qmux, slot, node, port, sdu, (uint32_t)length, bb_out, sizeof(bb_out));
 	if (r.action == BBQ_REPLY) {
 		bb_trace("modem", r.channel + 1u, r.service, r.cid, sdu, (uint32_t)length);
-		bb_push(bb_qmux_channel(r.channel), bb_out, r.len);
+		bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot);
 	}
 	IOLockUnlock(bb_lock);
 }
@@ -319,19 +345,10 @@ bb_check_servers(void)
 {
 	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
 		const struct bbq_client *c = &bb_qmux.client[i];
-		uint32_t node = 0, port = 0, service, old_node, old_port;
-		struct bbq_result r;
-
-		if (c->state != BBQ_OPEN || c->private_service ||
-		    (annibale_qrtr_mpss_server_find(c->service, &node, &port) && node == c->node && port == c->port)) {
-			continue;
-		}
-		service = c->service;
-		old_node = c->node;
-		old_port = c->port;
-		IOLog("annibale-bb: service 0x%x at %u:%u has gone; its clients are revoked\n", service, old_node, old_port);
-		for (r = bbq_revoke_next(&bb_qmux, service, old_node, old_port, bb_out, sizeof(bb_out)); r.action == BBQ_REPLY;
-		    r = bbq_revoke_next(&bb_qmux, service, old_node, old_port, bb_out, sizeof(bb_out))) {
+		struct bbq_result r = bbq_revoke_stale(&bb_qmux, i, bb_out, sizeof(bb_out));
+		if (r.action == BBQ_REPLY) {
+			IOLog("annibale-bb: client %u revoked after service 0x%x at %u:%u changed\n",
+			    r.cid, c->service, c->node, c->port);
 			bb_push(bb_qmux_channel(r.channel), bb_out, r.len);
 		}
 	}
@@ -392,8 +409,7 @@ annibale_bb_poll(void)
 			break;
 		}
 		tx = bb_txq[bb_tx_head];
-		live = bb_qmux.client[tx.slot].state == BBQ_OPEN && bb_qmux.client[tx.slot].cid == tx.cid &&
-		    bb_qmux.client[tx.slot].service == tx.service;
+		live = bbq_queued_client_current(&bb_qmux, tx.slot, tx.generation);
 		port = live ? bb_port[tx.slot] : NULL;
 		IOLockUnlock(bb_lock);
 		if (live && port == NULL) {
@@ -513,7 +529,7 @@ bb_reply(const IOExternalMethodArguments *args, IOReturn result, uint32_t count,
 	return AnnibaleBBAsync::send(reference, result, values, count);
 }
 
-static void
+static bool
 bb_finish_read(bb_read *read, IOReturn result, const uint8_t *data, uint32_t len)
 {
 	io_user_reference_t args[1] = { 0 };
@@ -530,9 +546,10 @@ bb_finish_read(bb_read *read, IOReturn result, const uint8_t *data, uint32_t len
 		read->memory->release();
 		read->memory = NULL;
 	}
-	AnnibaleBBAsync::send(read->reference, result, args, 1);
+	IOReturn sent = AnnibaleBBAsync::send(read->reference, result, args, 1);
 	/* The accepted read still owns the wake-port right after sending its completion. */
 	IOUserClient::releaseAsyncReference64(read->reference);
+	return sent == kIOReturnSuccess && result == kIOReturnSuccess && args[0] == len;
 }
 
 static void
@@ -540,25 +557,30 @@ bb_complete(thread_call_param_t, thread_call_param_t)
 {
 	for (;;) {
 		bb_read read;
-		bb_frame frame = { 0, NULL };
-		bool found = false;
+		bb_frame frame{};
+		bb_channel *channel = NULL;
 
 		IOLockLock(bb_lock);
-		for (uint32_t c = 0; c < BBB_CHANNEL_COUNT && !found; c++) {
+		for (uint32_t c = 0; c < BBB_CHANNEL_COUNT; c++) {
 			bb_channel *ch = &bb_ch[c];
-			if (ch->reads_waiting == 0 || ch->count == 0) {
+			if (ch->reads_waiting == 0 || !bb_frame_ready(c)) {
 				continue;
 			}
 			read = ch->reads[0];
 			memmove(&ch->reads[0], &ch->reads[1], (--ch->reads_waiting) * sizeof(ch->reads[0]));
 			frame = bb_pop(c);
-			found = true;
+			channel = ch;
+			break;
 		}
 		IOLockUnlock(bb_lock);
-		if (!found) {
+		if (channel == NULL) {
 			return;
 		}
-		bb_finish_read(&read, kIOReturnSuccess, frame.data, frame.len);
+		if (bb_finish_read(&read, kIOReturnSuccess, frame.data, frame.len) && channel == &bb_ch[BBB_SAHARA]) {
+			IOLockLock(bb_lock);
+			channel->reads_completed++;
+			IOLockUnlock(bb_lock);
+		}
 		IOFreeData(frame.data, frame.len);
 	}
 }
@@ -667,3 +689,22 @@ bb_copy_out(IOExternalMethodArguments *args, const uint8_t *data, uint32_t len)
 }
 
 #include "AnnibaleBasebandClients.inc"
+
+int
+annibale_bb_sahara_status(char *text, unsigned size)
+{
+	if (!bb_published) {
+		return -1;
+	}
+	IOLockLock(bb_lock);
+	const bb_channel *ch = &bb_ch[BBB_SAHARA];
+	int n = snprintf(text, size, "stage=%u state=%u opens=%u openers=%u peak_openers=%u "
+	    "starts=%u start_errors=%u async_reads=%u sync_reads=%u completed=%u waiting=%u "
+	    "queued=%u rx_frames=%u rx_bytes=%u tx_frames=%u tx_bytes=%u dropped=%u read_errors=%u",
+	    bb_exec_stage, (unsigned)bb_sahara.state, ch->opens, ch->openers, ch->peak_openers,
+	    ch->start_calls, ch->start_errors, ch->reads_posted, ch->sync_reads, ch->reads_completed, ch->reads_waiting,
+	    ch->count, ch->frames_in, ch->bytes_in, ch->frames_out, ch->bytes_out, ch->dropped,
+	    ch->rd_notopen + ch->rd_badarg + ch->rd_nores + ch->rd_vm + ch->rd_aborted);
+	IOLockUnlock(bb_lock);
+	return n;
+}

@@ -5,7 +5,7 @@
  * IPA 5.5 endpoint init register layer. Offsets and field layouts are the IPA_HW_v5_5 entries of the
  * vendor ipahal register table (drivers/platform/msm/ipa/ipa_v3/ipahal/ipahal_reg.c,
  * LA.VENDOR.15.4.0.r1-15000-pakala.0): per-endpoint block base 0x1000, stride 0x80, n = 0..30.
- * Field packing follows ipareg_construct_endp_init_{ctrl,mode,hdr,aggr}_n_* and the masks in
+ * Field packing follows ipareg_construct_endp_init_{ctrl,mode,hdr,hdr_ext,aggr}_n_* and the masks in
  * ipahal_reg_i.h; IPA_SETFIELD_IN_REG ORs (val << shift) & mask into a zeroed word.
  *
  * This file is the register mechanics only: it packs a caller-supplied endpoint configuration and
@@ -19,6 +19,7 @@
 #define IPA_EP_CTRL(n)              (0x1000u + 0x80u * (n))
 #define IPA_EP_CTRL_SCND(n)         (0x1004u + 0x80u * (n))
 #define IPA_EP_HDR(n)               (0x1010u + 0x80u * (n))
+#define IPA_EP_HDR_EXT(n)           (0x1014u + 0x80u * (n))
 #define IPA_EP_HDR_METADATA_MASK(n) (0x1018u + 0x80u * (n))
 #define IPA_EP_HDR_METADATA(n)      (0x101cu + 0x80u * (n))
 #define IPA_EP_MODE(n)              (0x1020u + 0x80u * (n))
@@ -58,7 +59,7 @@
 #define IPA_EP_HDR_PKT_SHFT         20u
 #define IPA_EP_HDR_INC_DEAGG_BMSK   0x8000000u
 #define IPA_EP_HDR_INC_DEAGG_SHFT   27u
-/* AGGR_n (v4_5 masks + v5_5 coal_l2): limits are masked to their field width on pack. */
+/* AGGR_n (v4_5 masks + v5_5 coal_l2). */
 #define IPA_EP_AGGR_EN_BMSK         0x3u
 #define IPA_EP_AGGR_EN_SHFT         0u
 #define IPA_EP_AGGR_TYPE_BMSK       0x1cu
@@ -97,6 +98,17 @@ struct ipa_ep_hdr_cfg {
 	bool hdr_len_inc_deagg_hdr;
 };
 
+struct ipa_ep_hdr_ext_cfg {
+	uint8_t len_or_pad_offset;
+	uint8_t pad_to_alignment;
+	uint8_t bytes_to_remove;
+	bool little_endian;
+	bool len_or_pad_valid;
+	bool total_len;                   /* false: field holds padding length */
+	bool payload_len_inc_padding;
+	bool bytes_to_remove_valid;
+};
+
 struct ipa_ep_aggr_cfg {
 	uint8_t aggr_en;                  /* 0 disabled, 1 enabled, 2 bypass */
 	uint8_t aggr_type;
@@ -115,6 +127,7 @@ struct ipa_ep_cfg {
 	uint8_t mode;
 	uint8_t dst_pipe;
 	struct ipa_ep_hdr_cfg hdr;
+	struct ipa_ep_hdr_ext_cfg hdr_ext;
 	uint32_t hdr_metadata;
 	uint32_t hdr_metadata_mask;
 	struct ipa_ep_aggr_cfg aggr;
@@ -147,14 +160,35 @@ ipa_ep_hdr_val(const struct ipa_ep_hdr_cfg *h)
 }
 
 static uint32_t
+ipa_ep_hdr_ext_val(const struct ipa_ep_hdr_cfg *h, const struct ipa_ep_hdr_ext_cfg *ext)
+{
+	/* IPA 5.5 uses the v5.0 layout; HDR carries the low six bits of each split field. */
+	return (uint32_t)!ext->little_endian |
+	       (uint32_t)ext->len_or_pad_valid << 1 |
+	       (uint32_t)ext->total_len << 2 |
+	       (uint32_t)ext->payload_len_inc_padding << 3 |
+	       (uint32_t)(ext->len_or_pad_offset & 0x3fu) << 4 |
+	       (uint32_t)(ext->pad_to_alignment & 0xfu) << 10 |
+	       (uint32_t)(ext->len_or_pad_offset >> 6) << 16 |
+	       (uint32_t)(h->hdr_ofst_pkt_size >> 6) << 18 |
+	       (uint32_t)(h->hdr_additional_const_len >> 6) << 20 |
+	       (uint32_t)ext->bytes_to_remove_valid << 22 |
+	       (uint32_t)ext->bytes_to_remove << 24;
+}
+
+static uint32_t
 ipa_ep_aggr_val(const struct ipa_ep_aggr_cfg *a)
 {
+	const uint32_t max_bytes = IPA_EP_AGGR_BYTE_BMSK >> IPA_EP_AGGR_BYTE_SHFT;
+	const uint32_t max_pkts = IPA_EP_AGGR_PKT_BMSK >> IPA_EP_AGGR_PKT_SHFT;
+	uint32_t bytes = a->byte_limit > max_bytes ? max_bytes : a->byte_limit;
+	uint32_t pkts = a->pkt_limit > max_pkts ? max_pkts : a->pkt_limit;
 	uint32_t v = 0;
 	v = IPA_EP_SET(v, a->aggr_en, IPA_EP_AGGR_EN_SHFT, IPA_EP_AGGR_EN_BMSK);
 	v = IPA_EP_SET(v, a->aggr_type, IPA_EP_AGGR_TYPE_SHFT, IPA_EP_AGGR_TYPE_BMSK);
-	v = IPA_EP_SET(v, a->byte_limit, IPA_EP_AGGR_BYTE_SHFT, IPA_EP_AGGR_BYTE_BMSK);
+	v = IPA_EP_SET(v, bytes, IPA_EP_AGGR_BYTE_SHFT, IPA_EP_AGGR_BYTE_BMSK);
 	v = IPA_EP_SET(v, a->time_limit, IPA_EP_AGGR_TIME_SHFT, IPA_EP_AGGR_TIME_BMSK);
-	v = IPA_EP_SET(v, a->pkt_limit, IPA_EP_AGGR_PKT_SHFT, IPA_EP_AGGR_PKT_BMSK);
+	v = IPA_EP_SET(v, pkts, IPA_EP_AGGR_PKT_SHFT, IPA_EP_AGGR_PKT_BMSK);
 	v = IPA_EP_SET(v, a->sw_eof_active, IPA_EP_AGGR_SW_EOF_SHFT, IPA_EP_AGGR_SW_EOF_BMSK);
 	v = IPA_EP_SET(v, a->force_close, IPA_EP_AGGR_FORCE_SHFT, IPA_EP_AGGR_FORCE_BMSK);
 	v = IPA_EP_SET(v, a->hard_byte_limit_en, IPA_EP_AGGR_HARD_BYTE_SHFT, IPA_EP_AGGR_HARD_BYTE_BMSK);
@@ -164,9 +198,8 @@ ipa_ep_aggr_val(const struct ipa_ep_aggr_cfg *a)
 }
 
 /*
- * Program one endpoint: write MODE/HDR/HDR_METADATA_MASK/HDR_METADATA/AGGR while the endpoint is
- * held, then release CTRL last (configure-then-enable). Returns 0 on success, EINVAL on bad ops or
- * an out-of-range endpoint. The caller owns the configuration values; this layer only packs/writes.
+ * Program one endpoint while held, then release CTRL last. Returns 0 on success or EINVAL for
+ * missing ops or an invalid endpoint. The caller supplies the negotiated format.
  */
 static int
 ipa_ep_apply(const struct ipa_ep_ops *ops, const struct ipa_ep_cfg *cfg)
@@ -178,6 +211,7 @@ ipa_ep_apply(const struct ipa_ep_ops *ops, const struct ipa_ep_cfg *cfg)
 	ops->wr(IPA_EP_CTRL(n), IPA_EP_CTRL_DELAY_BMSK);   /* hold while configuring */
 	ops->wr(IPA_EP_MODE(n), ipa_ep_mode_val(cfg->mode, cfg->dst_pipe));
 	ops->wr(IPA_EP_HDR(n), ipa_ep_hdr_val(&cfg->hdr));
+	ops->wr(IPA_EP_HDR_EXT(n), ipa_ep_hdr_ext_val(&cfg->hdr, &cfg->hdr_ext));
 	ops->wr(IPA_EP_HDR_METADATA_MASK(n), cfg->hdr_metadata_mask);
 	ops->wr(IPA_EP_HDR_METADATA(n), cfg->hdr_metadata);
 	ops->wr(IPA_EP_AGGR(n), ipa_ep_aggr_val(&cfg->aggr));

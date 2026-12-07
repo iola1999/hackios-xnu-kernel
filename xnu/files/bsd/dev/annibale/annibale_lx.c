@@ -27,6 +27,7 @@
 #include <sys/annibale_lx.h>
 #include <sys/annibale_net.h>
 #include <sys/annibale_sta.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
@@ -42,6 +43,8 @@ extern bool disable_kprintf_output;
 extern boolean_t ml_get_interrupts_enabled(void);
 
 #define say annibale_wifi_say
+
+SYSCTL_DECL(_kern_annibale);
 
 static LCK_GRP_DECLARE(lx_lock_group, "annibale-lx");
 static LCK_MTX_DECLARE(lx_lock, &lx_lock_group);
@@ -744,3 +747,59 @@ annibale_lx_prepare(void)
 {
 	return lx_prepare();
 }
+
+__attribute__((weak)) int
+lx_ring_report(char *text, unsigned size)
+{
+	if (size != 0) {
+		text[0] = '\0';
+	}
+	return 0;
+}
+
+static int
+annibale_wifi_rings_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char text[352];
+	int length = lx_ring_report(text, sizeof(text));
+
+	return SYSCTL_OUT(req, text, MIN((size_t)length + 1, sizeof(text)));
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, wifi_rings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, annibale_wifi_rings_sysctl, "A", "Wi-Fi ring scans and data path work by wake source");
+
+static int
+annibale_wifi_msi_status_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	uint32_t enabled = 0;
+	if (!PE_parse_boot_argn("wifi_msi_probe", &enabled, sizeof(enabled)) || enabled != 1) {
+		return EACCES;
+	}
+	if (!mhi_pcie_radio()) {
+		return ENXIO;
+	}
+	uint32_t status = mhi_pcie_msi_status(0);
+	return SYSCTL_OUT(req, &status, sizeof(status));
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, wifi_msi_status, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, annibale_wifi_msi_status_sysctl, "IU", "PCIe RC0 MSI group 0 latched status");
+
+static int
+annibale_wifi_msi_route_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	uint32_t enabled = 0;
+	if (!PE_parse_boot_argn("wifi_msi_probe", &enabled, sizeof(enabled)) || enabled != 1) {
+		return EACCES;
+	}
+	char text[472];
+	int length = mhi_pcie_msi_report(text, sizeof(text));
+	return length < 0 ? ENXIO : SYSCTL_OUT(req, text, MIN((size_t)length + 1, sizeof(text)));
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, wifi_msi_route, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, annibale_wifi_msi_route_sysctl, "A", "PCIe RC0 MSI and GIC state");

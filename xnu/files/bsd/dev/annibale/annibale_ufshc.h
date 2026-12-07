@@ -25,6 +25,7 @@ bool ufshc_available(void);
 void ufshc_set_luns(uint32_t mask);
 int ufshc_switch_in(bool prove);
 int ufshc_switch_out(const char *why);
+bool ufshc_check_link(uint8_t lun, const uint8_t *expected, uint8_t *readback);
 bool ufshc_list_in(void);
 int ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len);
 bool ufshc_add_write_range(uint8_t lun, uint64_t start_lba, uint64_t end_lba);
@@ -34,6 +35,6 @@ int ufshc_strategy_async(buf_t bp, uint8_t lun, uint64_t lun_offset, bool is_wri
 int ufshc_sync_cache(uint8_t lun);
 int ufshc_unmap(uint8_t lun, uint64_t lba, uint32_t blocks);
 void ufshc_report(const char *when);
-void annibale_ufs_quiesce(void);
+bool annibale_ufs_quiesce(void);
 
 #endif

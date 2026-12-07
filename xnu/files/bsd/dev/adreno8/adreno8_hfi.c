@@ -837,6 +837,28 @@ adreno8_speed_tick(void)
 	adreno8_speed_changes++;
 }
 
+/* Only submissions call adreno8_speed_tick(); the processor governor's tick lowers an idle GPU's vote. */
+void
+adreno8_speed_idle_tick(void)
+{
+	uint64_t now = mach_absolute_time(), touched = annibale_cpufreq_touched(), idle, touch_age;
+
+	if (adreno8_speed_now <= 1 || adreno8_speed_ticked == 0 || adreno8_speed_ticked > now) {
+		return;
+	}
+	absolutetime_to_nanoseconds(now - adreno8_speed_ticked, &idle);
+	absolutetime_to_nanoseconds(touched != 0 && touched <= now ? now - touched : now, &touch_age);
+	if (idle >= SPEED_DOWN_NS && touch_age >= (uint64_t)adreno8_touch_ms * 1000000) {
+		uint32_t before = adreno8_speed_now;
+
+		adreno8_speed_tick();
+		if (adreno8_speed_now < before) {
+			printf("adreno8: idle GPU speed %u -> %u MHz\n", adreno8_gx_hz[before] / 1000000,
+			    adreno8_gx_hz[adreno8_speed_now] / 1000000);
+		}
+	}
+}
+
 /* ---- step 16: the last look ------------------------------------------------------------------------------------ */
 
 void

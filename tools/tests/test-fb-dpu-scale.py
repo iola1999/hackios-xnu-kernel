@@ -69,8 +69,6 @@ static uint32_t gDpuScale = 0;
 #define MOCK_MMIO_WORDS (0x10000u / 4u)
 static uint32_t gMmio[MOCK_MMIO_WORDS];
 static uint32_t gWriteCount = 0;
-static int gPointCalls = 0;
-static int gLastPointBuf = -1;
 
 static uint32_t flip_rd(uint32_t off) {
     assert((off & 3u) == 0 && (off / 4u) < MOCK_MMIO_WORDS);
@@ -81,18 +79,6 @@ static void flip_wr(uint32_t off, uint32_t val) {
     assert((off & 3u) == 0 && (off / 4u) < MOCK_MMIO_WORDS);
     gMmio[off / 4u] = val;
     gWriteCount++;
-}
-
-static void flip_point(int which) {
-    gPointCalls++;
-    gLastPointBuf = which;
-    flip.shown = which;
-}
-
-static bool flip_taken(uint32_t limit_us, bool may_sleep) {
-    (void)limit_us;
-    (void)may_sleep;
-    return true;
 }
 
 static uint64_t gScanoutPa = ~0ULL;
@@ -115,8 +101,6 @@ static void loader_set_scanout_pa(uint64_t pa) {
 static void seed_k90_boot_regs(void) {
     memset(gMmio, 0, sizeof(gMmio));
     gWriteCount = 0;
-    gPointCalls = 0;
-    gLastPointBuf = -1;
 
     /* Exact K90 SM8750 boot state from b5r61/run/cmd-1.log */
     const uint32_t sz_1156_half = (2510u << 16) | 578u; /* 0x09ce0242 */
@@ -296,9 +280,8 @@ static void test_guards_and_quiesce(void) {
     flip.shown = 1; /* simulate flip_present() switching scanout to B */
 
     /* Quiesce must convert l10r -> BGRA8888 (0xffff0000) into bufA and restore boot regs */
-    assert(flip_dpu_scale_quiesce(false));
+    assert(flip_dpu_scale_restore(false));
     assert(!dpuScale.active);
-    assert(gLastPointBuf == 0);
     assert(memcmp(boot_snapshot, gMmio, sizeof(boot_snapshot)) == 0);
     for (unsigned i = 0; i < 8 * 6; i++) {
         assert(((uint32_t *)bufA)[i] == 0xffff0000u); /* B=0, G=0, R=255, A=255 */
@@ -308,7 +291,7 @@ static void test_guards_and_quiesce(void) {
     assert(flip_dpu_scale_draw(bufB, surf, 12, 8, 12 * 4, FLIP_FOURCC_BGRA,
         0, 0, 12, 8, 0, 0, 8, 6, 8, 6));
     assert(dpuScale.active);
-    assert(flip_dpu_scale_quiesce(true));
+    assert(flip_dpu_scale_restore(true));
     assert(!dpuScale.active);
     assert(memcmp(boot_snapshot, gMmio, sizeof(boot_snapshot)) == 0);
     for (unsigned i = 0; i < flip.bytes; i++) {

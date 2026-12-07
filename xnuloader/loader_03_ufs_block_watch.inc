@@ -95,7 +95,7 @@ struct loader_block {
 	struct {
 		volatile uint32_t take_back;
 	} loader_native __attribute__((aligned(128)));
-	/* written by the kernel: its list is in the controller (for the loader's log) */
+	/* Written by the kernel during a run; the loader may finish the hand-back after CPU_OFF. */
 	struct {
 		volatile uint32_t list_in;
 		uint32_t switched_in, switched_out;
@@ -242,23 +242,29 @@ hc_print_state(const char *when)
  * is waited for (1 s), cleared if it does not finish (UTRLCLR: every slot of that list is the
  * kernel's), the list stopped, UEFI's address written back, the list started, all read back.
  */
-static void
+static int
 hc_take_back(const char *when)
 {
 	uint32_t lo, hi, rsr, db;
-	uint64_t t;
+	uint64_t t, area = (uintptr_t)hc_area;
 
 	if (!hc_known) {
-		return;
+		return 1;
 	}
 	lo = hc_rd(HC_UTRLBA);
 	hi = hc_rd(HC_UTRLBAU);
 	rsr = hc_rd(HC_UTRLRSR);
 	db = hc_rd(HC_UTRLDBR);
-	if (lo == hc_uefi_lo && hi == hc_uefi_hi && (rsr & 1)) {
+	int ours = (((uint64_t)hi << 32) | lo) == area;
+	int uefis = lo == hc_uefi_lo && hi == hc_uefi_hi;
+	if (uefis && (rsr & 1)) {
 		print("ufs: %s: UEFI's transfer list is in the controller (%x), running, doorbell %x\n", when, (uint64_t)lo,
 		    (uint64_t)db);
-		return;
+		return db == 0 && hc_rd(HC_UTMRLDBR) == 0;
+	}
+	if (!ours && !uefis) {
+		print("ufs: %s: unknown transfer list %x:%x; storage held\n", when, (uint64_t)hi, (uint64_t)lo);
+		return 0;
 	}
 	print("ufs: %s: the controller has list %x:%x (run %x, doorbell %x), not UEFI's %x:%x: taking it back\n", when,
 	    (uint64_t)hi, (uint64_t)lo, (uint64_t)rsr, (uint64_t)db, (uint64_t)hc_uefi_hi, (uint64_t)hc_uefi_lo);
@@ -271,7 +277,7 @@ hc_take_back(const char *when)
 	}
 	if (db != 0) {
 		print("ufs: %s: doorbell %x still set after 1 s\n", when, (uint64_t)db);
-		if (hc_rd(HC_UTRLBA) != hc_uefi_lo || hc_rd(HC_UTRLBAU) != hc_uefi_hi) {
+		if (hc_rd(HC_UTRLBA) == (uint32_t)area && hc_rd(HC_UTRLBAU) == (uint32_t)(area >> 32)) {
 			print("ufs: %s: clearing the kernel's slots (UTRLCLR)\n", when);
 			hc_wr(HC_UTRLCLR, 0);
 			for (t = READ_SYSREG(CNTVCT_EL0); (db = hc_rd(HC_UTRLDBR)) != 0 && hc_ms_since(t) < 1000;) {
@@ -279,28 +285,57 @@ hc_take_back(const char *when)
 			print("ufs: %s: doorbell %x after the clear\n", when, (uint64_t)db);
 		}
 	}
+	if (hc_rd(HC_UTRLBA) != lo || hc_rd(HC_UTRLBAU) != hi ||
+	    hc_rd(HC_UTRLDBR) != 0 || hc_rd(HC_UTMRLDBR) != 0) {
+		print("ufs: %s: transfer list changed or requests still in flight; storage held\n", when);
+		return 0;
+	}
+	hc_wr(HC_UTRLRSR, 0);
+	for (t = READ_SYSREG(CNTVCT_EL0); (hc_rd(HC_UTRLRSR) & 1) && hc_ms_since(t) < 100;) {
+	}
+	if (hc_rd(HC_UTRLRSR) & 1) {
+		print("ufs: %s: transfer list did not stop; storage held\n", when);
+		return 0;
+	}
+	if (hc_rd(HC_UTRLBA) != lo || hc_rd(HC_UTRLBAU) != hi ||
+	    hc_rd(HC_UTRLDBR) != 0 || hc_rd(HC_UTMRLDBR) != 0) {
+		print("ufs: %s: transfer list changed or requests in flight after stop; storage held\n", when);
+		return 0;
+	}
 	/* the completion notifications the kernel's requests left (it says what there was when its list went in) */
 	flush_dcache((uint64_t)(uintptr_t)&block_shared.kernel_native,
 	    (uint64_t)(uintptr_t)&block_shared.kernel_native + sizeof(block_shared.kernel_native));
-	if (block_shared.kernel_native.switched_in != 0) {
+	if (ours && block_shared.kernel_native.switched_in != 0) {
 		uint32_t cnr = hc_rd(HC_UTRLCNR), ours = cnr & ~block_shared.kernel_native.cnr_at_switch;
 
 		if (ours != 0) {
 			hc_wr(HC_UTRLCNR, ours);
 		}
+		uint32_t now = hc_rd(HC_UTRLCNR);
 		print("ufs: %s: completion %x, at the kernel's switch %x: cleared %x, now %x\n", when, (uint64_t)cnr,
-		    (uint64_t)block_shared.kernel_native.cnr_at_switch, (uint64_t)ours, (uint64_t)hc_rd(HC_UTRLCNR));
+		    (uint64_t)block_shared.kernel_native.cnr_at_switch, (uint64_t)ours, (uint64_t)now);
+		if (now & ~block_shared.kernel_native.cnr_at_switch) {
+			print("ufs: %s: kernel completion notifications still set; storage held\n", when);
+			return 0;
+		}
 	}
-	hc_wr(HC_UTRLRSR, 0);
-	for (t = READ_SYSREG(CNTVCT_EL0); (hc_rd(HC_UTRLRSR) & 1) && hc_ms_since(t) < 100;) {
+	if (ours) {
+		hc_wr(HC_UTRLBA, hc_uefi_lo);
+		hc_wr(HC_UTRLBAU, hc_uefi_hi);
 	}
-	hc_wr(HC_UTRLBA, hc_uefi_lo);
-	hc_wr(HC_UTRLBAU, hc_uefi_hi);
 	hc_wr(HC_UTRLRSR, 1);
 	for (t = READ_SYSREG(CNTVCT_EL0); hc_ms_since(t) < 50;) {
 	}
 	hc_print_state(when);
-	print("ufs: %s: UEFI's list %s\n", when, hc_list_is_uefis() ? "put back" : "NOT PUT BACK: the storage is not used");
+	int ready = hc_list_is_uefis() && hc_rd(HC_UTRLDBR) == 0 && hc_rd(HC_UTMRLDBR) == 0;
+	if (ready && ours && block_shared.kernel_native.list_in) {
+		block_shared.kernel_native.list_in = 0;
+		block_shared.kernel_native.switched_out++;
+		clean_dcache((uint64_t)(uintptr_t)&block_shared.kernel_native,
+		    (uint64_t)(uintptr_t)&block_shared.kernel_native + sizeof(block_shared.kernel_native));
+	}
+	print("ufs: %s: UEFI's list %s\n", when, ready ? "put back" : "NOT PUT BACK: the storage is not used");
+	return ready;
 }
 
 /*
@@ -310,10 +345,11 @@ hc_take_back(const char *when)
 static int
 hc_init(void)
 {
-	uint32_t lo, hi, area = (uint32_t)(uintptr_t)hc_area;
+	uint32_t lo, hi;
+	uint64_t area = (uintptr_t)hc_area;
 
-	if (!hc_requested) {
-		return 0;
+	if (!hc_requested && !hc_known) {
+		return 1;
 	}
 	lo = hc_rd(HC_UTRLBA);
 	hi = hc_rd(HC_UTRLBAU);
@@ -321,26 +357,19 @@ hc_init(void)
 	    HC_PA, (uint64_t)hc_rd(HC_CAP), (uint64_t)hc_rd(HC_VER), (uint64_t)hc_rd(HC_HCE), (uint64_t)hc_rd(HC_HCS),
 	    (uint64_t)hc_rd(HC_IS), (uint64_t)hc_rd(HC_IE), (uint64_t)hi, (uint64_t)lo, (uint64_t)hc_rd(HC_UTRLRSR),
 	    (uint64_t)hc_rd(HC_UTRLDBR));
+	int uses_loader_area = (((uint64_t)hi << 32) | lo) == area;
 	if (!hc_known) {
-		if (hi == 0 && lo == area) {
-			print("ufs: the controller has this loader's own area for its list before any run: left alone\n");
+		if (uses_loader_area || (lo == 0 && hi == 0)) {
 			return 0;
 		}
 		hc_uefi_lo = lo;
 		hc_uefi_hi = hi;
 		hc_known = 1;
 		print("ufs: UEFI's transfer list is at %x:%x; it is put back after every run\n", (uint64_t)hi, (uint64_t)lo);
-	} else if (lo != hc_uefi_lo || hi != hc_uefi_hi) {
-		if (hi == 0 && lo == area) {
-			hc_take_back("before the run");
-		} else {
-			print("ufs: UEFI's list moved from %x:%x to %x:%x: that is UEFI's now\n", (uint64_t)hc_uefi_hi,
-			    (uint64_t)hc_uefi_lo, (uint64_t)hi, (uint64_t)lo);
-			hc_uefi_lo = lo;
-			hc_uefi_hi = hi;
-		}
+	} else if (uses_loader_area) {
+		return hc_take_back("before the run");
 	}
-	return hc_list_is_uefis();
+	return hc_list_is_uefis() && hc_rd(HC_UTRLDBR) == 0 && hc_rd(HC_UTMRLDBR) == 0;
 }
 
 /*
@@ -463,7 +492,8 @@ block_start(void)
 		block_bios[block_shared.parts++] = units[u].bio;
 	}
 	/* the kernel's own transfer list: this loader's area, if the controller is as UEFI keeps it */
-	if (hc_known && hc_list_is_uefis() && hc_rd(HC_UTRLDBR) == 0 && (hc_rd(HC_HCE) & 1)) {
+	if (hc_requested && hc_known && hc_list_is_uefis() && hc_rd(HC_UTRLDBR) == 0 &&
+	    hc_rd(HC_UTMRLDBR) == 0 && (hc_rd(HC_HCE) & 1)) {
 		memset(hc_area, 0, sizeof(hc_area));
 		flush_dcache((uint64_t)(uintptr_t)hc_area, (uint64_t)(uintptr_t)hc_area + sizeof(hc_area));
 		block_shared.native.hc_pa = HC_PA;
@@ -986,4 +1016,3 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	return status;
 	/* LC-TAIL-END */
 }
-

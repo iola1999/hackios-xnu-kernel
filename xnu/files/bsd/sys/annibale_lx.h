@@ -102,5 +102,7 @@ void	 lx_stop(void);
 int	 lx_transmit(const unsigned char *frame, unsigned long length);
 /* before lx_start(), if the kernel wants it early: take the memory the radio will be shown. 0, or an errno. */
 int	 lx_prepare(void);
+/* Cumulative ring scans and DP work units by wake source, formatted for the sysctl. */
+int	 lx_ring_report(char *text, unsigned size);
 
 #endif

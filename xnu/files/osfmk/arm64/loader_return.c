@@ -47,6 +47,7 @@ extern int vsnprintf(char *, size_t, const char *, va_list);
 #if defined(GENERIC_GIC_V3_IRQ)
 extern void gic_v3_irq_quiesce(void);
 extern void gic_v3_irq_cpu_shutdown(void);
+extern bool gic_v3_its_queue_close(void);
 #endif
 
 void loader_log_putc(char c);
@@ -62,10 +63,10 @@ extern bool annibale_iris_return_quiesce(void);
 extern bool annibale_camera_return_quiesce(void);
 extern void annibale_modem_stop(void);
 extern bool annibale_modem_return_quiesce(void);
-extern void MiniIOMobileFramebufferQuiesce(void);   /* iokit/Kernel/MiniFramebufferFlip.inc */
+extern bool MiniIOMobileFramebufferQuiesce(void);   /* iokit/Kernel/MiniFramebufferFlip.inc */
 extern void MiniIOMobileFramebufferPowerOff(void);
 boolean_t annibale_halting_poweroff = FALSE;
-extern void annibale_ufs_quiesce(void);
+extern bool annibale_ufs_quiesce(void);
 extern void annibale_var_save_on_return(void);   /* bsd/dev/annibale_ufs.c: the data volume into the flash */
 extern int annibale_klog_write(const void *buf, uint64_t len);   /* bsd/dev/annibale/annibale_nvram.inc */
 extern uint32_t crc32(uint32_t crc, const void *buf, size_t len);
@@ -810,7 +811,6 @@ loader_return(void)
 		loader_panic_sync_ufs("loader_return", 1);
 	}
 
-	annibale_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
 	adreno8_return_quiesce();       /* the GMU back in reset and its translation off without parking */
 	/*
 	 * The camera and iris return paths reclaim the shared apps SMMU with lockless MMIO, assuming
@@ -823,22 +823,32 @@ loader_return(void)
 #else
 	bool cpus_stopped = true;
 #endif
+	bool ufs_quiesced = cpus_stopped && annibale_ufs_quiesce();
 	bool iris_quiesced = cpus_stopped && annibale_iris_return_quiesce();
 	bool cam_quiesced = cpus_stopped && annibale_camera_return_quiesce();
 	bool modem_quiesced = annibale_modem_return_quiesce();
+#if defined(GENERIC_GIC_V3_IRQ)
+	bool its_quiesced = gic_v3_its_queue_close();
+#else
+	bool its_quiesced = true;
+#endif
 	annibale_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
 	annibale_haptic_quiesce();      /* or the PMIC's haptics block of the other phone, if it was configured */
 	annibale_torch_quiesce();       /* or the other phone's, lit on its PMIC's flash module */
-	if (annibale_halting_poweroff) {
-		MiniIOMobileFramebufferPowerOff();
-	} else {
-		MiniIOMobileFramebufferQuiesce();       /* the display back on the boot framebuffer, the last frame in it (fb_flip) */
+	bool display_quiesced = cpus_stopped;
+	if (cpus_stopped) {
+		if (annibale_halting_poweroff) {
+			MiniIOMobileFramebufferPowerOff();
+		} else {
+			display_quiesced = MiniIOMobileFramebufferQuiesce();
+		}
 	}
 
 	hv_wdt_pet_NOW();
 	/* reason 3 keeps loader memory held even if every kernel CPU is off. */
-	loader_jump((iris_quiesced && cam_quiesced && modem_quiesced) ? 0 : 3,
-	    !iris_quiesced ? 9 : (!cam_quiesced ? 10 : (modem_quiesced ? 0 : 4)));
+	uint64_t held_device = !iris_quiesced ? 9 : !cam_quiesced ? 10 : !modem_quiesced ? 4 : !its_quiesced ? 11 :
+	    !display_quiesced ? 12 : !ufs_quiesced ? 13 : 0;
+	loader_jump(held_device == 0 ? 0 : 3, held_device);
 }
 
 /* iOS shuts down (poweroff) or restarts: the loader is told which, then the run ends as loader_return does. */

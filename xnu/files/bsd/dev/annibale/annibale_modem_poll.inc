@@ -129,7 +129,8 @@ modem_uim_poll_status(void)
 {
 	struct qmi_svc_slot *uim = &qmi_slots[SLOT_UIM];
 
-	if (!uim->online) {
+	/* Enrollment owns the tracked card-status request until confirmation ends. */
+	if (!uim->online || modem_enroll.phase == ENROLL_REREAD) {
 		return;
 	}
 	if (uim_events.refresh_attempts_left == 0) {
@@ -417,6 +418,7 @@ modem_qmi_poll_services(void)
 		qmi_slots[SLOT_NAS].queried = true;
 		modem_qmi_send(SLOT_NAS, QMI_NAS_GET_SIG_INFO, NULL, 0);
 	}
+	modem_nas_usage_poll();
 	modem_wds_poll();
 	modem_wms_poll_events();
 loc:
@@ -430,7 +432,7 @@ loc:
 			printf("annibale-modem: QMI LOC querying msgs/fields(0x21) + INFORM_CLIENT_REV=2\n");
 		}
 	}
-	if (qmi_slots[SLOT_LOC].online && loc_reg_ok && !loc_probe_started) {
+	if (modem_loc_probe_arg == 1 && qmi_slots[SLOT_LOC].online && loc_reg_ok && !loc_probe_started) {
 		if (modem_qmi_send(SLOT_LOC, QMI_LOC_START, loc_start_tlvs, sizeof(loc_start_tlvs)) == 0) {
 			loc_probe_started = true;
 			loc_stop_tick = modem_tick + 600u;
@@ -442,10 +444,10 @@ loc:
 static int
 modem_wds_request(bool wanted)
 {
+	if (wanted && (modem_no_wds_arg == 1 || modem_bb_arg != 0)) {
+		return ENOTSUP;
+	}
 	if (modem_wds_manual_arg == 1 && wanted) {
-		if (modem_no_wds_arg == 1 || modem_bb_arg != 0) {
-			return ENOTSUP;
-		}
 		/* An early request must be retried after confirming UIM and NAS. */
 		if (wds_refresh != WDS_REFRESH_NONE || modem_status.sim_state != 2 || !modem_pin_wds_ready() ||
 		    modem_status.reg_state != 1 || !qmi_slots[SLOT_WDS].online || !qmi_slots[SLOT_UIM].online ||

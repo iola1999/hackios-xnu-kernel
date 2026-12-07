@@ -357,7 +357,7 @@ compose_logs(const char *klog, uint64_t klog_len)
 static int hc_list_is_uefis(void);
 static int hc_log_skips;                /* logs not written this run (said twice at most) */
 static void hc_print_state(const char *when);
-static void hc_take_back(const char *when);
+static int hc_take_back(const char *when);
 static int skip_ufs_arbitration;        /* annibale: the kernel never shares the UFS controller, set at platform selection */
 static int firmware_fault;              /* UEFI exception handler ran (set in exception_handler) */
 
@@ -900,4 +900,3 @@ dt_end(struct dt_writer *w)
 {
 	w->depth--;
 }
-

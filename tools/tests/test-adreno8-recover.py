@@ -181,6 +181,7 @@ uint64_t *adreno8_space_entry(struct adreno8_gpu_space *sp, uint32_t va) { (void
 bool adreno8_smmu_tlb_invalidate_range(struct adreno8_gpu_space *sp, uint64_t va, uint64_t sz) { (void)sp;(void)va;(void)sz; return true; }
 bool adreno8_clock_started(void) { return true; }
 void adreno8_speed_tick(void) {}
+void adreno8_speed_idle_tick(void) {}
 void adreno8_speed_state(uint32_t *m, uint32_t *c) { *m = 160; *c = 0; }
 bool adreno8_hfi_poll(void) { return !g_hfi_fault; }
 static unsigned g_hfi_sends;

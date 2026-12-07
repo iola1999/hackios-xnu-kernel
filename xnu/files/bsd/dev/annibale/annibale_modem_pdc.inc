@@ -3,9 +3,11 @@
 #define PDC_GET_CONFIG_INFO           0x0028u
 #define PDC_CONFIG_MODEM_SW           1u
 #define PDC_CONFIG_ID_MAX             124u
+#define PDC_TIMEOUT_SECS              5u
 
 struct modem_pdc_id {
 	uint8_t len, bytes[PDC_CONFIG_ID_MAX];
+	bool pending_only;
 };
 
 static struct {
@@ -13,7 +15,7 @@ static struct {
 	uint64_t deadline;
 	uint32_t port, restart;
 	uint16_t txn;
-	bool waiting, acked, indicated, done;
+	bool announced, waiting, acked, indicated, done;
 	uint16_t error;
 	bool pending, description, cmcc, version_valid;
 	uint32_t version;
@@ -42,8 +44,37 @@ static bool
 modem_pdc_current(void)
 {
 	uint32_t node, port;
-	return modem_nas_subscription_ready() && pdc.restart == mpss_restart_count &&
+	return modem_subscription_card_current() && pdc.restart == mpss_restart_count &&
 	       annibale_qrtr_mpss_server_find(PDC_SERVICE, &node, &port) && port == pdc.port;
+}
+
+static void
+modem_pdc_invalidate(const char *reason)
+{
+	if (pdc.client != NULL && !pdc.done) {
+		pdc.done = true;
+		printf("annibale-modem: PDC stopped after %s\n", reason);
+	}
+}
+
+static void
+modem_pdc_server(__unused void *arg, bool arrived, uint32_t service,
+    __unused uint32_t version, __unused uint32_t instance, uint32_t node, uint32_t port)
+{
+	if (service != PDC_SERVICE || node != QRTR_NODE_MPSS) {
+		return;
+	}
+	lck_mtx_lock(&modem_lock);
+	if ((!arrived && port == pdc.port) || (arrived && !modem_pdc_current())) {
+		modem_pdc_invalidate("PDC endpoint change");
+	} else if (arrived && port == pdc.port && pdc.client != NULL && !pdc.done && !pdc.announced) {
+		if (mach_absolute_time() >= pdc.deadline) {
+			modem_pdc_invalidate("PDC announcement timeout");
+		} else {
+			pdc.announced = true;
+		}
+	}
+	lck_mtx_unlock(&modem_lock);
 }
 
 static bool
@@ -64,7 +95,7 @@ modem_pdc_cmcc(const uint8_t *description, size_t size)
 static bool
 modem_pdc_indication(uint16_t message, const uint8_t *tlvs, size_t len)
 {
-	const uint8_t *active = NULL, *description = NULL;
+	const uint8_t *active = NULL, *pending = NULL, *description = NULL;
 	unsigned fields_seen = 0;
 	uint16_t error = 0;
 	size_t active_len = 0, pending_len = 0, description_len = 0;
@@ -105,6 +136,7 @@ modem_pdc_indication(uint16_t message, const uint8_t *tlvs, size_t len)
 					active = value + 1;
 				} else {
 					pending_len = value[0];
+					pending = value + 1;
 				}
 			} else if (tag == 0x12) {
 				if (size == 0 || size != 1u + value[0]) {
@@ -134,10 +166,11 @@ modem_pdc_indication(uint16_t message, const uint8_t *tlvs, size_t len)
 	pdc.error = error;
 	if (message == PDC_GET_SELECTED_CONFIG) {
 		struct modem_pdc_id *id = &pdc.selected[modem_pdc_subscription()];
-		id->len = error == 0 ? (uint8_t)active_len : 0;
+		id->pending_only = error == 0 && active_len == 0 && pending_len != 0;
+		id->len = error == 0 ? (uint8_t)(id->pending_only ? pending_len : active_len) : 0;
 		pdc.pending = error == 0 && pending_len != 0;
 		if (id->len != 0) {
-			memcpy(id->bytes, active, id->len);
+			memcpy(id->bytes, id->pending_only ? pending : active, id->len);
 		}
 	} else {
 		pdc.description = error == 0 && description_len != 0;
@@ -163,7 +196,7 @@ modem_pdc_rx(__unused void *context, uint32_t node, uint32_t port, const void *d
 	}
 	const uint8_t *tlvs = msg + QMI_HEADER_SIZE;
 	lck_mtx_lock(&modem_lock);
-	if (!pdc.waiting || message != modem_pdc_message() || port != pdc.port ||
+	if (pdc.done || !pdc.waiting || message != modem_pdc_message() || port != pdc.port ||
 	    !modem_pdc_current() || mach_absolute_time() >= pdc.deadline) {
 		goto out;
 	}
@@ -189,14 +222,15 @@ modem_pdc_rx(__unused void *context, uint32_t node, uint32_t port, const void *d
 	if (pdc.acked && pdc.indicated) {
 		if (message == PDC_GET_SELECTED_CONFIG) {
 			const struct modem_pdc_id *primary = &pdc.selected[0];
-			int match = pdc.txn != 2 || primary->len == 0 || id->len == 0 ? -1 :
+			bool active = id->len != 0 && !id->pending_only;
+			int match = pdc.txn != 2 || primary->len == 0 || primary->pending_only || !active ? -1 :
 			    primary->len == id->len && memcmp(primary->bytes, id->bytes, id->len) == 0;
 			printf("annibale-modem: PDC %s selected error=%u active=%u pending=%u matches_primary=%d\n",
-			    role, pdc.error, id->len != 0, pdc.pending, match);
+			    role, pdc.error, active, pdc.pending, match);
 		} else {
-			printf("annibale-modem: PDC %s info error=%u description=%u cmcc=%d version_valid=%u version=%#x\n",
+			printf("annibale-modem: PDC %s info error=%u description=%u cmcc=%d version_valid=%u version=%#x source=%s\n",
 			    role, pdc.error, pdc.description, pdc.description ? (int)pdc.cmcc : -1,
-			    pdc.version_valid, pdc.version);
+			    pdc.version_valid, pdc.version, id->pending_only ? "pending" : "active");
 		}
 		pdc.waiting = false;
 	}
@@ -212,20 +246,32 @@ modem_pdc_poll(void)
 	}
 	if (pdc.client == NULL) {
 		uint32_t node;
-		if (!modem_nas_subscription_ready() || !annibale_qrtr_mpss_server_find(PDC_SERVICE, &node, &pdc.port)) {
+		/* PDC reads the modem's selected profile, even before a USIM is ready. */
+		if (!modem_subscription_card_current() || !annibale_qrtr_mpss_server_find(PDC_SERVICE, &node, &pdc.port)) {
 			return;
 		}
-		pdc.client = annibale_qrtr.open(modem_pdc_rx, NULL, NULL);
+		pdc.client = annibale_qrtr.open(modem_pdc_rx, modem_pdc_server, NULL);
 		if (pdc.client == NULL) {
 			pdc.done = true;
 			printf("annibale-modem: PDC no QRTR client\n");
 			return;
 		}
 		pdc.restart = mpss_restart_count;
+		if (annibale_qrtr.lookup(pdc.client, PDC_SERVICE, 0, 0) != 0) {
+			modem_pdc_invalidate("PDC lookup failed");
+			return;
+		}
+		clock_interval_to_deadline(PDC_TIMEOUT_SECS, NSEC_PER_SEC, &pdc.deadline);
 	}
 	if (!modem_pdc_current()) {
-		printf("annibale-modem: PDC endpoint or SIM changed\n");
-		pdc.done = true;
+		modem_pdc_invalidate("endpoint or SIM change");
+		return;
+	}
+	/* A fresh QRTR lookup receives withdrawals only after its initial announcements. */
+	if (!pdc.announced) {
+		if (mach_absolute_time() >= pdc.deadline) {
+			modem_pdc_invalidate("PDC announcement timeout");
+		}
 		return;
 	}
 	if (pdc.waiting) {
@@ -239,7 +285,7 @@ modem_pdc_poll(void)
 		}
 		pdc.waiting = false;
 	}
-	/* Config Info takes the binary ID returned by a completed selection query. */
+	/* Prefer the active profile; a completed selection can return only a pending one. */
 	do {
 		pdc.txn++;
 	} while (pdc.txn >= 3 && pdc.txn <= 4 && pdc.selected[modem_pdc_subscription()].len == 0);
@@ -277,7 +323,7 @@ modem_pdc_poll(void)
 		return;
 	}
 	pdc.waiting = true;
-	clock_interval_to_deadline(5u, NSEC_PER_SEC, &pdc.deadline);
+	clock_interval_to_deadline(PDC_TIMEOUT_SECS, NSEC_PER_SEC, &pdc.deadline);
 }
 
 /* QRTR close may wait for a receive callback that needs modem_lock. */

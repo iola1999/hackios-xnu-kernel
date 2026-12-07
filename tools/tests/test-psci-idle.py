@@ -52,8 +52,10 @@ static uint32_t g_psci_cl5_arg = 0;
 static int64_t g_psci_ver = 0x00010001LL;
 static int64_t g_psci_feat = 0x3LL;
 static int64_t g_psci_mode_feat = 0;
+static unsigned g_stat_queries;
 static int64_t g_psci_set_mode_ret = 0;
 static int64_t g_psci_suspend_ret = 0;
+static uint64_t g_suspend_elapsed;
 static int64_t (*g_suspend_hook)(uint64_t power_state);
 static unsigned g_wfi_calls = 0;
 static unsigned g_suspend_calls = 0;
@@ -70,6 +72,7 @@ static int cpu_number(void) { return g_cur_cpu; }
 static int ml_get_max_cpu_number(void) { return 3; }
 static uint64_t mach_absolute_time(void) { return g_now; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *res) { *res = ns; } /* 1 tick = 1 ns in test */
+static void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *res) { *res = ticks; }
 static int SecureDTLookupEntry(void *b, const char *p, DTEntry *e) { (void)b; (void)p; *e = NULL; return 1; }
 static int SecureDTGetProperty(DTEntry e, const char *n, void const **v, unsigned *s) { (void)e; (void)n; (void)v; (void)s; return 1; }
 static bool PE_parse_boot_argn(const char *k, void *v, unsigned s) {
@@ -95,6 +98,8 @@ static void gic_v3_signal_kinds(int cpu, uint32_t kinds[GIC_SIGNAL_KINDS]) {
 #define PSCI_SET_SUSPEND_MODE   0x8400000Fu
 #define PSCI_SUSPEND_MODE_OSI   1u
 #define PSCI_CPU_SUSPEND        0xC4000001u
+#define PSCI_STAT_RESIDENCY     0xC4000010u
+#define PSCI_STAT_COUNT         0xC4000011u
 #define PSCI_RET_DENIED         (-3)
 #define PSCI_C4_STATE_ID        0x00000004u
 #define PSCI_CL5_STATE_ID       0x01000054u
@@ -107,19 +112,28 @@ static bool     psci_idle_enabled;
 static bool     psci_idle_disabled;
 static bool     psci_cl5_enabled;
 static bool     psci_cl5_disabled;
+static int32_t  psci_stat_residency_feat = -1;
+static int32_t  psci_stat_count_feat = -1;
 static uint64_t psci_c4_min_ticks[2];
 static uint64_t psci_cl5_min_ticks;
 static uint32_t psci_c1_lock;
 static uint32_t psci_c1_idle_mask;
 static uint64_t psci_c1_pop[2];
 static uint64_t psci_c4_count[MAX_CPUS];
+static uint64_t psci_c4_ticks[MAX_CPUS];
 static uint64_t psci_c4_err_count[MAX_CPUS];
 static uint64_t psci_cl5_count[MAX_CPUS];
 static uint64_t psci_cl5_denied_count[MAX_CPUS];
 static uint64_t psci_cl5_err_count[MAX_CPUS];
 
 static int64_t psci_call(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3) {
+    assert(fn != PSCI_STAT_RESIDENCY && fn != PSCI_STAT_COUNT);
     if (fn == PSCI_VERSION) return g_psci_ver;
+    if (fn == PSCI_FEATURES && (a1 == PSCI_STAT_RESIDENCY || a1 == PSCI_STAT_COUNT)) {
+        assert(a2 == 0 && a3 == 0);
+        g_stat_queries++;
+        return a1 == PSCI_STAT_RESIDENCY ? 0 : -1;
+    }
     if (fn == PSCI_FEATURES && a1 == PSCI_CPU_SUSPEND) return g_psci_feat;
     if (fn == PSCI_FEATURES && a1 == PSCI_SET_SUSPEND_MODE) return g_psci_mode_feat;
     if (fn == PSCI_SET_SUSPEND_MODE) {
@@ -133,6 +147,7 @@ static int64_t psci_call(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3) {
         g_last_entry = a2;
         g_last_ctx = a3;
         if (g_suspend_hook) return g_suspend_hook(a1);
+        g_now += g_suspend_elapsed;
         return g_psci_suspend_ret;
     }
     return -1;
@@ -145,12 +160,14 @@ static void reset_state(void) {
     psci_idle_disabled = false;
     psci_cl5_enabled = false;
     psci_cl5_disabled = false;
+    psci_stat_residency_feat = psci_stat_count_feat = -1;
     memset(psci_c4_min_ticks, 0, sizeof(psci_c4_min_ticks));
     psci_cl5_min_ticks = 0;
     psci_c1_lock = 0;
     psci_c1_idle_mask = 0;
     memset(psci_c1_pop, 0, sizeof(psci_c1_pop));
     memset(psci_c4_count, 0, sizeof(psci_c4_count));
+    memset(psci_c4_ticks, 0, sizeof(psci_c4_ticks));
     memset(psci_c4_err_count, 0, sizeof(psci_c4_err_count));
     memset(psci_cl5_count, 0, sizeof(psci_cl5_count));
     memset(psci_cl5_denied_count, 0, sizeof(psci_cl5_denied_count));
@@ -162,9 +179,11 @@ static void reset_state(void) {
     g_cpus[3].cpu_phys_id = 0x00200u; /* cluster0 medium */
     g_cur_cpu = 0;
     g_now = 10000000ULL;
+    g_suspend_elapsed = 0;
     g_wfi_calls = 0;
     g_suspend_calls = 0;
     g_set_mode_calls = 0;
+    g_stat_queries = 0;
     g_last_suspend_mode = 999;
     g_psci_ver = 0x00010001LL;
     g_psci_feat = 0x3LL;
@@ -198,6 +217,11 @@ static int64_t peer_enter_hook(uint64_t power_state) {
 int main(void) {
     char report[2048];
 
+    reset_state();
+    g_psci_ver = 2; /* PSCI 0.2 does not have PSCI_FEATURES. */
+    psci_smp_init();
+    assert(g_stat_queries == 0);
+
     /* 1. Default psci_idle=0 -> always WFI, zero PSCI_CPU_SUSPEND calls. */
     reset_state();
     g_psci_idle_arg = 0;
@@ -206,6 +230,9 @@ int main(void) {
     g_cpus[2].rtcPop = g_now + 2000000ULL; /* 2 ms */
     psci_smp_cpu_idle();
     assert(g_suspend_calls == 0 && g_wfi_calls == 1);
+    assert(g_stat_queries == 2);
+    assert(psci_smp_report(report, sizeof(report)) > 0);
+    assert(strstr(report, "stat_residency_feat 0 stat_count_feat -1") != NULL && g_stat_queries == 2);
 
     /* 2. psci_idle=1 + firmware unsupported (feat=-1) -> stays disabled, WFI only. */
     reset_state();
@@ -227,10 +254,12 @@ int main(void) {
     psci_smp_cpu_idle();
     assert(g_suspend_calls == 0 && g_wfi_calls == 1);
     g_cpus[2].rtcPop = g_now + 560000ULL;
+    g_suspend_elapsed = 270000;
     psci_smp_cpu_idle();
     assert(g_suspend_calls == 1 && g_wfi_calls == 1);
     assert(g_last_power_state == 0x00000004u && g_last_entry == 0 && g_last_ctx == 0);
     assert(psci_c4_count[2] == 1 && psci_c4_err_count[2] == 0);
+    assert(psci_c4_ticks[2] == 270000);
 
     /* Earlier cpu_idle_pop overrides longer rtcPop and keeps core in WFI when < min residency. */
     g_cpus[2].rtcPop = g_now + 2000000ULL;
@@ -245,6 +274,7 @@ int main(void) {
     psci_smp_cpu_idle();
     assert(g_suspend_calls == 1 && g_wfi_calls == 3);
     g_cpus[0].rtcPop = g_now + 686000ULL;
+    g_suspend_elapsed = 500000;
     psci_smp_cpu_idle();
     assert(g_suspend_calls == 2 && g_wfi_calls == 3);
     assert(psci_c4_count[0] == 1);
@@ -253,12 +283,14 @@ int main(void) {
     int n = psci_smp_report(report, sizeof(report));
     assert(n > 0 && strstr(report, "psci_idle 1 psci_cl5 0") != NULL);
     assert(strstr(report, "c4 1 c4_err 0 cl5 0 cl5_denied 0 cl5_err 0") != NULL);
+    assert(strstr(report, "cl5_err 0 c4_call_us 500;") != NULL);
 
     /* 4. Non-zero PSCI error latches psci_idle_disabled and falls back to WFI permanently. */
     g_psci_suspend_ret = -2; /* invalid parameters */
     g_cpus[0].rtcPop = g_now + 5000000ULL;
     psci_smp_cpu_idle();
     assert(g_suspend_calls == 3 && g_wfi_calls == 4 && psci_c4_err_count[0] == 1);
+    assert(psci_c4_ticks[0] == 500000);
     assert(psci_idle_disabled == true);
     /* Subsequent long idle skips PSCI_CPU_SUSPEND completely */
     psci_smp_cpu_idle();
@@ -274,6 +306,11 @@ int main(void) {
 
     reset_state();
     g_psci_idle_arg = 1; g_psci_cl5_arg = 1; g_psci_feat = 0x2LL; /* osi=0 */
+    psci_smp_init();
+    assert(g_set_mode_calls == 0 && psci_idle_enabled && !psci_cl5_enabled);
+
+    reset_state();
+    g_psci_idle_arg = 1; g_psci_cl5_arg = 1; g_psci_mode_feat = -1;
     psci_smp_init();
     assert(g_set_mode_calls == 0 && psci_idle_enabled && !psci_cl5_enabled);
 

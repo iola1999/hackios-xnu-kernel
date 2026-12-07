@@ -151,11 +151,14 @@ static void AnnibaleBatteryReport(const void *p, unsigned size) {
 ''' + "\n".join(globals_)
     code += "\nint\n" + function(state, "annibale_battery_temperature")
     code += "\nvoid\n" + function(state, "annibale_battery_report")
+    if '#include "annibale_battery_power.inc"' in battery:
+        code += "\n#define HAS_POWER_CAPTURE 1\n"
     code += r'''
 #define SDA 0
 #define SCL 1
 #define OUTPUT (1u << 9)
 #define TRACE_REGISTERS 4
+#define os_atomic_load(p, o) (*(p))
 ''' + "\n".join(defines + mca) + r'''
 static uint64_t fake_now = 1;      /* one tick a nanosecond */
 static uint64_t mach_absolute_time() { return fake_now; }
@@ -168,6 +171,10 @@ static unsigned wakeups;
 static void thread_wakeup(event_t) { wakeups++; }
 static bool battery_soon;
 static int battery_trace;
+#ifdef HAS_POWER_CAPTURE
+static int battery_power_capture;
+static void battery_power_sample(uint64_t, unsigned, const annibale_battery_state *) {}
+#endif
 static uint32_t trace_refused;
 static const uint8_t trace_registers[TRACE_REGISTERS] = {0x0a, 0x14, 0x30, 0x32};
 static void battery_trace_sample(const uint16_t *, const uint16_t *, const annibale_battery_state *, int,
@@ -527,7 +534,13 @@ int main(int argc, char **argv) {
         pmic_glink_poll_and_control(&cool);
         check_sent({{2, 0x2003, 0}, {2, 0x2007, 4480}, {2, 0x2006, 374}, {2, 0x2019, 0},
                     {2, 0x2008, 1500}, {2, 0x2005, 2000}, {2, 0x2003, 1}, pdo, type, chgr, vbus});
+#ifdef HAS_POWER_CAPTURE
+        battery_power_capture = 1;
+        pmic_glink_poll_and_control(&cool); check_sent({{1, 0x20004, 0}, pdo, type, chgr, vbus});
+        battery_power_capture = 0;
+#else
         pmic_glink_poll_and_control(&cool); check_sent({pdo, type, chgr, vbus});
+#endif
         pmic_glink_poll_and_control(&cool); check_sent({pdo, type, chgr, vbus});
         pmic_glink_poll_and_control(&cool);                                 /* every third sample, no pause */
         check_sent({{2, 0x2007, 4480}, {2, 0x2006, 374}, {2, 0x2019, 0}, {2, 0x2008, 1500}, {2, 0x2005, 2000},

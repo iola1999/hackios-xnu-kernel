@@ -72,48 +72,41 @@ ipa_dpm_build_open_port(uint8_t *buf, size_t cap, uint16_t txn,
 	return 7 + sizeof(tlv);
 }
 
-/* Locate a TLV in a QMI payload; returns its value pointer and length, or NULL. */
-static const uint8_t *
-ipa_dpm_find_tlv(const uint8_t *tlvs, size_t len, uint8_t type, uint16_t *out_len)
-{
-	size_t off = 0;
-
-	while (off + 3 <= len) {
-		uint8_t t = tlvs[off];
-		uint16_t l = ipa_dpm_get16(tlvs + off + 1);
-
-		if (off + 3 + (size_t)l > len) {
-			break;
-		}
-		if (t == type) {
-			if (out_len != NULL) {
-				*out_len = l;
-			}
-			return tlvs + off + 3;
-		}
-		off += 3 + (size_t)l;
-	}
-	return NULL;
-}
-
 /* Parse the Operation Result TLV 0x02 from a response payload. */
 static int
 ipa_dpm_parse_result(const uint8_t *tlvs, size_t len, uint16_t *result, uint16_t *error)
 {
-	uint16_t rlen = 0;
-	const uint8_t *r = ipa_dpm_find_tlv(tlvs, len, QMI_DPM_TLV_RESULT, &rlen);
+	const uint8_t *r = NULL;
 
-	if (r == NULL || rlen != 4) {
+	while (len >= 3) {
+		uint16_t size = ipa_dpm_get16(tlvs + 1);
+		if (size > len - 3) {
+			return EPROTO;
+		}
+		if (tlvs[0] == QMI_DPM_TLV_RESULT) {
+			if (r != NULL || size != 4) {
+				return EPROTO;
+			}
+			r = tlvs + 3;
+		}
+		tlvs += 3 + size;
+		len -= 3 + size;
+	}
+	if (len != 0 || r == NULL) {
 		return EPROTO;
 	}
-	*result = ipa_dpm_get16(r);
-	*error = ipa_dpm_get16(r + 2);
+	uint16_t res = ipa_dpm_get16(r), err = ipa_dpm_get16(r + 2);
+	if (res > 1 || (res == 0) != (err == 0)) {
+		return EPROTO;
+	}
+	*result = res;
+	*error = err;
 	return 0;
 }
 
 /*
  * Per-boot DPM client state. The QRTR server callback records the announced endpoint; the receive
- * callback matches a response against the pending transaction. The bring-up serializes access.
+ * callback matches a response against the pending transaction. The caller serializes access.
  */
 struct ipa_dpm_client {
 	bool server_present;
@@ -136,12 +129,16 @@ static void
 ipa_dpm_server_cb(struct ipa_dpm_client *c, bool arrived, uint32_t service,
     uint32_t node, uint32_t port)
 {
-	if (service != QMI_SVC_DPM) {
+	if (service != QMI_SVC_DPM || node != 0) {
 		return;
 	}
 	if (!arrived) {
 		if (c->server_present && c->node == node && c->remote_port == port) {
 			c->server_present = false;
+			if (c->pending_txn != 0) {
+				c->pending_done = true;
+				c->pending_txn = 0;
+			}
 			c->opened = false;
 		}
 		return;

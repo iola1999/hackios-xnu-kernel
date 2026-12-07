@@ -60,7 +60,9 @@ static struct annibale_qrtr_port qrtr_ports[96];
 static struct {
 	uint32_t service, instance, node, port;
 	bool there;
+	uint64_t generation;
 } qrtr_servers[96];
+static uint64_t qrtr_server_generation;
 #define QRTR_MAX_LOCAL_SERVERS  16
 static struct {
 	uint32_t service, instance, port;
@@ -135,10 +137,11 @@ qrtr_matches(uint32_t service, uint32_t instance, unsigned server)
 }
 
 /* Choose the lowest announced instance of the service on MPSS (node 0). */
-int
+uint64_t
 annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port)
 {
 	int found = -1;
+	uint64_t generation = 0;
 
 	lck_mtx_lock(&qrtr_lock);
 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
@@ -152,9 +155,10 @@ annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port)
 	if (found >= 0) {
 		*node = qrtr_servers[found].node;
 		*port = qrtr_servers[found].port;
+		generation = qrtr_servers[found].generation;
 	}
 	lck_mtx_unlock(&qrtr_lock);
-	return found >= 0;
+	return generation;
 }
 
 /* Everybody who looked a service up is told that it has come, or gone. From the link's thread. */
@@ -256,7 +260,10 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		}
 		break;
 	}
-	case QRTR_NEW_SERVER:
+	case QRTR_NEW_SERVER: {
+		uint32_t old_service = 0, old_instance = 0;
+		bool replaced = false;
+
 		if (header->from_node == 0 && control->words[2] == 0 &&
 		    control->words[0] != 0 && control->words[3] != 0) {
 			enum annibale_mpss_discovery_counter counter;
@@ -280,6 +287,16 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			}
 		}
 		if (found >= 0) {
+			old_service = qrtr_servers[found].service;
+			old_instance = qrtr_servers[found].instance;
+			replaced = qrtr_servers[found].there &&
+			    (old_service != control->words[0] || old_instance != control->words[1]);
+			if (!qrtr_servers[found].there || replaced) {
+				if (++qrtr_server_generation == 0) {
+					++qrtr_server_generation;
+				}
+				qrtr_servers[found].generation = qrtr_server_generation;
+			}
 			qrtr_servers[found].there = true;
 			qrtr_servers[found].service = control->words[0];
 			qrtr_servers[found].instance = control->words[1];
@@ -287,10 +304,14 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			qrtr_servers[found].port = control->words[3];
 		}
 		lck_mtx_unlock(&qrtr_lock);
+		if (replaced) {
+			qrtr_tell(old_service, old_instance, control->words[2], control->words[3], false);
+		}
 		printf("qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
 		    control->words[0], control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
 		qrtr_tell(control->words[0], control->words[1], control->words[2], control->words[3], true);
 		break;
+	}
 	case QRTR_DEL_SERVER:
 	case QRTR_BYE:
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {

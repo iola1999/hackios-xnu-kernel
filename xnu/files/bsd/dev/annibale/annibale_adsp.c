@@ -26,6 +26,7 @@
 #include <sys/kauth.h>
 #include <sys/annibale_audio.h>
 #include <sys/annibale_rpmh.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
@@ -202,7 +203,7 @@ static volatile uint8_t *smem_base;
 static vm_offset_t aoss_base, ipcc_base;
 static uint32_t aoss_our_box;
 
-static bool adsp_inited, adsp_hw_up;
+static bool adsp_inited, smem_mapped_at_init, adsp_hw_up;
 static uint16_t glink_gpr_our_cid, glink_gpr_their_cid;
 static uint16_t glink_pmic_our_cid, glink_pmic_their_cid;
 struct glink_remote_intent {
@@ -260,7 +261,6 @@ static void ipcc_ring(uint32_t client, uint32_t signal)
 }
 
 /* ---- SMEM access & lookup -------------------------------------------------------------------- */
-
 static bool smem_ensure(void)
 {
 	if (smem_base == NULL) {
@@ -390,6 +390,7 @@ static uint32_t smem_item_in_partition(uint16_t host0, uint16_t host1, uint32_t 
 	return 0;
 }
 
+#include "annibale_apss_sleep_stats.inc"
 static uint32_t smem_item(uint32_t wanted, uint32_t *size_out)
 {
 	uint32_t at = smem_item_in_partition(SMEM_US, SMEM_ADSP, wanted, size_out);
@@ -1187,7 +1188,7 @@ void annibale_adsp_init(void)
 		lck_mtx_unlock(&aadsp_lock);
 		return;
 	}
-	(void)smem_ensure();
+	smem_mapped_at_init = smem_ensure();
 	adsp_inited = true;
 	lck_mtx_unlock(&aadsp_lock);
 

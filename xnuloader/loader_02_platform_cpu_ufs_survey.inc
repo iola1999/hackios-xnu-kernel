@@ -22,7 +22,7 @@ psci_reset_attempt(void)
 static void
 reboot(void)
 {
-	if (PLAT == &platform_annibale || kernel_resources_held || firmware_fault) {
+	if (PLAT == &platform_annibale || kernel_resources_held || firmware_fault || !hc_take_back("before the reset")) {
 		/* the direct door first: takeback, log flush and the UEFI reset callbacks could all
 		 * reach storage while the kernel may still own it */
 		int64_t status = psci_reset_attempt();
@@ -34,7 +34,6 @@ reboot(void)
 		for (;;) {
 		}
 	}
-	hc_take_back("before the reset");
 	flush_log();
 	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
 	for (;;) {
@@ -933,4 +932,3 @@ ufs_survey(void)
 	}
 	print("ufs: %d raw units, %d partitions\n", units, partitions);
 }
-

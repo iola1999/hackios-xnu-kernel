@@ -82,6 +82,7 @@ IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, UInt32
 void
 IOMobileFramebufferUserClient::vsyncFired(thread_call_param_t self, thread_call_param_t unused)
 {
+	__atomic_fetch_add(&gFBVSyncTicks, 1, __ATOMIC_RELAXED);
 	((IOMobileFramebufferUserClient *) self)->vsync();
 }
 
@@ -129,8 +130,8 @@ IOMobileFramebufferUserClient::vsync(void)
 		armVSync();
 	}
 	IOLockUnlock(fLock);
-	if (send) {
-		sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop);
+	if (send && sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop) == kIOReturnSuccess) {
+		__atomic_fetch_add(&gFBVSyncNotifications, 1, __ATOMIC_RELAXED);
 	}
 }
 
@@ -250,8 +251,35 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	case kFBMethodSwapSignal:
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
-	case kFBMethodRequestPowerChange:
 	case kFBMethodChangeFrameInfo:
+		return kIOReturnSuccess;
+
+	case kFBMethodRequestPowerChange:
+		if (args->scalarInputCount == 1 && in[0] <= 1) {
+			annibale_touch_display_power(in[0] == 1);
+		}
+		if (gFBIdleProbe != 0 && args->scalarInputCount == 1 && in[0] <= 1) {
+			IOLockLock(fOwner->fLock);
+			fOwner->fPowerOffRequested = in[0] == 0;
+			annibale_tl("fb power: request=%llu last_frame=%u last_at=%llu at=%llu us\n",
+			    in[0], fOwner->fLastFrameRefresh, micros(fOwner->fLastFrame), micros(mach_absolute_time()));
+			if (in[0] == 1) {
+				fOwner->fScreenOffDeadline = 0;
+				if (fOwner->fScreenOffCall != NULL) {
+					thread_call_cancel(fOwner->fScreenOffCall);
+				}
+				if (!flip_resume_probe("selector12")) {
+					IOLockUnlock(fOwner->fLock);
+					return kIOReturnIOError;
+				}
+			} else if (fOwner->fScreenOffCall != NULL) {
+				/* Let the final swap latch and the delayed DCS brightness readback finish. */
+				clock_interval_to_deadline(500, kMillisecondScale, &fOwner->fScreenOffDeadline);
+				thread_call_enter_delayed(fOwner->fScreenOffCall, fOwner->fScreenOffDeadline);
+			}
+			fOwner->fTraceNextPowerLatch = true;
+			IOLockUnlock(fOwner->fLock);
+		}
 		return kIOReturnSuccess;
 
 	case kFBMethodNotifications:                    /* in: callback (0 = off), its argument, type, 0 */

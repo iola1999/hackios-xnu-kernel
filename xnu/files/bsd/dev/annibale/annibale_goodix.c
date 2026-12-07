@@ -24,6 +24,7 @@
  * drivers/input/touchscreen/goodix_berlin_*, and the phone's own device tree.
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -570,6 +571,20 @@ goodix_any_contact_down(void)
 	return false;
 }
 
+#define GOODIX_PANEL_OFF_MS     250u    /* idle look interval while the panel is off; edges stay latched */
+
+static bool goodix_panel_off;
+
+/* MiniIOMobileFramebuffer's power requests: the panel turning off slows the idle looks. */
+void
+annibale_touch_display_power(bool on)
+{
+	__atomic_store_n(&goodix_panel_off, !on, __ATOMIC_RELEASE);
+	if (on) {
+		thread_wakeup((event_t)&goodix_panel_off);
+	}
+}
+
 static void
 goodix_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -653,7 +668,17 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			    gpio_get(PIN_INT) ? "high" : "low", reads ? reading / reads : 0,
 			    sched.active_us, sched.idle_us, report_rate);
 		}
-		sleep_us(goodix_poll_next_sleep_us(&sched, looked, read_at, waiting, goodix_any_contact_down()));
+		uint32_t pause_us = goodix_poll_next_sleep_us(&sched, looked, read_at, waiting, goodix_any_contact_down());
+		if (__atomic_load_n(&goodix_panel_off, __ATOMIC_ACQUIRE) && !sched.in_active) {
+			assert_wait_timeout((event_t)&goodix_panel_off, THREAD_UNINT, GOODIX_PANEL_OFF_MS, NSEC_PER_MSEC);
+			if (!__atomic_load_n(&goodix_panel_off, __ATOMIC_ACQUIRE)) {
+				thread_wakeup((event_t)&goodix_panel_off);  /* the panel came on before the wait began */
+			}
+			thread_block(THREAD_CONTINUE_NULL);
+			sched.next_deadline_us = 0;
+		} else {
+			sleep_us(pause_us);
+		}
 	}
 }
 

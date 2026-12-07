@@ -8,14 +8,13 @@
  * receive ring, and the entry point. Included after the PAS staging so annibale_load_mdt_image()
  * is available, and after the GSI/DPM/RX-poll layers it drives.
  *
- * Contract gaps are gated, not assumed: the AP SID 0x4a0 apps_smmu S1 bypass depends on the shared
- * apps_smmu routing serialization (not yet in this tree), and the DPM Open Port needs the MPSS DPM
- * announcement plus a QRTR client wait. Until the SMMU domain ownership and AP EE GSI state are
+ * The AP SID 0x4a0 S1 bypass uses the shared apps_smmu route lock, and DPM Open Port waits for
+ * the current MPSS DPM announcement. Until the SMMU domain ownership and AP EE GSI state are
  * confirmed on device the preflight stops the sequence before any power is committed. The IPA
  * endpoint init register mechanics (annibale_ipa_ep.inc) are ready and host-tested; the WAN
  * endpoint configuration values, filter/routing tables and the modem IPA-QMI handshake that steer
- * packets between the Q6 and AP WAN pipes are a further stage, gated until the IPA register base
- * and the negotiated RX format are confirmed.
+ * packets between the Q6 and AP WAN pipes still require a usable register mapping and the
+ * negotiated RX format.
  */
 
 #define IPA_GSI_REG_SIZE        0x000fc000ULL
@@ -57,11 +56,8 @@ ipa_data_icc_acquire(void)
 
 /*
  * AP SID 0x4a0 S1 bypass. The mapping logic (ipa_smmu_map_sid) is ready and host-tested; it runs
- * under the shared apps_smmu route mutex and skips camera-retained banks. Those ops come from the
- * apps_smmu routing-serialization candidate via annibale_ipa_smmu_set_ops(), which is not yet
- * committed. Until the candidate registers its ops AND the P13 §8 recovery conditions (stop-timeout
- * lockless reclaim, camera context-bank ownership) are confirmed, the op stays gated and the
- * preflight keeps smmu_sid_owned false.
+ * under the shared apps_smmu route mutex and skips camera-retained banks. Preflight keeps
+ * smmu_sid_owned false until the AP stream and its context ownership are verified on device.
  */
 static const struct ipa_smmu_ops *ipa_smmu_ops;
 
@@ -135,9 +131,8 @@ annibale_ipa_smmu_register(void)
  * host-tested; the device op stays gated until the IPA register base (ipa_mem_base +
  * ipa_reg_base_ofst, distinct from the GSI base) is confirmed and the modem IPA-QMI handshake
  * supplies the WAN endpoint configuration (mode destination, QMAP header format, routing/filter).
- * The QMI/format stage registers its ops and per-endpoint configs here; until then setup is a
- * no-op and the rings carry no steered frames. Configs are stored, not guessed: hdr_len 8 vs 4
- * depends on the negotiated DL checksum length, which the gsi_ee_confirmed gate still holds open.
+ * The QMI/format stage supplies these configs after confirming routing and the receive format.
+ * Both WAN pipes must be configured before the data path can reach READY.
  */
 #define IPA_EP_WAN_CFG_MAX 4u
 static const struct ipa_ep_ops *ipa_ep_ops;
@@ -149,23 +144,50 @@ annibale_ipa_ep_set_ops(const struct ipa_ep_ops *ops, const struct ipa_ep_cfg *c
 {
 	ipa_ep_ops = ops;
 	ipa_ep_wan_cfg_n = 0;
-	if (ops == NULL || cfgs == NULL) {
+	if (ops == NULL || cfgs == NULL || n > IPA_EP_WAN_CFG_MAX) {
 		return;
 	}
-	for (unsigned i = 0; i < n && i < IPA_EP_WAN_CFG_MAX; i++) {
+	for (unsigned i = 0; i < n; i++) {
 		ipa_ep_wan_cfg[i] = cfgs[i];
 		ipa_ep_wan_cfg_n++;
 	}
 }
 
 static int
-ipa_data_ep_setup(void)
+ipa_data_ep_validate(void)
 {
-	if (ipa_ep_ops == NULL) {
-		return 0;
+	uint32_t configured = 0, enabled = 0;
+	const uint32_t wan = (1u << IPA_EP_WAN_TX) | (1u << IPA_EP_WAN_RX);
+
+	if (ipa_ep_ops == NULL || ipa_ep_ops->wr == NULL) {
+		return ENOTSUP;
 	}
 	for (unsigned i = 0; i < ipa_ep_wan_cfg_n; i++) {
-		int rc = ipa_ep_apply(ipa_ep_ops, &ipa_ep_wan_cfg[i]);
+		const struct ipa_ep_cfg *cfg = &ipa_ep_wan_cfg[i];
+		if (cfg->ep >= IPA_EP_MAX) {
+			return EINVAL;
+		}
+		uint32_t bit = 1u << cfg->ep;
+		if (configured & bit) {
+			return EINVAL;
+		}
+		configured |= bit;
+		if (cfg->enable) {
+			enabled |= bit;
+		}
+	}
+	return (enabled & wan) == wan ? 0 : ENOTSUP;
+}
+
+static int
+ipa_data_ep_setup(void)
+{
+	int rc = ipa_data_ep_validate();
+	if (rc != 0) {
+		return rc;
+	}
+	for (unsigned i = 0; i < ipa_ep_wan_cfg_n; i++) {
+		rc = ipa_ep_apply(ipa_ep_ops, &ipa_ep_wan_cfg[i]);
 		if (rc != 0) {
 			printf("annibale-ipa: endpoint %u init failed rc=%d\n",
 			    ipa_ep_wan_cfg[i].ep, rc);
@@ -273,6 +295,7 @@ ipa_data_gsi_setup(void)
 }
 
 /* DPM QRTR client: the per-boot announcement selects the endpoint; Open Port is matched by txn. */
+static LCK_MTX_DECLARE(ipa_dpm_lock, &ipa_lck_grp);
 static struct ipa_dpm_client ipa_dpm_client;
 static struct annibale_qrtr_port *ipa_dpm_qrtr_port;
 
@@ -281,21 +304,26 @@ ipa_dpm_qrtr_server(void *context, bool arrived, uint32_t service, uint32_t svc_
     uint32_t instance, uint32_t node, uint32_t port)
 {
 	(void)context; (void)svc_version; (void)instance;
+	lck_mtx_lock(&ipa_dpm_lock);
 	ipa_dpm_server_cb(&ipa_dpm_client, arrived, service, node, port);
+	lck_mtx_unlock(&ipa_dpm_lock);
 }
 
 static void
 ipa_dpm_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
 {
 	(void)context;
+	lck_mtx_lock(&ipa_dpm_lock);
 	ipa_dpm_rx(&ipa_dpm_client, node, port, data, length);
+	lck_mtx_unlock(&ipa_dpm_lock);
 }
 
 static int
 ipa_data_dpm_open(void)
 {
 	uint8_t buf[64];
-	size_t n;
+	size_t n = 0;
+	uint32_t node = 0, remote_port = 0;
 
 	if (ipa_dpm_qrtr_port == NULL) {
 		ipa_dpm_client_init(&ipa_dpm_client);
@@ -308,24 +336,34 @@ ipa_data_dpm_open(void)
 		}
 	}
 	/* Wait for the current boot's DPM announcement, then send Open Port and await the match. */
-	for (unsigned i = 0; i < 2000u && !ipa_dpm_client.server_present; i++) {
+	for (unsigned i = 0; i < 2000u; i++) {
+		lck_mtx_lock(&ipa_dpm_lock);
+		bool present = ipa_dpm_client.server_present;
+		if (present) {
+			n = ipa_dpm_open_port_request(&ipa_dpm_client, buf, sizeof(buf));
+			node = ipa_dpm_client.node;
+			remote_port = ipa_dpm_client.remote_port;
+		}
+		lck_mtx_unlock(&ipa_dpm_lock);
+		if (present) {
+			break;
+		}
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
-	if (!ipa_dpm_client.server_present) {
+	if (n == 0 || annibale_qrtr.send(ipa_dpm_qrtr_port, node, remote_port, buf, n) != 0) {
 		return EIO;
 	}
-	n = ipa_dpm_open_port_request(&ipa_dpm_client, buf, sizeof(buf));
-	if (n == 0) {
-		return EIO;
-	}
-	if (annibale_qrtr.send(ipa_dpm_qrtr_port, ipa_dpm_client.node,
-	    ipa_dpm_client.remote_port, buf, n) != 0) {
-		return EIO;
-	}
-	for (unsigned i = 0; i < 2000u && !ipa_dpm_client.pending_done; i++) {
+	for (unsigned i = 0; i < 2000u; i++) {
+		lck_mtx_lock(&ipa_dpm_lock);
+		bool done = ipa_dpm_client.pending_done;
+		bool opened = ipa_dpm_client.opened;
+		lck_mtx_unlock(&ipa_dpm_lock);
+		if (done) {
+			return opened ? 0 : EIO;
+		}
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
-	return ipa_dpm_client.opened ? 0 : EIO;
+	return EIO;
 }
 
 /* WAN receive framing: a completed RX buffer is fed to the IPA 5.5 status + QMAP v5 parser. */
@@ -390,7 +428,7 @@ ipa_data_stop(void)
 
 static const struct ipa_bringup_ops ipa_data_ops = {
 	ipa_data_icc_acquire, ipa_data_smmu_map, ipa_data_pas_load, ipa_data_gsi_setup,
-	ipa_data_dpm_open,
+	ipa_data_dpm_open, ipa_data_ep_setup,
 };
 
 /* Gather the pre-power checklist at runtime. Unconfirmed items stop the sequence before power. */
@@ -424,6 +462,7 @@ ipa_data_bringup(void)
 
 	annibale_ipa_smmu_register();
 	ipa_data_preflight(&p);
+	p.endpoints_valid = ipa_data_ep_validate() == 0;
 	for (unsigned i = 0; i < 16 && ipa_bringup_state.stage != IPA_BRINGUP_READY &&
 	    ipa_bringup_state.stage != IPA_BRINGUP_FAILED; i++) {
 		ipa_bringup_step(&ipa_bringup_state, &ipa_data_ops, &p);
@@ -434,9 +473,6 @@ ipa_data_bringup(void)
 	    ipa_bringup_state.gsi_ready, ipa_bringup_state.dpm_opened);
 	if (ipa_bringup_state.stage == IPA_BRINGUP_READY) {
 		annibale_ipa_set_tx_handler(ipa_gsi_tx_submit, 0);
-		/* Endpoint init runs after the DPM/QMI stage supplies the WAN config; gated no-op until
-		 * the IPA register base and modem IPA-QMI handshake are confirmed. */
-		(void)ipa_data_ep_setup();
 	}
 }
 

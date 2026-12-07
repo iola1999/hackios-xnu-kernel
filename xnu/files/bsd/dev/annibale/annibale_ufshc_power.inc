@@ -12,7 +12,7 @@
  *     SLAVE_EBI1) and "cpu-ufs" (MASTER_APPSS_PROC -> SLAVE_UFS_MEM_CFG) while the clocks run and 0 once they gate,
  *     UFS_QCOM_CLK_GATING_DELAY_MS_PERF after the last request. The gear is not read here (no UIC command), so the
  *     peak is the MODE_MAX row, the one ufs-qcom.c asks before its first power mode change. Here the vote goes in
- *     with the first request after an idle spell and out from the watchdog thread.
+ *     with the first request after an idle spell and out once all slots have been idle for the gating delay.
  * Each BCM's vote is icc-rpmh bcm_aggregate()'s for the path's node in that BCM (drivers/interconnect/qcom/sun.c).
  *
  * Included by bsd/dev/annibale/annibale_ufshc.c.
@@ -21,6 +21,10 @@
 #define UFS_GCC_PHYS            0x100000ULL     /* gcc: clock-controller@100000 */
 #define UFS_GCC_PAGE_PHYS       0x174000ULL     /* the page with the UFS PHY RCGs */
 #define UFS_GCC_PAGE_SIZE       0x4000u
+#define UFS_CBCR_AXI            0x77018u        /* gcc_ufs_phy_axi_clk */
+#define UFS_CBCR_UNIPRO         0x7706cu        /* gcc_ufs_phy_unipro_core_clk */
+#define UFS_CBCR_ICE            0x7707cu        /* gcc_ufs_phy_ice_core_clk */
+#define UFS_CBCR_AUX            0x770bcu        /* gcc_ufs_phy_phy_aux_clk */
 #define UFS_RCG_AXI             0x77034u        /* gcc_ufs_phy_axi_clk_src.cmd_rcgr */
 #define UFS_RCG_ICE             0x7708cu        /* gcc_ufs_phy_ice_core_clk_src.cmd_rcgr */
 #define UFS_RCG_UNIPRO          0x770a4u        /* gcc_ufs_phy_unipro_core_clk_src.cmd_rcgr */
@@ -68,15 +72,39 @@ static const struct {
 
 static LCK_MTX_DECLARE(ufs_power_lock, &hc_lck_grp);
 static bool ufs_bw_on;
-static uint64_t ufs_bw_last;            /* mach_absolute_time() of the last request taken or given back */
 static uint64_t ufs_bw_ons;
+static uint64_t ufs_bw_on_since, ufs_bw_on_ticks, ufs_bw_vote_errors;
+static thread_call_t ufs_bw_idle_call;
+static uint64_t ufs_bw_idle_deadline;   /* protected by hc_lock */
+static vm_offset_t ufs_gcc_page;
+
+static int
+ufshc_power_report(char *text, size_t size)
+{
+	uint64_t ns;
+
+	lck_mtx_lock(&ufs_power_lock);
+	bool on = os_atomic_load(&ufs_bw_on, relaxed);
+	uint64_t ons = ufs_bw_ons;
+	uint64_t errors = ufs_bw_vote_errors;
+	uint64_t ticks = ufs_bw_on_ticks + (on ? mach_absolute_time() - ufs_bw_on_since : 0);
+	lck_mtx_unlock(&ufs_power_lock);
+	absolutetime_to_nanoseconds(ticks, &ns);
+	return snprintf(text, size, "peak_requested=%u rises=%llu requested_us=%llu vote_errors=%llu",
+	           on, (unsigned long long)ons, (unsigned long long)(ns / 1000), (unsigned long long)errors);
+}
+
+static inline volatile const uint32_t *
+ufs_gcc_register(vm_offset_t page, uint32_t offset)
+{
+	return (volatile const uint32_t *)(page + UFS_GCC_PHYS + offset - UFS_GCC_PAGE_PHYS);
+}
 
 /* The rate an RCG runs at, 0 when its root is off, UINT32_MAX when it is none of the table's. */
 static uint32_t
 ufs_rcg_hz(vm_offset_t page, uint32_t rcg)
 {
-	vm_offset_t at = page + (vm_offset_t)(UFS_GCC_PHYS + rcg - UFS_GCC_PAGE_PHYS);
-	uint32_t cmd = *(volatile uint32_t *)at, cfg = *(volatile uint32_t *)(at + RCG_CFG_OFFSET);
+	uint32_t cmd = *ufs_gcc_register(page, rcg), cfg = *ufs_gcc_register(page, rcg + RCG_CFG_OFFSET);
 
 	if ((cmd & RCG_CMD_ROOT_OFF) != 0) {
 		return 0;
@@ -117,6 +145,7 @@ ufshc_power_resident(void)
 		hz[1] = ufs_rcg_hz(page, UFS_RCG_UNIPRO);
 		hz[2] = ufs_rcg_hz(page, UFS_RCG_ICE);
 		/* ml_io_map() mappings are permanent kernel map entries: unmapping one panics in vm_map_delete() */
+		ufs_gcc_page = page;
 	}
 	for (unsigned i = 0; i < 3u; i++) {
 		uint32_t c = ufs_corner_of(hz[i]);
@@ -145,41 +174,46 @@ ufshc_power_bandwidth(bool on)
 	return ok;
 }
 
-/* From hc_take(), in thread context, before hc_lock: the bandwidth is asked if it is not. Returns the time stamped as
- * the last request. */
-static uint64_t
+/* A request reserves a slot before asking for bandwidth and cannot ring until this returns. */
+static void
 ufshc_power_busy(void)
 {
-	uint64_t now;
-
-	if (!os_atomic_load(&ufs_bw_on, acquire)) {
-		lck_mtx_lock(&ufs_power_lock);
-		if (!ufs_bw_on) {
-			bool ok = ufshc_power_bandwidth(true);
-
-			os_atomic_store(&ufs_bw_on, true, release);
-			if (ufs_bw_ons++ == 0) {
-				hc_say("ufs: native: bandwidth asked (MODE_MAX peak %u KB/s on ufs-ddr, cpu-ufs enabled): %s\n",
-				    UFS_MEM_PEAK_KBPS, ok ? "ok" : "a request failed");
-			}
-		}
-		lck_mtx_unlock(&ufs_power_lock);
+	if (os_atomic_load(&ufs_bw_on, acquire)) {
+		return;
 	}
-	now = mach_absolute_time();
-	os_atomic_store(&ufs_bw_last, now, relaxed);
-	return now;
+	lck_mtx_lock(&ufs_power_lock);
+	if (!os_atomic_load(&ufs_bw_on, relaxed)) {
+		bool ok = ufshc_power_bandwidth(true);
+
+		ufs_bw_on_since = mach_absolute_time();
+		ufs_bw_vote_errors += !ok;
+		os_atomic_store(&ufs_bw_on, true, release);
+		if (ufs_bw_ons++ == 0) {
+			hc_say("ufs: native: bandwidth asked (MODE_MAX peak %u KB/s on ufs-ddr, cpu-ufs enabled): %s\n",
+			    UFS_MEM_PEAK_KBPS, ok ? "ok" : "a request failed");
+		}
+	}
+	lck_mtx_unlock(&ufs_power_lock);
 }
 
-/* From the watchdog thread: nothing in flight for the gating delay, the bandwidth goes. */
 static void
-ufshc_power_idle(void)
+ufshc_power_idle(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	lck_mtx_lock(&ufs_power_lock);
-	if (ufs_bw_on && os_atomic_load(&hc_in_flight, relaxed) == 0 &&
-	    hc_us_since(os_atomic_load(&ufs_bw_last, relaxed)) >= UFS_GATING_DELAY_MS * 1000ULL) {
+	lck_mtx_lock(&hc_lock);
+	/* An older invocation may already be runnable when the last slot moves the deadline. */
+	bool drop = os_atomic_load(&ufs_bw_on, relaxed) && !hc_dead && !hc_closed && hc_in_flight == 0 &&
+	    mach_absolute_time() >= ufs_bw_idle_deadline;
+	if (drop) {
+		/* A new slot must wait for ufs_power_lock once withdrawal starts. */
+		os_atomic_store(&ufs_bw_on, false, release);
+	}
+	lck_mtx_unlock(&hc_lock);
+	if (drop) {
 		bool ok = ufshc_power_bandwidth(false);
 
-		os_atomic_store(&ufs_bw_on, false, release);
+		ufs_bw_on_ticks += mach_absolute_time() - ufs_bw_on_since;
+		ufs_bw_vote_errors += !ok;
 		if (ufs_bw_ons == 1) {
 			hc_say("ufs: native: bandwidth given back after %u ms idle: %s\n", UFS_GATING_DELAY_MS,
 			    ok ? "ok" : "a request failed");
