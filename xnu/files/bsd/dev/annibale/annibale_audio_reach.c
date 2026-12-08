@@ -1167,7 +1167,11 @@ annibale_audio_reach_init(void)
 	if (ring_storage == NULL) {
 		ring_storage = kalloc_data(RING_FRAMES * CHANNELS * sizeof(int16_t), Z_WAITOK | Z_ZERO);
 	}
-	annibale_guard_configure(true, 18 * 8);
+	/* No gain before the guard: the TFA986x amplifiers keep the vendor profile's gain, so full
+	 * scale is already the amplifiers' loudest. iOS's volume arrives as attenuation (its 50% is
+	 * 23 dB under the top); the 12 dB boost this had put 50% at 11 dB under full scale and left
+	 * the top of the range to the limiters. */
+	annibale_guard_configure(true, 0);
 	annibale_guard_attenuation(18 * 8);
 
 	/* 5. Configure secondary MI2S TLMM pins */
