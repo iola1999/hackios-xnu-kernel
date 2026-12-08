@@ -350,6 +350,34 @@ protocol_declares(const char *name, SEL selector, struct objc_method_description
 	[work release];
 }
 
+/* Texture contents live in one layout in memory the GPU and the CPU read alike, so there is
+ * no migration for these four to record: the access-optimization they exist to arrange is
+ * already the only state a texture here has. They must still be implemented, because
+ * _MTLCommandEncoder answers them with a raise of doesNotRecognizeSelector, and a raise the
+ * superclass implementation performs never reaches methodSignatureForSelector below -- the
+ * object aborts where a protocol-declared gap would only log. smoba (Unity) sends
+ * -optimizeContentsForGPUAccess: while it uploads its first textures, two seconds into
+ * launch, and died of exactly that on 2026-12-08. */
+- (void)optimizeContentsForGPUAccess:(id)texture
+{
+	(void)texture;
+}
+
+- (void)optimizeContentsForGPUAccess:(id)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+	(void)texture; (void)slice; (void)level;
+}
+
+- (void)optimizeContentsForCPUAccess:(id)texture
+{
+	(void)texture;
+}
+
+- (void)optimizeContentsForCPUAccess:(id)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+	(void)texture; (void)slice; (void)level;
+}
+
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)selector
 {
 	NSMethodSignature *signature = [super methodSignatureForSelector:selector];
