@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Execute AnnibaleGPU's production BO methods with checked descriptor ownership."""
+"""Execute AnnibaleGPU's production BO methods with checked descriptor ownership.
+
+gemNew() buffers are mocked as IOKit makes them: memory no task maps (TASK_NULL), wired by
+prepare(), reached by the kernel only through the physical aperture (phystokv_range, bzero_phys):
+getBytesNoCopy() on one aborts, and every aperture address must fall inside a live descriptor."""
 
 from pathlib import Path
 import argparse
@@ -34,6 +38,9 @@ using addr64_t = uint64_t;
 using user_addr_t = uint64_t;
 using vm_size_t = uint64_t;
 using task_t = void *;
+using vm_map_address_t = uint64_t;
+using IOOptionBits = uint32_t;
+using UInt32 = uint32_t;
 using pid_t = int;
 using IOReturn = int;
 struct IOExternalMethodArguments;
@@ -44,7 +51,10 @@ enum { GPU_REFUSE_NOT_READY = 1, GPU_REFUSE_NO_RANGE = 2, GPU_REFUSE_NO_TABLE = 
 #define GPU_KEEP_FROM (256u << 10)
 #define GPU_CLIENT_QUEUES 16
 enum { kIOMemoryMapperNone, kIODirectionInOut = 1,
-       kIOMemoryKernelUserShared = 2, kIOMapWriteCombineCache = 4, kIODirectionOut = 8 };
+       kIOMemoryPageable = 2, kIOMapWriteCombineCache = 4, kIODirectionOut = 8, kIOMemoryPurgeable = 16 };
+enum { kIOMapGuardedSmall = 0x100, kIOMapReadOnly = 0x200 };
+enum { kIOMemoryLedgerTagGraphics = 4, VM_LEDGER_FLAG_FROM_KERNEL = 4 };
+#define TASK_NULL ((task_t) 0)
 constexpr IOReturn KERN_PROTECTION_FAILURE = 100;
 #ifndef HOST_PAGE_SIZE
 #define HOST_PAGE_SIZE 16384
@@ -52,7 +62,8 @@ constexpr IOReturn KERN_PROTECTION_FAILURE = 100;
 constexpr uint64_t PAGE_SIZE = HOST_PAGE_SIZE;
 constexpr uint64_t NSEC_PER_USEC = 1000, NSEC_PER_MSEC = 1000000,
                    NSEC_PER_SEC = 1000000000;
-static void *kernel_task;
+static int kernel_task_storage;
+static void *kernel_task = &kernel_task_storage;
 static uint64_t now;
 static uint64_t mach_absolute_time() { return now; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
@@ -94,12 +105,16 @@ class IOMemoryDescriptor {
 public:
     unsigned refs = 1;
     bool freed = false;
+    bool unmapped = false, wired = true;    /* unmapped: no kernel address; wired: prepared */
     uint64_t size, segment_limit = UINT64_MAX;
+    uint64_t phys_base;                     /* where its pages are, contiguous, apart from every other descriptor's */
     uint8_t *bytes;
     IOMemoryDescriptor *parent = nullptr;
     static std::vector<IOMemoryDescriptor *> allocated;
-    explicit IOMemoryDescriptor(uint64_t n) : size(n), bytes((uint8_t *)calloc(1, n)) {
+    static uint64_t next_phys;
+    explicit IOMemoryDescriptor(uint64_t n) : size(n), phys_base(next_phys), bytes((uint8_t *)calloc(1, n)) {
         assert(bytes); allocated.push_back(this);
+        next_phys += ((n + 0xfffff) & ~0xfffffull) + 0x100000;
     }
     virtual ~IOMemoryDescriptor() { free(bytes); }
     void retain() { assert(!freed && refs); ++refs; }
@@ -112,24 +127,59 @@ public:
     /* memoryBuffer() wires program memory only with gpu_coherent=1, which no case sets */
     static IOMemoryDescriptor *withAddressRange(uint64_t, uint64_t, int, task_t) { abort(); }
     IOReturn prepare() { abort(); }
-    void *getBytesNoCopy() { assert(!freed); return bytes; }
+    void *getBytesNoCopy() { assert(!freed && !unmapped); return bytes; }
     addr64_t getPhysicalSegment(uint64_t from, IOByteCount *length, int) {
-        assert(!freed && from < size);
+        assert(!freed && wired && from < size);
         *length = std::min(size - from, segment_limit);
-        return 0x100000000ull + from;
+        return phys_base + from;
     }
 };
 std::vector<IOMemoryDescriptor *> IOMemoryDescriptor::allocated;
+uint64_t IOMemoryDescriptor::next_phys = 0x100000000ull;
+static task_t last_task;
+static unsigned last_options;
+static bool fail_allocation;
+static IOReturn prepare_answer, ownership_answer;
 class IOBufferMemoryDescriptor : public IOMemoryDescriptor {
 public:
     using IOMemoryDescriptor::IOMemoryDescriptor;
     static uint64_t next_segment_limit;
-    static IOBufferMemoryDescriptor *inTaskWithOptions(void *, unsigned, uint64_t size, uint64_t) {
+    task_t owner = nullptr;
+    int ledger_tag = 0;
+    unsigned ledger_flags = 0, prepares = 0;
+    bool owned_unwired = false;
+    static IOBufferMemoryDescriptor *inTaskWithOptions(task_t task, unsigned options, uint64_t size, uint64_t) {
+        last_task = task; last_options = options;
+        if (fail_allocation) return nullptr;
         auto *m = new IOBufferMemoryDescriptor(size);
+        /* a buffer in no task has no kernel address and is wired only by prepare() */
+        m->unmapped = task == TASK_NULL;
+        m->wired = !m->unmapped;
         m->segment_limit = next_segment_limit; return m;
     }
+    IOReturn setOwnership(task_t task, int tag, unsigned flags) {
+        assert(!freed); owner = task; ledger_tag = tag; ledger_flags = flags; owned_unwired = !wired;
+        return ownership_answer;
+    }
+    IOReturn prepare() { assert(!freed); ++prepares; wired = wired || prepare_answer == kIOReturnSuccess; return prepare_answer; }
 };
 uint64_t IOBufferMemoryDescriptor::next_segment_limit = UINT64_MAX;
+/* The physical aperture: an address for every live descriptor's page, and nothing else. */
+static IOMemoryDescriptor *aperture_owner(uint64_t pa) {
+    for (auto *m : IOMemoryDescriptor::allocated)
+        if (!m->freed && pa >= m->phys_base && pa < m->phys_base + m->size) return m;
+    return nullptr;
+}
+static vm_map_address_t phystokv_range(uint64_t pa, vm_size_t *max_len) {
+    auto *m = aperture_owner(pa); assert(m);
+    *max_len = std::min<uint64_t>(*max_len, m->phys_base + m->size - pa);
+    return reinterpret_cast<vm_map_address_t>(m->bytes + (pa - m->phys_base));
+}
+static uint64_t zeroed_bytes;
+static void bzero_phys(addr64_t pa, vm_size_t length) {
+    auto *m = aperture_owner(pa); assert(m && length <= m->phys_base + m->size - pa);
+    memset(m->bytes + (pa - m->phys_base), 0, length); zeroed_bytes += length;
+}
 class IOSubMemoryDescriptor : public IOMemoryDescriptor {
 public:
     using IOMemoryDescriptor::IOMemoryDescriptor;
@@ -244,12 +294,16 @@ static uint32_t annibale_gpu_submit_slot(int32_t slot, const uint64_t *a, const 
 }
 static unsigned flush_calls;
 static void *last_flush_ptr;
-static uint64_t last_flush_size;
+static uint64_t last_flush_size, flushed_bytes;
 static void annibale_gpu_to_memory(void *start, uint64_t size) {
     if (start != nullptr || size != 0) {
+        auto *at = static_cast<uint8_t *>(start);
+        assert(std::any_of(IOMemoryDescriptor::allocated.begin(), IOMemoryDescriptor::allocated.end(),
+            [&](IOMemoryDescriptor *m) { return !m->freed && at >= m->bytes && at + size <= m->bytes + m->size; }));
         ++flush_calls;
         last_flush_ptr = start;
         last_flush_size = size;
+        flushed_bytes += size;
     }
 }
 static void annibale_gpu_report(const char *) {}
@@ -279,8 +333,10 @@ static void reset() {
     cp_progress_ok = false; cp_progress_sig = 0; cp_progress_hook = nullptr;
     submit_answer = 17; next_address = 0x40000000; now = 0;
     gGPUReported = gGPUCached = gGPUCoherent = false; gGPUKeep = 0;
-    flush_calls = 0; last_flush_ptr = nullptr; last_flush_size = 0;
-    IOBufferMemoryDescriptor::next_segment_limit = UINT64_MAX;
+    flush_calls = 0; last_flush_ptr = nullptr; last_flush_size = flushed_bytes = zeroed_bytes = 0;
+    IOBufferMemoryDescriptor::next_segment_limit = UINT64_MAX; IOMemoryDescriptor::next_phys = 0x100000000ull;
+    last_task = nullptr; last_options = 0; fail_allocation = false;
+    prepare_answer = ownership_answer = kIOReturnSuccess;
     surface_lookup = nullptr; memset(&gGPUStat, 0, sizeof(gGPUStat));
     space_used = 0; space_limit = UINT64_MAX; memset(gGPUClients, 0, sizeof(gGPUClients));
 }
@@ -359,10 +415,10 @@ static void kept() {
     reset(); c = client(); gGPUKeep = 1;
     for (unsigned i = 0; i < GPU_KEPT; ++i) {
         auto *memory = new IOBufferMemoryDescriptor(GPU_KEEP_FROM);
-        assert(c.keep(memory, memory->bytes, i * GPU_KEEP_FROM, GPU_KEEP_FROM, 0));
+        assert(c.keep(memory, i * GPU_KEEP_FROM, GPU_KEEP_FROM, 0));
     }
     auto *extra = new IOBufferMemoryDescriptor(GPU_KEEP_FROM); unmap_ok = false;
-    assert(!c.keep(extra, extra->bytes, 0xf0000000, GPU_KEEP_FROM, 0));
+    assert(!c.keep(extra, 0xf0000000, GPU_KEEP_FROM, 0));
     assert(unmap_calls == 1 && !extra->freed); extra->release(); c.free();
     reset(); c = client(); gGPUKeep = 1; b = allocate(c, GPU_KEEP_FROM); m = b->memory;
     c.freeBuffer(b); b = allocate(c, GPU_KEEP_FROM);
@@ -552,27 +608,27 @@ static void keep_evict_bounded() {
     reset(); auto c = client(); gGPUKeep = 1;
     for (unsigned i = 0; i < 32; ++i) {
         auto *m = new IOBufferMemoryDescriptor(GPU_KEPT_BYTES / 32);
-        assert(c.keep(m, m->bytes, 0x50000000ull + i * (GPU_KEPT_BYTES / 32), GPU_KEPT_BYTES / 32, 0));
+        assert(c.keep(m, 0x50000000ull + i * (GPU_KEPT_BYTES / 32), GPU_KEPT_BYTES / 32, 0));
     }
     assert(c.fKeptBytes == GPU_KEPT_BYTES);
     struct gpu_garbage garbage{};
     auto *big = new IOBufferMemoryDescriptor(GPU_KEPT_BYTES / 4);
     /* Replacing 8 entries needs <= 16 evictions -> succeeds and defers releases to garbage. */
-    assert(c.keep(big, big->bytes, 0x90000000ull, GPU_KEPT_BYTES / 4, 0, &garbage));
+    assert(c.keep(big, 0x90000000ull, GPU_KEPT_BYTES / 4, 0, &garbage));
     assert(garbage.memory_count == 8 && releases_in_lock == 0);
     gpuGarbageFlush(&garbage);
     /* Fill pool with many tiny entries plus large entries so > GPU_KEEP_EVICT_MAX evictions would be required. */
     reset(); c = client(); gGPUKeep = 1;
     for (unsigned i = 0; i < 200; ++i) {
         auto *m = new IOBufferMemoryDescriptor(PAGE_SIZE);
-        assert(c.keep(m, m->bytes, 0x60000000ull + i * PAGE_SIZE, PAGE_SIZE, 0));
+        assert(c.keep(m, 0x60000000ull + i * PAGE_SIZE, PAGE_SIZE, 0));
     }
     for (unsigned i = 0; i < 3; ++i) {
         auto *m = new IOBufferMemoryDescriptor(GPU_KEPT_BYTES / 4);
-        assert(c.keep(m, m->bytes, 0x70000000ull + i * (GPU_KEPT_BYTES / 4), GPU_KEPT_BYTES / 4, 0));
+        assert(c.keep(m, 0x70000000ull + i * (GPU_KEPT_BYTES / 4), GPU_KEPT_BYTES / 4, 0));
     }
     auto *giant = new IOBufferMemoryDescriptor(GPU_KEPT_BYTES / 4);
-    assert(!c.keep(giant, giant->bytes, 0x80000000ull, GPU_KEPT_BYTES / 4, 0, &garbage));
+    assert(!c.keep(giant, 0x80000000ull, GPU_KEPT_BYTES / 4, 0, &garbage));
     assert(garbage.memory_count == GPU_KEEP_EVICT_MAX && releases_in_lock == 0);
     gpuGarbageFlush(&garbage); giant->release();
     c.clientClose(); c.free();
@@ -728,12 +784,12 @@ static void protect_huge_from_bytecap_evict() {
         now = 10 + i;
         auto *m = new IOBufferMemoryDescriptor(28ull << 20);
         huge.push_back(m);
-        assert(c.keep(m, m->bytes, 0x10000000ull + i * (28ull << 20), 28ull << 20, 0));
+        assert(c.keep(m, 0x10000000ull + i * (28ull << 20), 28ull << 20, 0));
     }
     for (unsigned i = 0; i < 6; ++i) {
         now = 100 + i;
         auto *m = new IOBufferMemoryDescriptor(4ull << 20);
-        assert(c.keep(m, m->bytes, 0x30000000ull + i * (4ull << 20), 4ull << 20, 0));
+        assert(c.keep(m, 0x30000000ull + i * (4ull << 20), 4ull << 20, 0));
     }
     assert(c.fKeptBytes == (248ull << 20));
     gGPUStat.evict_bytecap = gGPUStat.evict_entrycap = 0;
@@ -741,7 +797,7 @@ static void protect_huge_from_bytecap_evict() {
     for (unsigned i = 0; i < 4; ++i) {
         now = 200 + i;
         auto *m = new IOBufferMemoryDescriptor(4ull << 20);
-        assert(c.keep(m, m->bytes, 0x40000000ull + i * (4ull << 20), 4ull << 20, 0, &garbage));
+        assert(c.keep(m, 0x40000000ull + i * (4ull << 20), 4ull << 20, 0, &garbage));
     }
     gpuGarbageFlush(&garbage);
     assert(gGPUStat.evict_bytecap >= 2 && gGPUStat.evict_entrycap == 0);
@@ -757,16 +813,16 @@ static void protect_huge_from_bytecap_evict() {
         now = 10 + i;
         auto *m = new IOBufferMemoryDescriptor(12ull << 20);
         if (i == 0) first_huge = m;
-        assert(c.keep(m, m->bytes, 0x50000000ull + i * (12ull << 20), 12ull << 20, 0));
+        assert(c.keep(m, 0x50000000ull + i * (12ull << 20), 12ull << 20, 0));
     }
     for (unsigned i = 0; i < 12; ++i) {
         now = 50 + i;
         auto *m = new IOBufferMemoryDescriptor(4ull << 20);
-        assert(c.keep(m, m->bytes, 0x70000000ull + i * (4ull << 20), 4ull << 20, 0));
+        assert(c.keep(m, 0x70000000ull + i * (4ull << 20), 4ull << 20, 0));
     }
     now = 100;
     auto *push = new IOBufferMemoryDescriptor(6ull << 20);
-    assert(c.keep(push, push->bytes, 0x90000000ull, 6ull << 20, 0, &garbage));
+    assert(c.keep(push, 0x90000000ull, 6ull << 20, 0, &garbage));
     gpuGarbageFlush(&garbage);
     assert(first_huge->freed && gGPUStat.evict_bytecap == 1 && gGPUStat.evict_entrycap == 0);
     c.clientClose(); c.free();
@@ -778,11 +834,11 @@ static void protect_huge_from_bytecap_evict() {
         now = 10 + i;
         auto *m = new IOBufferMemoryDescriptor(32ull << 20);
         if (i == 0) only_oldest = m;
-        assert(c.keep(m, m->bytes, 0xa0000000ull + i * (32ull << 20), 32ull << 20, 0));
+        assert(c.keep(m, 0xa0000000ull + i * (32ull << 20), 32ull << 20, 0));
     }
     now = 100;
     auto *small = new IOBufferMemoryDescriptor(4ull << 20);
-    assert(c.keep(small, small->bytes, 0xe0000000ull, 4ull << 20, 0, &garbage));
+    assert(c.keep(small, 0xe0000000ull, 4ull << 20, 0, &garbage));
     gpuGarbageFlush(&garbage);
     assert(only_oldest->freed && c.fKeptBytes == (228ull << 20) && gGPUStat.evict_bytecap == 1);
     c.clientClose(); c.free();
@@ -881,13 +937,105 @@ static void reclaim_space() {
     for (auto &m : many) { m.clientClose(); m.free(); }
     assert(std::count(std::begin(gGPUClients), std::end(gGPUClients), nullptr) == GPU_CLIENTS);
 }
+static task_t const program = reinterpret_cast<task_t>(0x7a5c);
+static IOBufferMemoryDescriptor *made(gpu_buffer *b) { return dynamic_cast<IOBufferMemoryDescriptor *>(b->memory); }
+static void unmapped_buffers() {
+    /* A 5400 x 6000 RGBA8 texture: memory no task maps, owned by the program as graphics before it is
+       wired, every page in the GPU's space, and the VM's zeroes out of the caches unless the GPU snoops. */
+    constexpr uint64_t terrain = 5400ull * 6000 * 4;
+    for (bool cached : {false, true}) for (bool coherent : {false, true}) {
+        reset(); auto c = client(); c.fTask = program; gGPUCoherent = coherent; gGPUCached = cached || coherent;
+        msm_gem_new request{terrain, 0, 0}; struct gpu_io_stat io{};
+        assert(c.gemNew(&request, nullptr, &io) == kIOReturnSuccess);
+        auto *b = &c.fBuffers[request.handle - 1]; auto *m = made(b);
+        assert(m && last_task == TASK_NULL && m->unmapped && b->size == round_page_64(terrain));
+        assert((last_options & (kIOMemoryPageable | kIOMemoryPurgeable)) == (kIOMemoryPageable | kIOMemoryPurgeable));
+        assert(((last_options & kIOMapWriteCombineCache) != 0) == !gGPUCached);
+        assert(m->owner == program && m->ledger_tag == kIOMemoryLedgerTagGraphics);
+        assert(m->ledger_flags == VM_LEDGER_FLAG_FROM_KERNEL && m->owned_unwired && m->wired && m->prepares == 1);
+        assert(map_calls == b->size / 4096 && wrong_pages == 0);
+        assert(flushed_bytes == (coherent ? 0 : b->size) && zeroed_bytes == 0);
+        auto *other = allocate(c, PAGE_SIZE)->memory;
+        assert(c.clientClose() == kIOReturnSuccess && m->freed && other->freed && c.fBufferCount == 0);
+        c.free();
+    }
+    /* no memory and a refused wiring are "no memory", with nothing entered; a refused owner is not fatal */
+    reset(); auto c = client(); c.fTask = program; fail_allocation = true;
+    msm_gem_new request{PAGE_SIZE, 0, 0}; struct gpu_io_stat io{};
+    assert(c.gemNew(&request, nullptr, &io) == kIOReturnNoMemory && c.fBufferCount == 0);
+    fail_allocation = false; prepare_answer = kIOReturnNoResources;
+    assert(c.gemNew(&request, nullptr, &io) == kIOReturnNoMemory && IOMemoryDescriptor::allocated.back()->freed);
+    assert(c.fBufferCount == 0 && map_calls == 0 && flushed_bytes == 0 && space_used == 0);
+    prepare_answer = kIOReturnSuccess; ownership_answer = kIOReturnUnsupported;
+    assert(c.gemNew(&request, nullptr, &io) == kIOReturnSuccess && c.fBufferCount == 1);
+    c.clientClose(); c.free();
+}
+static void user_mapping() {
+    /* a buffer made here is handed to IOKit to map as it is; a program's own memory is mapped again with guard pages */
+    reset(); auto c = client(); auto *b = allocate(c, 3 * PAGE_SIZE);
+    IOOptionBits options = ~0u; IOMemoryDescriptor *m = nullptr;
+    assert(c.clientMemoryForType(1, &options, &m) == kIOReturnSuccess);
+    assert(m == b->memory && options == 0 && b->seen && m->refs == 2);
+    m->release();
+    assert(c.clientMemoryForType(2, &options, &m) == kIOReturnBadArgument);
+    auto *own = new IOMemoryDescriptor(PAGE_SIZE); auto *o = &c.fBuffers[1];
+    o->memory = own; o->size = PAGE_SIZE; o->flags = MSM_BO_GPU_READONLY;
+    assert(c.clientMemoryForType(2, &options, &m) == kIOReturnSuccess && m == own);
+    assert(options == (kIOMapGuardedSmall | kIOMapReadOnly));
+    m->release(); o->memory = nullptr; own->release();
+    auto *root = new IOBufferMemoryDescriptor(2 * PAGE_SIZE);
+    MiniIOSurface s{}; s.memory = root; s.kbase = root->bytes; s.kpixels = root->bytes + PAGE_SIZE;
+    s.info.allocSize = PAGE_SIZE; surface_lookup = &s; annibale_surface sreq{}; struct gpu_io_stat io{};
+    assert(c.surfaceBuffer(&sreq, &io) == kIOReturnSuccess);
+    assert(c.clientMemoryForType(sreq.handle, &options, &m) == kIOReturnSuccess && options == 0);
+    m->release(); c.clientClose(); MiniIOSurfaceDrop(&s); assert(root->freed); c.free();
+}
+static void reuse_zeroed() {
+    /* gpu_keep=2 clears a kept buffer through the physical aperture before it is given again; gpu_keep=1 does not */
+    for (unsigned mode : {1u, 2u}) {
+        reset(); auto c = client(); gGPUKeep = mode; auto *b = allocate(c, GPU_KEEP_FROM); auto *m = b->memory;
+        memset(m->bytes, 0x5a, m->size);
+        c.freeBuffer(b); assert(c.fKeptBytes == GPU_KEEP_FROM && !m->freed);
+        flushed_bytes = 0; unsigned mapped = map_calls;
+        b = allocate(c, GPU_KEEP_FROM); assert(b->memory == m && map_calls == mapped);
+        bool zero = std::all_of(m->bytes, m->bytes + m->size, [](uint8_t x) { return x == 0; });
+        assert(zero == (mode == 2) && zeroed_bytes == (mode == 2 ? GPU_KEEP_FROM : 0));
+        assert(flushed_bytes == (mode == 2 ? GPU_KEEP_FROM : 0));
+        c.freeBuffer(b); assert(c.dropKept(&c.fKept[0]) && m->freed); c.free();
+    }
+}
+static void cache_maintenance() {
+    /* gpu_cached=1 without snooping: a surface goes out by its kernel pixels when changed, a buffer the
+       program has mapped through the physical aperture, a buffer it has not mapped not at all */
+    for (bool coherent : {false, true}) {
+        reset(); auto c = client(); gGPUCached = true; gGPUCoherent = coherent;
+        auto *b = allocate(c, 2 * PAGE_SIZE); uint32_t bh = (uint32_t) (b - c.fBuffers) + 1;
+        auto *root = new IOBufferMemoryDescriptor(3 * PAGE_SIZE);
+        MiniIOSurface s{}; s.memory = root; s.kbase = root->bytes; s.kpixels = root->bytes + PAGE_SIZE;
+        s.info.allocSize = 2 * PAGE_SIZE; s.state.seed = 1; surface_lookup = &s;
+        annibale_surface sreq{}; struct gpu_io_stat io{};
+        assert(c.surfaceBuffer(&sreq, &io) == kIOReturnSuccess);
+        msm_gem_submit_bo bos[2] = {{0, bh, 0}, {0, sreq.handle, 0}}; msm_gem_submit_cmd cmd{};
+        cmd.type = MSM_SUBMIT_CMD_BUF; cmd.size = 4;
+        msm_gem_submit req{}; req.nr_cmds = 1; req.nr_bos = 2;
+        req.bos = reinterpret_cast<uint64_t>(bos); req.cmds = reinterpret_cast<uint64_t>(&cmd);
+        flushed_bytes = 0;
+        assert(c.submit(&req, &io) == kIOReturnSuccess);
+        assert(flushed_bytes == (coherent ? 0 : 2 * PAGE_SIZE) && (coherent || last_flush_ptr == s.kpixels));
+        b->seen = true; flushed_bytes = 0;
+        assert(c.submit(&req, &io) == kIOReturnSuccess);
+        assert(flushed_bytes == (coherent ? 0 : 2 * PAGE_SIZE) && (coherent || last_flush_ptr == b->memory->bytes));
+        fence_done = true; c.clientClose(); MiniIOSurfaceDrop(&s); assert(root->freed); c.free();
+    }
+}
 int main() {
     healthy(); stopped(); failed_reap(); completed_reap(); failed_free(); partial_map(); segments(); kept();
     failed_surface(); surface_ownership(); full_pending(); long_pass(); failed_submit(); queue_room(); display();
     out_of_lock_teardown(); keep_evict_bounded(); surface_fail_retain_not_pooled(); full_fleft_reap_before_wait();
     cross_slot_last_use_and_stall(); g11_long_submission_progress(); protect_huge_from_bytecap_evict(); reclaim_space();
+    unmapped_buffers(); user_mapping(); reuse_zeroed(); cache_maintenance();
     reset();
-    printf("AnnibaleGPU production lifecycle: 42 scenarios at %llu-byte pages passed\n", (unsigned long long)PAGE_SIZE);
+    printf("AnnibaleGPU production lifecycle: 46 scenarios at %llu-byte pages passed\n", (unsigned long long)PAGE_SIZE);
 }
 '''
 
@@ -900,11 +1048,13 @@ def unit(source, memory):
     return (PRELUDE + uapi + "\n"
             "static bool gGPUReported, gGPUCached, gGPUCoherent;\n" + stats + "\nstatic uint32_t gGPUIrqsSeen;\n" + records
             + "\nstruct AnnibaleGPUUserClient : IOUserClient {\n" + fields
-            + "\nIOReturn clientClose(); void free();\n};\n"
+            + "\nIOReturn clientClose(); void free();\n"
+            + "IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory);\n};\n"
             + function(source, "gpuProgressSample") + function(source, "gpuWait") + function(source, "MiniIOSurfaceDrawn")
             + function(source, "MiniIOSurfaceGPUStopped")
             + memory + function(source, "AnnibaleGPUUserClient::submitQueueSlot")
-            + function(source, "AnnibaleGPUUserClient::submit") + CASES)
+            + function(source, "AnnibaleGPUUserClient::submit")
+            + function(source, "AnnibaleGPUUserClient::clientMemoryForType") + CASES)
 
 
 LEGACY_MODEL = r'''
@@ -996,6 +1146,15 @@ def main():
                 ("reclaim_wait_after_budget", memory,
                  "elapsed >= GPU_RECLAIM_WAIT_MS * NSEC_PER_MSEC) {", "false) {", False),
                 ("closed_stays_listed", memory, "IOLockLock(gGPULock);\n\t\tenlist(false);\n\t\t/* what", "IOLockLock(gGPULock);\n\t\t/* what", False),
+                ("kernel_mapped", memory, "inTaskWithOptions(TASK_NULL,", "inTaskWithOptions(kernel_task,", False),
+                ("unowned", memory, "owned = memory->setOwnership(fTask, kIOMemoryLedgerTagGraphics, VM_LEDGER_FLAG_FROM_KERNEL);",
+                 "(void)0;", False),
+                ("unwired", memory, "wired = memory->prepare();", "(void)0;", False),
+                ("zeroes_left_in_cache", memory, "\tif (!gGPUCoherent) {\n\t\tgpuPagesToMemory(memory, size, false);\n\t}\n", "", False),
+                ("reuse_not_zeroed", memory, "gpuPagesToMemory(given, givenSize, true);", "gpuPagesToMemory(given, givenSize, false);", False),
+                ("cached_unflushed", source, "gpuPagesToMemory(b->memory, b->size, false);\n\t\t} else {", "(void)0;\n\t\t} else {", True),
+                ("own_memory_unguarded", source, "if (OSDynamicCast(IOBufferMemoryDescriptor, b->memory) == NULL && b->surface == NULL) {",
+                 "if (false) {", True),
                 ("garbage_not_flushed", memory, "ioUnlock(io, acq);\n\tgpuGarbageFlush(&garbage);\n\tif (b == NULL) {\n\t\tmemory->release();\n\t\treturn error;",
                  "ioUnlock(io, acq);\n\tif (b == NULL) {\n\t\tmemory->release();\n\t\treturn error;", False),
             ]

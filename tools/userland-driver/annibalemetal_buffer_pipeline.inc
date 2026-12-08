@@ -1,5 +1,11 @@
 @implementation AnnibaleMetalBuffer
 
++ (instancetype)allocWithZone:(NSZone *)zone
+{
+	__atomic_add_fetch(&rw_buffers_alive, 1, __ATOMIC_RELAXED);
+	return [super allocWithZone:zone];
+}
+
 + (void)load
 {
 	Protocol *p = objc_getProtocol("MTLBuffer");
@@ -183,6 +189,7 @@
 	/* The caller handed us its own memory and an expectation to be told when we are done with it:
 	 * the deallocator runs once, here, with _callerBytes, after the library stopped mirroring it. */
 	uint64_t dealloc_n = rw_dealloc_count + 1;
+	__atomic_sub_fetch(&rw_buffers_alive, 1, __ATOMIC_RELAXED);
 	bool dealloc_print = rw_dealloc_print();
 	if (dealloc_print) {
 		rw_print("rwa dealloc: begin %llu pid %d self %p mesa %p contents %p bytes %p len %lu\n",

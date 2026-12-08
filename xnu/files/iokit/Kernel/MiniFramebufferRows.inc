@@ -44,10 +44,42 @@ struct RowJob {
 	uint32_t        drawWork;       /* upper bound on rows needing pixel work in drawRows() */
 	bool            filter, unscaled, allDirty, hashPhase, hashKnown, dpuScaleCopy, dpuScaleWhole;
 	int32_t         hashFirst[8], hashLast[8], hashCount[8];
+	uint64_t        shareTime[8], topTime;  /* (fb_src_tl) each share's drawing, the presenter's rows to the island's bottom */
+	uint32_t        shareCpu[8], topRows;
 };
 
+/*
+ * (fb_src_tl) The clock of the processor this runs on, in MHz: a chain of dependent adds, one a
+ * cycle, timed. Some ten microseconds; 0 where it cannot tell.
+ */
+static uint32_t
+fb_clock_mhz(void)
+{
+#if defined(__aarch64__)
+	uint64_t x = 0, began = mach_absolute_time(), ns;
+
+	for (unsigned i = 0; i < 2048; i++) {
+		__asm__ volatile ("add %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\t"
+		    "add %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\t"
+		    "add %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\t"
+		    "add %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1" : "+r" (x));
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+	return ns != 0 ? (uint32_t) (2048ULL * 16 * 1000 / ns) : 0;
+#else
+	return 0;
+#endif
+}
+
+/*
+ * The panel's buffers are write-combined: a read of one waits for the writes before it to drain
+ * and then goes to memory, about a microsecond a pixel. The island's mask darkens what is under it,
+ * so a row of the island is made in `islandRow` (a panel row of ordinary memory, this drawer's own),
+ * masked there and copied out once. Without one it is masked where it lies, as it was: 362x106
+ * pixels read back cost 20 to 30 ms a frame whenever those rows changed (g37f).
+ */
 void
-IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow)
+IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow, uint32_t * islandRow)
 {
 	const uint8_t * pixels = job->pixels;
 	uint32_t stride = job->stride;
@@ -58,12 +90,13 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
-		uint32_t * to;
+		uint32_t * to, * out;
 
 		if (y < 0 || (uint32_t) y >= fPanelHeight) {
 			continue;
 		}
 		to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
+		out = fSingleLayer && islandRow != NULL && (uint32_t) (y - fIsland.y0) < (uint32_t) fIsland.h ? islandRow : to;
 		if (job->unscaled) {
 			int32_t r = y - py0;
 
@@ -75,13 +108,16 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			if (is_l10r) {
 				const uint32_t * srcRow = (const uint32_t *) (pixels + (size_t) (sy + r) * stride) + sx;
 				for (int32_t x = 0; x < sw; x++) {
-					to[px0 + x] = l10r_to_bgra(srcRow[x]);
+					out[px0 + x] = l10r_to_bgra(srcRow[x]);
 				}
 			} else {
-				memcpy(to + px0, pixels + (size_t) (sy + r) * stride + (size_t) sx * 4, (size_t) sw * 4);
+				memcpy(out + px0, pixels + (size_t) (sy + r) * stride + (size_t) sx * 4, (size_t) sw * 4);
 			}
 			if (fSingleLayer) {
-				fb_island_row(&fIsland, y, to, false);
+				fb_island_row(&fIsland, y, out, false);
+			}
+			if (out != to) {
+				memcpy(to + px0, out + px0, (size_t) sw * 4);
 			}
 			continue;
 		}
@@ -133,19 +169,22 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			}
 		}
 		if (filter && !is_l10r) {
-			scaleRow(from, to + cx0, fColumn + cx0, fColumnWeight + cx0, (uint32_t) (cx1 - cx0), (uint32_t) sw);
+			scaleRow(from, out + cx0, fColumn + cx0, fColumnWeight + cx0, (uint32_t) (cx1 - cx0), (uint32_t) sw);
 		} else if (is_l10r) {
 			for (int32_t x = cx0; x < cx1; x++) {
-				to[x] = l10r_to_bgra(from[fColumn[x]]);
+				out[x] = l10r_to_bgra(from[fColumn[x]]);
 			}
 		} else {
 			for (int32_t x = cx0; x < cx1; x++) {
-				to[x] = from[fColumn[x]];
+				out[x] = from[fColumn[x]];
 			}
 		}
 		/* the frame is this one layer: the row is final, and black in the island (several: islandPanel()) */
 		if (fSingleLayer) {
-			fb_island_row(&fIsland, y, to, false);
+			fb_island_row(&fIsland, y, out, false);
+		}
+		if (out != to) {
+			memcpy(to + cx0, out + cx0, (size_t) (cx1 - cx0) * 4);
 		}
 	}
 }
@@ -258,6 +297,8 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 		if (job->hashPhase) {
 			fb->hashRows((RowJob *) job, index + 1, fb->fThreads);
 		} else {
+			uint64_t began = mach_absolute_time();
+
 			rows = job->by1 - job->by0;
 			y0 = job->by0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
 			y1 = job->by0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
@@ -265,8 +306,10 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 				fb->copyDpuRows(job, y0, y1);
 			} else {
 				blend = fb->fHelperBlend[index];
-				fb->drawRows(job, y0, y1, blend);
+				fb->drawRows(job, y0, y1, blend, fb->fIslandRow[index + 1]);
 			}
+			((RowJob *) job)->shareTime[index + 1] = mach_absolute_time() - began;
+			((RowJob *) job)->shareCpu[index + 1] = (uint32_t) cpu_number();
 		}
 		IOLockLock(fb->fHelperLock);
 		fb->fHelpersBusy--;
@@ -520,11 +563,21 @@ IOMobileFramebuffer::runHelperRows(RowJob * job, uint32_t * blendRow)
 	fHelperGeneration++;
 	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
 	IOLockUnlock(fHelperLock);
+	uint64_t began = mach_absolute_time();
 	if (job->dpuScaleCopy) {
 		copyDpuRows(job, y0, y1);
 	} else {
-		drawRows(job, y0, y1, blendRow);
+		/* (in two, timed apart: the rows down to the island's bottom are the only ones the island reads back) */
+		int32_t top = fIsland.h != 0 ? fIsland.y0 + fIsland.h : y0;
+
+		top = top < y0 ? y0 : top > y1 ? y1 : top;
+		drawRows(job, y0, top, blendRow, fIslandRow[0]);
+		job->topTime = mach_absolute_time() - began;
+		job->topRows = (uint32_t) (top - y0);
+		drawRows(job, top, y1, blendRow, fIslandRow[0]);
 	}
+	job->shareTime[0] = mach_absolute_time() - began;
+	job->shareCpu[0] = (uint32_t) cpu_number();
 	IOLockLock(fHelperLock);
 	while (fHelpersBusy != 0) {
 		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
@@ -660,6 +713,12 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		}
 	}
 	filter = filter && fBlendRow != NULL;
+	/* a row each drawer makes the island's rows in (drawRows()); a drawer without one masks in place */
+	if (fSingleLayer && fIsland.h != 0 && fIslandRow[0] == NULL) {
+		for (unsigned i = 0; i < fThreads && i < 8; i++) {
+			fIslandRow[i] = IONew(uint32_t, fPanelWidth);
+		}
+	}
 	cx0 = px0 < 0 ? 0 : px0;
 	cx1 = (uint32_t) px1 > fPanelWidth ? (int32_t) fPanelWidth : px1;
 	job.pixels = s->pixels();
@@ -728,9 +787,10 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	fLastAllDirty = job.allDirty;
 	fStatBandRows += (uint64_t) (job.by1 - job.by0);
 	bool inline_draw = fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads || !shouldParallelDraw(&job);
+	uint32_t clock_mhz = timing ? fb_clock_mhz() : 0;
 	uint64_t draw_began = timing ? mach_absolute_time() : 0;
 	if (inline_draw) {
-		drawRows(&job, job.by0, job.by1, fBlendRow);
+		drawRows(&job, job.by0, job.by1, fBlendRow, fIslandRow[0]);
 	} else {
 		runHelperRows(&job, fBlendRow);
 	}
@@ -738,6 +798,15 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		timing->draw = mach_absolute_time() - draw_began;
 		timing->mode = inline_draw ? "inline" : "helper";
 		timing->band = job.by1 > job.by0 ? static_cast<uint32_t>(job.by1 - job.by0) : 0;
+		timing->clockMhz = clock_mhz;
+		if (!inline_draw) {
+			timing->presenter = job.shareTime[0];
+			timing->helper = job.shareTime[1];
+			timing->top = job.topTime;
+			timing->presenterCpu = job.shareCpu[0];
+			timing->helperCpu = job.shareCpu[1];
+			timing->topRows = job.topRows;
+		}
 	}
 	fBufferSeq[targetBuf] = fRowSeq;
 	fLastBufSeqAfter = fRowSeq;

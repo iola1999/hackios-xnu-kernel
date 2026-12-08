@@ -513,9 +513,10 @@ rw_image_uuid(const void *addr, char *out, size_t out_size)
 		 * what an address does not. Every pipeline, with its handle, which is what the first
 		 * commits' trace lines name. */
 		rw_print("render pipelines: %lu built, this one %llu us (%s %p) vertex %s "
-		         "fragment %s; %lu reused\n", built, us,
+		         "fragment %s label %s; %lu reused\n", built, us,
 		         reused ? "reused" : render != NULL ? "ok" : "refused", (void *)render,
-		         vertex_name != NULL ? vertex_name : "(none)", fragment_name, reuses);
+		         vertex_name != NULL ? vertex_name : "(none)", fragment_name,
+		         [descriptor label] != nil ? [[descriptor label] UTF8String] : "(none)", reuses);
 	}
 
 	if (render == NULL) {
@@ -530,7 +531,7 @@ rw_image_uuid(const void *addr, char *out, size_t out_size)
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
 	}
 	rw_keep_air(render, vertex_air, vertex != nil ? [[vertex name] UTF8String] : NULL, fragment_air,
-		    fragment_name);
+		    fragment_name, [descriptor label] != nil ? [[descriptor label] UTF8String] : NULL);
 	/* and what the library made of it, in GALLIUM's bits: for any mask but All, None,
 	 * green|blue and red|alpha these nibbles must DIFFER from the writeMask printed
 	 * above, because the two enumerations number their channels in opposite directions.
@@ -677,7 +678,7 @@ rw_image_uuid(const void *addr, char *out, size_t out_size)
 
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-	char why[256] = { 0 };
+	char why[768] = { 0 };   /* the library's refusal starts with the whole descriptor */
 
 	if (_mesa == NULL) {
 		rw_print("a texture needs the compiler library\n");

@@ -75,6 +75,7 @@ static inline void IOLockWakeup(IOLock *l, void *e, bool o) {
 
 static uint64_t gNowNs = 1000000000ULL;
 static inline uint64_t mach_absolute_time(void) { return gNowNs; }
+static inline int cpu_number(void) { return 0; }
 static inline void absolutetime_to_nanoseconds(uint64_t a, uint64_t *out) { *out = a; }
 
 static uint32_t gRows = 1;
@@ -156,6 +157,7 @@ public:
     struct RowJob *fHelperJob = NULL;
     uint64_t fHelperGeneration = 0;
     uint32_t *fHelperBlend[7] = { NULL };
+    uint32_t *fIslandRow[8] = { NULL };
     struct fb_island_mask fIsland = {}, fIslandCopy = {};
     bool fIslandFresh = false;
 
@@ -167,7 +169,7 @@ public:
                        int32_t px0, int32_t py0, int32_t px1, int32_t py1, RowTiming *timing);
     void copyDpuRows(const RowJob * job, int32_t y, int32_t end);
     void runHelperRows(struct RowJob *job, uint32_t *blendRow);
-    void drawRows(const struct RowJob *job, int32_t y0, int32_t y1, uint32_t *blendRow);
+    void drawRows(const struct RowJob *job, int32_t y0, int32_t y1, uint32_t *blendRow, uint32_t *islandRow);
     void hashRows(struct RowJob *job, unsigned share, unsigned shares);
     bool dirtyBand(struct RowJob *job);
     static void helperMain(void *self, wait_result_t result);
@@ -666,8 +668,9 @@ typedef size_t vm_size_t;
 #define ADRENO8_MEM_READ 1u
 #define ADRENO8_MEM_WRITE 2u
 #define ADRENO8_MEM_EXEC 4u
-#define ADRENO8_GPU_IOVA_START 0x10000000u
-#define ADRENO8_GPU_IOVA_END   0xe0000000u
+#define SMMU_VA_LIMIT (1ULL << 39)
+#define ADRENO8_GPU_BO_START 0x100000000ULL
+#define ADRENO8_GPU_BO_END   0x400000000ULL
 #define ADRENO8_BO_REFUSE_NOT_READY 1u
 #define ADRENO8_BO_REFUSE_NO_RANGE  2u
 #define ADRENO8_BO_REFUSE_NO_TABLE  3u
@@ -719,29 +722,29 @@ static bool adreno8_bo_ready(void) { return bo_state == BO_ENABLED; }
 static bool bo_fail(const char *w) { fprintf(stderr, "bo_fail: %s\n", w); return false; }
 static bool bo_range(uint64_t address, uint64_t size) {
     return size != 0 && ((address | size) & SMMU_GRANULE_MASK) == 0 &&
-        address >= ADRENO8_GPU_IOVA_START && address < ADRENO8_GPU_IOVA_END &&
-        size <= ADRENO8_GPU_IOVA_END - address;
+        address >= ADRENO8_GPU_BO_START && address < ADRENO8_GPU_BO_END &&
+        size <= ADRENO8_GPU_BO_END - address;
 }
 
 __SMMU_FUNCS__
 __BO_CONSTS__
 
-static void bo_note_reserve(uint32_t address, uint64_t size) { (void)address; (void)size; }
+static void bo_note_reserve(uint64_t address, uint64_t size) { (void)address; (void)size; }
 static void bo_note_release(uint64_t address, uint64_t size) { (void)address; (void)size; }
 
 __BO_FUNCS__
 
-static bool ref_find_range(struct adreno8_gpu_space *space, uint32_t start, uint32_t end,
-    uint32_t size, uint32_t alignment, uint32_t *address) {
-    uint64_t candidate = ((uint64_t)start + alignment - 1) & ~(uint64_t)(alignment - 1);
+static bool ref_find_range(struct adreno8_gpu_space *space, uint64_t start, uint64_t end,
+    uint64_t size, uint64_t alignment, uint64_t *address) {
+    uint64_t candidate = (start + alignment - 1) & ~(alignment - 1);
     while (candidate + size <= end) {
-        uint32_t at;
+        uint64_t at;
         for (at = 0; at < size; at += SMMU_GRANULE) {
-            uint64_t *entry = adreno8_space_entry(space, (uint32_t)candidate + at);
+            uint64_t *entry = adreno8_space_entry(space, candidate + at);
             if (entry != NULL && *entry != 0) break;
         }
-        if (at == size) { *address = (uint32_t)candidate; return true; }
-        candidate = (candidate + at + SMMU_GRANULE + alignment - 1) & ~(uint64_t)(alignment - 1);
+        if (at == size) { *address = candidate; return true; }
+        candidate = (candidate + at + SMMU_GRANULE + alignment - 1) & ~(alignment - 1);
     }
     return false;
 }
@@ -756,17 +759,17 @@ int main(void) {
     assert(a1 != 0 && a2 != 0);
     assert(adreno8_bo_release(a1, 12 * 4096));
     for (uint32_t sz_pages : (uint32_t[]){ 1, 12, 13, 512, 513, 1025 }) {
-        uint32_t fast = 0, slow = 0;
-        bool ok_f = adreno8_space_find_range(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START,
-            0x20000000u, sz_pages * 4096u, 4096u, &fast);
-        bool ok_s = ref_find_range(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START,
-            0x20000000u, sz_pages * 4096u, 4096u, &slow);
+        uint64_t fast = 0, slow = 0;
+        bool ok_f = adreno8_space_find_range(&adreno8_gpu_space, ADRENO8_GPU_BO_START,
+            ADRENO8_GPU_BO_START + 0x10000000u, sz_pages * 4096u, 4096u, &fast);
+        bool ok_s = ref_find_range(&adreno8_gpu_space, ADRENO8_GPU_BO_START,
+            ADRENO8_GPU_BO_START + 0x10000000u, sz_pages * 4096u, 4096u, &slow);
         assert(ok_f == ok_s && fast == slow);
     }
     assert(adreno8_bo_release(a2, 600 * 4096));
 
     /* 2. Fragment > 2.0 GiB with 960 pinned 4 KB islands spaced every 2 MiB (allocated in waves larger
-     * than BO_WINDOW so L2 tables across [0x10000000, 0x88000000) are populated, then pads released),
+     * than BO_WINDOW so L2 tables across the first 1.9 GiB of the BO window are populated, then pads released),
      * and allocate 16 full-screen 28 MiB RGBA16Float textures in backboardd. */
     uint64_t pads[960];
     for (int i = 0; i < 960; i++) {
@@ -788,7 +791,7 @@ int main(void) {
     for (int i = 0; i < 16; i++) {
         assert(adreno8_bo_release(big[i], 28u << 20));
     }
-    printf("PASS: adreno8_space_find_range + 2064 SMMU tables + large-BO arena\n");
+    printf("PASS: adreno8_space_find_range + BO window SMMU tables + large-BO arena\n");
     return 0;
 }
 """
@@ -908,8 +911,8 @@ def main() -> None:
         sys.exit(1)
     print(ires.stdout.strip())
 
-    # Mutation 4: revert tables[2064] -> tables[1024] and verify 0x8f800000 refusal is caught.
-    mut4_priv = priv_text.replace("tables[2064]", "tables[1024]")
+    # Mutation 4: shrink tables[8224] -> tables[1024] and verify the table refusal is caught.
+    mut4_priv = priv_text.replace("tables[8224]", "tables[1024]")
     assert mut4_priv != priv_text, "mutation 4 target missing"
     assert run_iova_case(mut4_priv, smmu_text, bo_text).returncode != 0, "mutation 4 unexpectedly passed"
     print("PASS: all mutations caught")

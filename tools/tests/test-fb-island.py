@@ -493,12 +493,12 @@ def main() -> int:
         return 1
 
     call = ("\t\t/* the frame is this one layer: the row is final, and black in the island (several: islandPanel()) */\n"
-            "\t\tif (fSingleLayer) {\n\t\t\tfb_island_row(&fIsland, y, to, false);\n\t\t}\n")
-    guard = "\t\tif (fSingleLayer) {\n\t\t\tfb_island_row(&fIsland, y, to, false);\n\t\t}\n\t}\n}"
+            "\t\tif (fSingleLayer) {\n\t\t\tfb_island_row(&fIsland, y, out, false);\n\t\t}\n")
+    guard = "\t\tif (fSingleLayer) {\n\t\t\tfb_island_row(&fIsland, y, out, false);\n\t\t}\n\t\tif (out != to) {\n\t\t\tmemcpy(to + cx0,"
     copy = "fb_island_row(&fIslandCopy, r,"
     mutations = {
         "drawRows() call dropped": rows_text.replace(call, ""),
-        "one-layer guard dropped": rows_text.replace(guard, "\t\tfb_island_row(&fIsland, y, to, false);\n\t}\n}"),
+        "one-layer guard dropped": rows_text.replace(guard, "\t\tfb_island_row(&fIsland, y, out, false);\n\t\tif (out != to) {\n\t\t\tmemcpy(to + cx0,"),
         "copy mask dropped": rows_text.replace(copy, "(void)(&fIslandCopy, r,"),
     }
     for label, text in mutations.items():

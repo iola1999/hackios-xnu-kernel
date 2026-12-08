@@ -117,7 +117,7 @@ int main(void) {
     check_ordinary_mapping();
     prepare();
     assert(ADRENO8_SECURE_IOVA_START == 0xf0000000u && ADRENO8_SECURE_IOVA_END == 0xfffff000u);
-    uint32_t end_page = 0;
+    uint64_t end_page = 0;
     assert(adreno8_space_find_range(&adreno8_secure_space, 0xffffe000u, ADRENO8_SECURE_IOVA_END,
         4096, 4096, &end_page) && end_page == 0xffffe000u);
     assert(!adreno8_space_find_range(&adreno8_secure_space, 0xffffe000u, ADRENO8_SECURE_IOVA_END,

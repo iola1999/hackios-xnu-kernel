@@ -893,7 +893,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			last_vol_gen = cur_gen;
 			vol_below = cur_below;
 			vol_muted = cur_muted;
-			annibale_guard_attenuation(vol_muted ? ANNIBALE_GUARD_SILENT : vol_below);
+			/* 3 dB under what iOS sets: on 12-08, after the boost was gone, iOS's 50% (23 dB down)
+			 * was still heard as a little loud */
+			annibale_guard_attenuation(vol_muted ? ANNIBALE_GUARD_SILENT : vol_below + 3 * 8);
 			annibale_audio_amp_set_volume(vol_below, vol_muted);
 		}
 

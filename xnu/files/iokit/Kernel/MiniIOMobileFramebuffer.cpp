@@ -51,6 +51,7 @@ micros(uint64_t absolute)
 #include "MiniFramebufferFlip.inc"
 
 extern "C" void annibale_tl(const char * format, ...) __printflike(1, 2);
+extern "C" int cpu_number(void);
 extern "C" void annibale_touch_display_power(bool on);  /* bsd/dev/annibale/annibale_goodix.c */
 extern "C" uint32_t annibale_frames_shown;        /* (bsd/sys/annibale_input.h) */
 
@@ -249,6 +250,8 @@ struct RowTiming {
 	const char *mode;
 	uint64_t dirty, draw;
 	uint32_t band;
+	uint64_t presenter, helper, top;        /* (helper mode) each thread's share, the presenter's rows to the island's bottom */
+	uint32_t presenterCpu, helperCpu, topRows, clockMhz;
 };
 
 class IOMobileFramebuffer : public IOService
@@ -395,7 +398,7 @@ public:
 	bool drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, int32_t sw, int32_t sh, int32_t px0, int32_t py0, int32_t px1, int32_t py1, RowTiming * timing);
 	void copyDpuRows(const RowJob * job, int32_t y, int32_t end);
 	void runHelperRows(struct RowJob * job, uint32_t * blendRow);
-	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
+	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow, uint32_t * islandRow);
 	void hashRows(struct RowJob * job, unsigned share, unsigned shares);
 	bool dirtyBand(struct RowJob * job);
 	static void helperMain(void * self, wait_result_t result);
@@ -406,6 +409,7 @@ public:
 	uint64_t        fHelperGeneration;
 	unsigned        fHelpersBusy, fHelpersStarted;
 	uint32_t *      fHelperBlend[7];
+	uint32_t *      fIslandRow[8];          /* a panel row per drawer (0 the presenter) for the island's rows: drawRows() */
 	bool ensureRecBuffer(uint32_t wantMB);
 	void resetRecHeader(uint64_t durationNs, uint64_t startDelayNs, bool scanout);
 	uint64_t recBytes(void) const;
@@ -961,9 +965,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	IOLockUnlock(fLock);
 	if (row_timing.mode != NULL) {
-		annibale_tl("tl: src %u begin %llu end %llu layers %u dirty %llu draw %llu mode %s band %u\n",
+		annibale_tl("tl: src %u begin %llu end %llu layers %u dirty %llu draw %llu mode %s band %u surf %u fmt %#x "
+		    "p %llu@%u h %llu@%u top %llu/%u clk %u\n",
 		    swap_id, micros(source_begin), micros(source_end), layers, micros(row_timing.dirty), micros(row_timing.draw),
-		    row_timing.mode, row_timing.band);
+		    row_timing.mode, row_timing.band, swapWord(swap, SWAP_SURFACE(0)),
+		    surfaces[0] != NULL ? surfaces[0]->info.pixelFormat : 0u, micros(row_timing.presenter),
+		    row_timing.presenterCpu, micros(row_timing.helper), row_timing.helperCpu, micros(row_timing.top),
+		    row_timing.topRows, row_timing.clockMhz);
 	} else if (source_tl) {
 		annibale_tl("tl: src %u begin %llu end %llu layers %u\n", swap_id, micros(source_begin), micros(source_end), layers);
 	}

@@ -45,7 +45,7 @@ adreno8_memory_alloc(const char *name, uint32_t size, uint32_t alignment,
 	struct adreno8_memory_entry *entry;
 	struct adreno8_memory *buffer;
 	uint64_t allocated = ((uint64_t)size + PAGE_MASK) & ~(uint64_t)PAGE_MASK;
-	uint32_t gpu_address = 0, gmu_address = 0;
+	uint64_t gpu_address = 0, gmu_address = 0;      /* below 4 GiB: the ranges searched end there */
 
 	/* Only a fresh boot or validated mode-4 service can add normal buffers. */
 	uint32_t state = adreno8_secure_xfer_state();
@@ -85,12 +85,12 @@ adreno8_memory_alloc(const char *name, uint32_t size, uint32_t alignment,
 	adreno8_memory_bytes += allocated;
 	buffer->name = name;
 	buffer->size = size;
-	buffer->gpu_address = gpu_address;
-	buffer->gmu_address = gmu_address;
+	buffer->gpu_address = (uint32_t)gpu_address;
+	buffer->gmu_address = (uint32_t)gmu_address;
 	adreno8_to_memory(buffer->memory, (vm_size_t)allocated);
-	if ((gpu_prot && !adreno8_space_map_region(&adreno8_gpu_space, gpu_address,
+	if ((gpu_prot && !adreno8_space_map_region(&adreno8_gpu_space, buffer->gpu_address,
 	    buffer->memory, size, gpu_prot)) ||
-	    (gmu_prot && !adreno8_space_map_region(&adreno8_gmu_space, gmu_address,
+	    (gmu_prot && !adreno8_space_map_region(&adreno8_gmu_space, buffer->gmu_address,
 	    buffer->memory, size, gmu_prot))) {
 		adreno8_memory_failed = true;
 		printf("adreno8: shared memory mapping failed; retain allocations until cold reset\n");
@@ -98,7 +98,7 @@ adreno8_memory_alloc(const char *name, uint32_t size, uint32_t alignment,
 	}
 	entry->complete = true;
 	printf("adreno8: shared buffer %s: size %#x, GPU %#x, GMU %#x\n",
-	    name, size, gpu_address, gmu_address);
+	    name, size, buffer->gpu_address, buffer->gmu_address);
 	return buffer;
 }
 
@@ -111,7 +111,7 @@ adreno8_memory_alloc_xfer(const char *name, uint32_t size, uint32_t alignment,
 {
 	struct adreno8_memory_entry *entry;
 	struct adreno8_memory *buffer;
-	uint32_t address = 0;
+	uint64_t address = 0;                   /* below ADRENO8_SECURE_IOVA_END */
 
 	if (adreno8_secure_xfer_state() != SECURE_XFER_NOT_STARTED) {
 		printf("adreno8: the secure handover experiment already ended; this boot issues no further SCM call\n");
@@ -140,12 +140,12 @@ adreno8_memory_alloc_xfer(const char *name, uint32_t size, uint32_t alignment,
 	adreno8_memory_bytes += allocated;
 	buffer->name = name;
 	buffer->size = size;
-	buffer->gpu_address = address;
+	buffer->gpu_address = (uint32_t)address;
 	entry->secure = true;
 	/* Publish the zero fill while HLOS owns the pages; after the handover no
 	 * cache line of theirs may be written back over what the secure owner stores. */
 	adreno8_to_memory(buffer->memory, (vm_size_t)allocated);
-	if (!adreno8_space_map_region(&adreno8_secure_space, address, buffer->memory,
+	if (!adreno8_space_map_region(&adreno8_secure_space, buffer->gpu_address, buffer->memory,
 	    size, gpu_prot)) {
 		adreno8_memory_failed = true;
 		printf("adreno8: secure allocation failed; retain GPU memory until cold reset\n");

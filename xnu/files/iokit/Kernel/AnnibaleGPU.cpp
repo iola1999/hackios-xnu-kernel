@@ -10,8 +10,9 @@
  *
  * What there is of the interface is what freedreno uses to draw: parameters, buffers (made,
  * told their address in the GPU's address space, mapped, given back), submission of command
- * buffers, and waiting for one to be done. A buffer is wired kernel memory entered into the 3D
- * core's SMMU context; it is zero when made, and write-combined: what the program writes goes to
+ * buffers, and waiting for one to be done. A buffer is wired memory that no address space maps
+ * until a program maps it (gemNew()), entered into the 3D core's SMMU context by physical page;
+ * it is zero when made, and write-combined: what the program writes goes to
  * memory, where the GPU reads it, and not into this processor's cache (as Linux maps them for
  * freedreno; boot-arg gpu_cached=1 makes them ordinary memory, pushed out of the cache whenever
  * the GPU is given something to do: see submit()).
@@ -95,6 +96,10 @@ void annibale_gpu_speed_idle(void);
 void annibale_gpu_report(const char * why);
 bool annibale_gpu_recover(void);
 void annibale_gpu_stop(void);
+
+/* osfmk: the kernel's physical aperture, how it reaches a buffer it keeps no mapping of (gpuPagesToMemory()) */
+vm_map_address_t phystokv_range(uint64_t pa, vm_size_t * max_len);
+void bzero_phys(addr64_t phys_address, vm_size_t length);
 
 bool AnnibaleGPUStart(void);
 void AnnibaleGPUStop(void);
@@ -243,6 +248,7 @@ struct annibale_worked {
 #define GPU_BUFFER_MAX          (256u << 20)
 #define GPU_SUBMIT_CMDS         128
 #define GPU_A830_SUBMIT_CMDS    82
+#define GPU_ADDRESS_END         0x400000000ull  /* ADRENO8_GPU_BO_END (bsd/dev/adreno8): no buffer reaches it */
 #define GPU_SUBMIT_BOS          8192
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
 #define GPU_STALL_MS            30000           /* no submission retired for this long with one waited for: the core has stopped */
@@ -754,7 +760,6 @@ AnnibaleGPUStop(void)
 
 struct gpu_buffer {
 	IOMemoryDescriptor *            memory;         /* NULL: this handle is free */
-	uint8_t *                       kernel;         /* where it is in the kernel */
 	MiniIOSurface *                 surface;        /* whose memory it is, when not its own */
 	uint64_t                        address;        /* the GPU's for it */
 	uint64_t                        size;
@@ -803,7 +808,6 @@ struct gpu_garbage;
  */
 struct gpu_kept {
 	IOMemoryDescriptor *            memory;         /* NULL: this place is free */
-	uint8_t *                       kernel;
 	uint64_t                        address, size, since;
 	uint32_t                        flags;
 };
@@ -845,7 +849,7 @@ class AnnibaleGPUUserClient : public IOUserClient
 	uint64_t reclaimSpace(uint64_t size, uint32_t * refusal, struct gpu_garbage * garbage);
 	void enlist(bool in);
 	void freeBuffer(struct gpu_buffer * b, struct gpu_garbage * garbage = NULL);
-	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags, struct gpu_garbage * garbage = NULL);
+	bool keep(IOMemoryDescriptor * memory, uint64_t address, uint64_t size, uint32_t flags, struct gpu_garbage * garbage = NULL);
 	bool dropKept(struct gpu_kept * k, struct gpu_garbage * garbage = NULL);
 	void reap(struct gpu_garbage * garbage = NULL, uint32_t budget = 0);
 	IOReturn gemClose(uint32_t handle);
@@ -959,14 +963,14 @@ AnnibaleGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, 
 		b->seen = true;
 		*memory = b->memory;
 		/*
-		 * A program's own memory (memoryBuffer(): no kernel address, no surface) is mapped again,
+		 * A program's own memory (memoryBuffer(): not made here, no surface) is mapped again,
 		 * not handed back at the program's own address, which IOKit does for a mapping into the
 		 * task the memory is in: the program may unmap that address while the buffer is alive.
 		 * Guard pages are what makes IOKit map it again. kIOMapUnique does too, but then
 		 * IOConnectUnmapMemory64 cannot look the mapping up and panics in doMap (cmd35-bo8).
 		 */
 		*options = 0;
-		if (b->kernel == NULL && b->surface == NULL) {
+		if (OSDynamicCast(IOBufferMemoryDescriptor, b->memory) == NULL && b->surface == NULL) {
 			*options = kIOMapGuardedSmall | ((b->flags & MSM_BO_GPU_READONLY) ? kIOMapReadOnly : 0);
 		}
 		ret = kIOReturnSuccess;

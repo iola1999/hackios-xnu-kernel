@@ -65,7 +65,7 @@ bool adreno8_gpu_coherent;
 bool adreno8_secure_preflight(void) { return false; }
 bool adreno8_secure_translation_3a(struct adreno8_gpu_space *s) { (void)s; return true; }
 bool adreno8_secure_translation_3b(struct adreno8_gpu_space *s) { (void)s; return true; }
-bool adreno8_space_prepare_page(struct adreno8_gpu_space *s, uint32_t a) { (void)s;(void)a; return true; }
+bool adreno8_space_prepare_page(struct adreno8_gpu_space *s, uint64_t a) { (void)s;(void)a; return true; }
 bool adreno8_space_publish_range(struct adreno8_gpu_space *s, uint64_t a, uint64_t sz) { (void)s;(void)a;(void)sz; return true; }
 bool adreno8_translation_walk(struct adreno8_gpu_space *s, uint32_t i, vm_offset_t m, uint32_t sz, uint32_t p) {
     (void)s;(void)i;(void)m;(void)sz;(void)p; return true;
@@ -165,8 +165,8 @@ bool adreno8_space_route_check(struct adreno8_gpu_space *sp, uint32_t s, uint32_
 bool adreno8_space_on(struct adreno8_gpu_space *sp, uint32_t s, uint32_t m) { (void)s;(void)m; sp->is_on = true; return true; }
 bool adreno8_space_route(struct adreno8_gpu_space *sp, uint32_t s, uint32_t m) { (void)sp;(void)s;(void)m; return true; }
 bool adreno8_scm_gpu_aperture(void) { return true; }
-bool adreno8_space_find_range(struct adreno8_gpu_space *sp, uint32_t st, uint32_t en, uint32_t sz, uint32_t al, uint32_t *out) {
-    (void)sp;(void)en;(void)sz;(void)al; static uint32_t next = 0x10000000u; *out = next; next += 0x100000u; (void)st; return true;
+bool adreno8_space_find_range(struct adreno8_gpu_space *sp, uint64_t st, uint64_t en, uint64_t sz, uint64_t al, uint64_t *out) {
+    (void)sp;(void)en;(void)sz;(void)al; static uint64_t next = 0x10000000u; *out = next; next += 0x100000u; (void)st; return true;
 }
 bool adreno8_space_map_region(struct adreno8_gpu_space *sp, uint32_t a, vm_offset_t m, uint32_t sz, uint32_t pr) {
     (void)sp;(void)a;(void)m;(void)sz;(void)pr; return true;
@@ -177,7 +177,7 @@ bool adreno8_space_faulted(struct adreno8_gpu_space *sp) {
 }
 bool adreno8_space_sync(struct adreno8_gpu_space *sp) { (void)sp; g_sync_calls++; return g_sync_ok; }
 vm_offset_t adreno8_space_new_table(struct adreno8_gpu_space *sp, unsigned l, uint32_t idx) { (void)sp;(void)l;(void)idx; return 1; }
-uint64_t *adreno8_space_entry(struct adreno8_gpu_space *sp, uint32_t va) { (void)sp;(void)va; static uint64_t pte; return &pte; }
+uint64_t *adreno8_space_entry(struct adreno8_gpu_space *sp, uint64_t va) { (void)sp;(void)va; static uint64_t pte; return &pte; }
 bool adreno8_smmu_tlb_invalidate_range(struct adreno8_gpu_space *sp, uint64_t va, uint64_t sz) { (void)sp;(void)va;(void)sz; return true; }
 bool adreno8_clock_started(void) { return true; }
 void adreno8_speed_tick(void) {}

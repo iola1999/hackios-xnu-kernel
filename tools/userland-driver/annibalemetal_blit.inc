@@ -238,6 +238,9 @@ protocol_declares(const char *name, SEL selector, struct objc_method_description
       destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
      destinationOrigin:(MTLOrigin)origin options:(NSUInteger)options
 {
+	/* MTLBlitOptionRowLinearPVRTC needs nothing here: a non-zero sourceBytesPerRow reaches
+	 * rwa_texture_write as rows of blocks, which is how an Apple GPU reads a PVRTC copy from a
+	 * buffer with or without the option. */
 	(void)options;
 	[self copyFromBuffer:source sourceOffset:sourceOffset sourceBytesPerRow:bytesPerRow
 	 sourceBytesPerImage:bytesPerImage sourceSize:size toTexture:destination

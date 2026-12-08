@@ -384,6 +384,14 @@ int main(void) {
     /* Out-of-range values fall back to 1. */
     reset(NORMAL); prepare_ib(); mode = HOLD; adreno8_inflight = 9;
     assert(submit() == 1 && submit() == 2 && sleeps == 1);
+    /* An IB at the top of the BO window above 4 GiB goes out with its high word; one past it is refused. */
+    reset(NORMAL); prepare_ib(); mode = HOLD;
+    uint64_t high = ADRENO8_GPU_BO_END - 24; uint32_t six = 6;
+    assert(adreno8_context_submit(&high, &six, 1) == 1 && dispatches == 0);
+    q = (uint32_t *)context_slots[0].queue_view;
+    assert(q[12 + 8] == (uint32_t)high && q[12 + 9] == (uint32_t)(high >> 32) && q[12 + 10] == 24);
+    reset(NORMAL); prepare_ib(); high = ADRENO8_GPU_BO_END - 20;
+    assert(adreno8_context_submit(&high, &six, 1) == 0 && dispatches == 0 && context_slots[0].state == CONTEXT_FAILED);
     /* A full queue is waited on until the GMU reads it; it fails only after the budget (above). */
     reset(NORMAL); prepare_ib(); q = (uint32_t *)context_slots[0].queue_view; q[5] = 12; pending_read = 0 + 1;
     assert(submit() == 1 && sleeps == 3 && context_slots[0].state == CONTEXT_REGISTERED);

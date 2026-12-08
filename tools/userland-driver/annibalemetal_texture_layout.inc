@@ -20,7 +20,10 @@ struct rw_block {
 };
 
 /* Texel block of a pixel format: 1x1 for formats in texels, 4x4 and the ASTC sizes for the
- * compressed ones. NO for formats this layout does not hold (PVRTC, depth, YCbCr, XR). */
+ * compressed ones. NO for formats this layout does not hold (PVRTC, depth, YCbCr, XR). PVRTC is
+ * out because the copies below move regions of rows of blocks, while a PVRTC level is written
+ * whole in Morton order and decoded with its neighbours (rwa_texture_write); its layout and the
+ * textures over it are refused with the descriptor in the line. */
 static BOOL
 rw_format_block(NSUInteger format, struct rw_block *b)
 {
@@ -217,8 +220,13 @@ rw_texture_layout_new(MTLTextureDescriptor *d)
 	AnnibaleTextureLayout *layout = rw_texture_layout_new(descriptor);
 
 	if (layout == nil) {
-		RW_AGAIN("newTextureLayoutWithDescriptor: no layout for pixel format %lu, %lu samples\n",
-			 (unsigned long)[descriptor pixelFormat], (unsigned long)[descriptor sampleCount]);
+		RW_AGAIN("newTextureLayoutWithDescriptor: no layout for pixel format %lu, type %lu, "
+			 "%lux%lux%lu, %lu levels, arrayLength %lu, %lu samples, usage %#lx\n",
+			 (unsigned long)[descriptor pixelFormat], (unsigned long)[descriptor textureType],
+			 (unsigned long)[descriptor width], (unsigned long)[descriptor height],
+			 (unsigned long)[descriptor depth], (unsigned long)[descriptor mipmapLevelCount],
+			 (unsigned long)[descriptor arrayLength], (unsigned long)[descriptor sampleCount],
+			 (unsigned long)[descriptor usage]);
 	}
 	return layout;
 }
@@ -240,9 +248,12 @@ rw_texture_layout_new(MTLTextureDescriptor *d)
 
 	if (bytes == NULL || layout == nil || (usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) ||
 	    (length != 0 && length < layout->_size)) {
-		RW_AGAIN("newTextureWithBytesNoCopy: refused: format %lu %lux%lu usage %#lx, %lu bytes for a layout of %lu\n",
-			 (unsigned long)[descriptor pixelFormat], (unsigned long)[descriptor width],
-			 (unsigned long)[descriptor height], (unsigned long)usage, (unsigned long)length,
+		RW_AGAIN("newTextureWithBytesNoCopy: refused: format %lu type %lu %lux%lux%lu, %lu levels, "
+			 "arrayLength %lu, usage %#lx, %lu bytes for a layout of %lu\n",
+			 (unsigned long)[descriptor pixelFormat], (unsigned long)[descriptor textureType],
+			 (unsigned long)[descriptor width], (unsigned long)[descriptor height],
+			 (unsigned long)[descriptor depth], (unsigned long)[descriptor mipmapLevelCount],
+			 (unsigned long)[descriptor arrayLength], (unsigned long)usage, (unsigned long)length,
 			 (unsigned long)(layout ? layout->_size : 0));
 		[layout release];
 		return nil;

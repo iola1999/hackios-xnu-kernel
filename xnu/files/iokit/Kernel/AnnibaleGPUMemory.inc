@@ -112,7 +112,7 @@ AnnibaleGPUUserClient::freeBuffer(struct gpu_buffer * b, struct gpu_garbage * ga
 		left->pooled = b->pooled;
 	} else {
 		if (!busy && b->surface == NULL && b->pooled &&
-		    keep(b->memory, b->kernel, b->address, b->size, b->flags, garbage)) {
+		    keep(b->memory, b->address, b->size, b->flags, garbage)) {
 			b->memory = NULL;
 		} else if (busy || !gpuReleaseMapping(b->address, b->size)) {
 			gGPUReported = true;
@@ -150,7 +150,7 @@ AnnibaleGPUUserClient::reap(struct gpu_garbage * garbage, uint32_t budget)
 			continue;
 		}
 		if (left->surface == NULL && left->pooled &&
-		    keep(left->memory, NULL, left->address, left->size, left->flags, garbage)) {
+		    keep(left->memory, left->address, left->size, left->flags, garbage)) {
 			left->memory = NULL;
 		} else if (!gpuReleaseMapping(left->address, left->size)) {
 			i++;
@@ -560,7 +560,6 @@ AnnibaleGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uin
 		if (!gpuReleaseMapping(b->address, size)) {
 			/* The caller releases its reference on failure; this record retains the backing pages. */
 			memory->retain();
-			b->kernel = NULL;
 			b->surface = NULL;
 			b->size = size;
 			b->flags = flags;
@@ -621,15 +620,14 @@ static const uint32_t gGPUKeptTarget[4] = {
 	GPU_KEPT_SMALL_TARGET, GPU_KEPT_MEDIUM_TARGET, GPU_KEPT_LARGE_TARGET, GPU_KEPT_HUGE_TARGET
 };
 
-/* With the lock held, the GPU done with the buffer: kept if it is worth it. */
+/* With the lock held, the GPU done with the buffer: kept if it is worth it (only memory gemNew() made). */
 bool
-AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags,
+AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint64_t address, uint64_t size, uint32_t flags,
     struct gpu_garbage * garbage)
 {
 	struct gpu_kept * place = NULL;
 
-	if (gGPUKeep == 0 || size > GPU_KEPT_BYTES / 4 || memory == NULL ||
-	    (kernel == NULL && OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL)) {
+	if (gGPUKeep == 0 || size > GPU_KEPT_BYTES / 4 || OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL) {
 		return false;
 	}
 	for (uint32_t evicts = 0;; evicts++) {
@@ -695,7 +693,6 @@ AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint6
 		gGPUStat.evict_bytecap += place != NULL;
 	}
 	place->memory = memory;
-	place->kernel = kernel != NULL ? kernel : (uint8_t *) OSDynamicCast(IOBufferMemoryDescriptor, memory)->getBytesNoCopy();
 	place->address = address;
 	place->size = size;
 	place->flags = flags;
@@ -704,9 +701,42 @@ AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint6
 	return true;
 }
 
+/*
+ * `size` bytes of a wired buffer out of the processors' caches to memory, where a GPU that does not
+ * snoop reads them; zeroed first if asked. The kernel keeps no mapping of a buffer gemNew() makes,
+ * so the pages are reached through the physical aperture. Cleaned by address, which reaches every
+ * processor's caches: IOMemoryDescriptor::performOperation() cleans by set and way, one processor's
+ * caches only, once the length passes the L2's size (dcache_incoherent_io_flush64).
+ */
+static void
+gpuPagesToMemory(IOMemoryDescriptor * memory, uint64_t size, bool zero)
+{
+	for (uint64_t offset = 0; offset < size;) {
+		IOByteCount length = 0;
+		addr64_t phys = memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+
+		if (phys == 0 || length == 0) {
+			return;
+		}
+		length = length < size - offset ? length : size - offset;
+		if (zero) {
+			bzero_phys(phys, (vm_size_t) length);
+		}
+		for (uint64_t done = 0; done < length;) {
+			vm_size_t run = (vm_size_t) (length - done);
+			vm_map_address_t at = phystokv_range(phys + done, &run);
+
+			annibale_gpu_to_memory((void *) at, run);
+			done += run;
+		}
+		offset += length;
+	}
+}
+
 IOReturn
 AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova, struct gpu_io_stat * io)
 {
+	static bool saidOwner;
 	uint64_t size = round_page_64(request->size), began = mach_absolute_time();
 	struct gpu_buffer * b;
 	IOBufferMemoryDescriptor * memory;
@@ -781,9 +811,11 @@ AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova, str
 		uint32_t h = (fNextBuffer + n) % GPU_BUFFERS;
 
 		if (fBuffers[h].memory == NULL) {
+			IOMemoryDescriptor * given = found->memory;
+			uint64_t givenSize = found->size;
+
 			b = &fBuffers[h];
 			bzero(b, sizeof(*b));
-			b->kernel = found->kernel;
 			b->address = found->address;
 			b->size = found->size;
 			b->flags = found->flags;
@@ -802,23 +834,50 @@ AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova, str
 			ioUnlock(io, acq);
 			gpuGarbageFlush(&garbage);
 			if (gGPUKeep == 2) {
-				bzero(b->kernel, (size_t) b->size);
+				gpuPagesToMemory(given, givenSize, true);
 			}
 			return kIOReturnSuccess;
 		}
 	}
 	ioUnlock(io, acq);
 	gpuGarbageFlush(&garbage);
-	/* (the memory comes zeroed, and making it write-combined pushes the zeroes out of the cache) */
-	memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
-	    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
-	if (memory == NULL) {
-		IOLog("AnnibaleGPU: no memory for a buffer of %llu bytes (%u buffers, %llu MB with this client)\n", size, fBufferCount,
-		    fBufferBytes >> 20);
+	/*
+	 * Memory of the buffer's own that no address space maps: a buffer in kernel_task would hold
+	 * kernel address space for its whole life, and the kernel's shared data range (3.9 GB here)
+	 * would bound what all programs together have, long before physical memory does. Programs
+	 * map it (clientMemoryForType()), the GPU takes it by physical page (newBuffer()), the
+	 * kernel reaches it through the physical aperture (gpuPagesToMemory()). Pageable, and wired
+	 * here for the buffer's whole life. Purgeable only because mach_memory_entry_ownership() takes
+	 * no other IOKit memory entry: it is never made volatile, and the program cannot make it so
+	 * (IOKit makes it MAP_MEM_PURGABLE_KERNEL_ONLY). Owned by the program and counted in its
+	 * footprint under the graphics ledger tag, the accounting XNU has for IOKit graphics memory.
+	 */
+	memory = IOBufferMemoryDescriptor::inTaskWithOptions(TASK_NULL, kIODirectionInOut | kIOMemoryPageable |
+	    kIOMemoryPurgeable | (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+	IOReturn wired = memory != NULL ? kIOReturnSuccess : kIOReturnNoMemory, owned = kIOReturnSuccess;
+
+	if (memory != NULL) {
+		owned = memory->setOwnership(fTask, kIOMemoryLedgerTagGraphics, VM_LEDGER_FLAG_FROM_KERNEL);
+		wired = memory->prepare();
+	}
+	if (owned != kIOReturnSuccess && !saidOwner) {
+		saidOwner = true;
+		IOLog("AnnibaleGPU: a buffer stays its maker's purgeable memory, not its graphics memory: %#x\n", owned);
+	}
+	if (wired != kIOReturnSuccess) {
+		IOLog("AnnibaleGPU: no memory for a buffer of %llu bytes (%#x; %u buffers, %llu MB with this client)\n", size, wired,
+		    fBufferCount, fBufferBytes >> 20);
+		OSSafeReleaseNULL(memory);
 		return kIOReturnNoMemory;
 	}
-	if (gGPUCached && !gGPUCoherent) {
-		annibale_gpu_to_memory(memory->getBytesNoCopy(), size);
+	/*
+	 * The VM zeroes new pages through the cacheable aperture and, on its fast path, then makes them
+	 * write-combined without a clean (pmap_batch_set_cache_attributes); with gpu_cached=1 they stay
+	 * cacheable. Either way the zeroes may still be in a cache: out to memory now, or their eviction
+	 * later writes over what the GPU or a write-combined mapping has written.
+	 */
+	if (!gGPUCoherent) {
+		gpuPagesToMemory(memory, size, false);
 	}
 	uint64_t allocated = mach_absolute_time();
 
@@ -828,7 +887,6 @@ AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova, str
 
 	b = newBuffer(memory, 0, size, request->flags, &request->handle, &error, &garbage);
 	if (b != NULL) {
-		b->kernel = (uint8_t *) memory->getBytesNoCopy();
 		b->pooled = true;
 		if (iova) *iova = b->address;
 		gGPUStat.made++;
@@ -917,7 +975,6 @@ AnnibaleGPUUserClient::surfaceBuffer(struct annibale_surface * request, struct g
 		memory->release();
 		MiniIOSurfaceDrop(s);
 	} else if ((b = newBuffer(pixelsMemory, pixelsOffset, size, 0, &request->handle, &error, &garbage)) != NULL) {
-		b->kernel = s->kpixels;
 		b->surface = s;
 		b->pooled = false;
 		gGPUStat.surfaces++;
@@ -951,8 +1008,8 @@ AnnibaleGPUUserClient::surfaceBuffer(struct annibale_surface * request, struct g
  * long as the buffer is there (IOGeneralMemoryDescriptor::free completes the prepare), so a program
  * that unmaps them first takes nothing from the GPU. Memory the program may only read (backboardd's
  * images: cmd35-bo8) is wired for reading and is read-only to the GPU and in the second mapping.
- * Only with gpu_coherent=1: these pages have no kernel address submit() could push out of the
- * cache, and there the GPU snoops the caches itself.
+ * Only with gpu_coherent=1: submit() pushes none of these pages out of the cache, and there the
+ * GPU snoops the caches itself.
  */
 IOReturn
 AnnibaleGPUUserClient::memoryBuffer(struct annibale_memory * request, struct gpu_io_stat * io)
@@ -996,7 +1053,6 @@ AnnibaleGPUUserClient::memoryBuffer(struct annibale_memory * request, struct gpu
 	if (gGPUReported || !annibale_gpu_ready()) {
 		error = kIOReturnNotReady;
 	} else if ((b = newBuffer(memory, 0, request->size, flags, &request->handle, &error, &garbage)) != NULL) {
-		b->kernel = NULL;
 		b->pooled = false;
 		/* the memory reference is the slot's validity, published last for gemInfo's lock-free read */
 		__atomic_store_n(&b->memory, memory, __ATOMIC_RELEASE);

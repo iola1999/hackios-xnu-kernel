@@ -208,8 +208,8 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 		}
 		if (b == NULL || cmds[i].nr_relocs != 0 || (cmds[i].size & 3) || (cmds[i].submit_offset & 3) ||
 		    (uint64_t) cmds[i].submit_offset + cmds[i].size > b->size ||
-		    (a830 && (cmds[i].size == 0 || cmds[i].size / 4 > 0xfffff || b->address >= (1ull << 32) ||
-		    address >= (1ull << 32) || cmds[i].size > (1ull << 32) - address))) {
+		    (a830 && (cmds[i].size == 0 || cmds[i].size / 4 > 0xfffff || b->address >= GPU_ADDRESS_END ||
+		    address >= GPU_ADDRESS_END || cmds[i].size > GPU_ADDRESS_END - address))) {
 			IOLog("AnnibaleGPU: command buffer %u of a submission: buffer %u, offset %u, %u bytes, %u relocations: not taken\n",
 			    i, cmds[i].submit_idx, cmds[i].submit_offset, cmds[i].size, cmds[i].nr_relocs);
 			ioUnlock(io, acq);
@@ -232,7 +232,8 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 	 * a frame and not once a submission: not everybody who draws into a surface says so (an
 	 * application drawing a picture that is on the screen meanwhile). A surface this program
 	 * has mapped, every time. The buffers made here need none of that, unless they are
-	 * ordinary memory (gpu_cached=1). With gpu_coherent=1 none of it is done: the GPU maps
+	 * ordinary memory (gpu_cached=1); they have no kernel mapping, so that goes through the
+	 * physical aperture (gpuPagesToMemory()). With gpu_coherent=1 none of it is done: the GPU maps
 	 * those pages cacheable and inner-shareable and snoops the caches itself (adreno8_bo_attributes).
 	 */
 	began = mach_absolute_time();
@@ -251,10 +252,12 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 			}
 			b->seed = seed;
 			b->pushed = began;
-		} else if (!b->seen || !gGPUCached) {
+			annibale_gpu_to_memory(b->surface->kpixels, b->size);
+		} else if (b->seen && gGPUCached) {
+			gpuPagesToMemory(b->memory, b->size, false);
+		} else {
 			continue;
 		}
-		annibale_gpu_to_memory(b->kernel, b->size);
 		gGPUStat.flushed += b->size;
 	}
 	annibale_gpu_to_memory(NULL, 0);                 /* (and what was written last is in memory: a barrier) */

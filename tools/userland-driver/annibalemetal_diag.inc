@@ -108,6 +108,7 @@ rw_gpu_yield(void)
  * A selected finish also waits for preceding work; it does not isolate that draw's failure. */
 static unsigned rw_matched_left;
 static const char *rw_matched_text;
+static int rw_thumbs_left = -1, rw_thumbs_total;
 static bool
 rw_matched_sync(void)
 {
@@ -127,6 +128,23 @@ rw_matched_sync(void)
 		} else {
 			rw_matched_text = strdup(match);
 			rw_matched_left = rw_matched_text ? (unsigned)count : 0;
+		}
+		/* ANNIBALE_THUMB_ARM=1 holds the budgets at zero until "com.annibale.thumbs.arm"
+		 * (annsh notify): a game's broken frame comes minutes in, at a camera position the
+		 * user reaches, long after the first matched draws */
+		if (rw_matched_text != NULL && getenv("ANNIBALE_THUMB_ARM") != NULL) {
+			unsigned armed = rw_matched_left;
+			int token;
+
+			rw_matched_left = 0;
+			notify_register_dispatch("com.annibale.thumbs.arm", &token,
+			    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(int t) {
+				(void)t;
+				rw_matched_left = armed;
+				if (rw_thumbs_left >= 0)
+					rw_thumbs_left = rw_thumbs_total;
+				rw_print("sync matched: armed, %u draws and %d samples\n", armed, rw_thumbs_left);
+			});
 		}
 	});
 	return rw_matched_text != NULL;
@@ -160,13 +178,15 @@ static struct rw_kept_pipeline {
 	const void *render;
 	NSData *vertex, *fragment;
 	char vertex_name[96], fragment_name[96];
+	/* the descriptor's label: Unity names every function xlatMtlMain, its pipelines by shader */
+	char label[96];
 } rw_kept[RW_KEPT_PIPELINES];
 static unsigned rw_kept_count;
 static pthread_mutex_t rw_kept_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void
 rw_keep_air(const void *render, NSData *vertex, const char *vertex_name, NSData *fragment,
-	    const char *fragment_name)
+	    const char *fragment_name, const char *label)
 {
 	unsigned i = 0;
 
@@ -179,7 +199,8 @@ rw_keep_air(const void *render, NSData *vertex, const char *vertex_name, NSData 
 	while (i < rw_kept_count && rw_kept[i].render != render)
 		i++;
 	if (matched && !(vertex_name && strstr(vertex_name, rw_matched_text)) &&
-	    !(fragment_name && strstr(fragment_name, rw_matched_text))) {
+	    !(fragment_name && strstr(fragment_name, rw_matched_text)) &&
+	    !(label && strstr(label, rw_matched_text))) {
 		if (i < rw_kept_count) {
 			[rw_kept[i].vertex release];
 			[rw_kept[i].fragment release];
@@ -203,6 +224,7 @@ rw_keep_air(const void *render, NSData *vertex, const char *vertex_name, NSData 
 		 vertex_name ? vertex_name : "(none)");
 	snprintf(rw_kept[i].fragment_name, sizeof(rw_kept[0].fragment_name), "%s",
 		 fragment_name ? fragment_name : "(none)");
+	snprintf(rw_kept[i].label, sizeof(rw_kept[0].label), "%s", label ? label : "");
 	if (i == rw_kept_count)
 		rw_kept_count++;
 done:
@@ -226,7 +248,6 @@ done:
 static unsigned rw_thumb_size = 32;
 static const char rw_thumb_digits[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-static int rw_thumbs_left = -1;
 static unsigned rw_thumb_from;
 static bool rw_thumb_draws;
 static const char *rw_thumb_text;
@@ -238,7 +259,8 @@ rw_thumbs_wanted(unsigned commit)
 	if (rw_thumbs_left < 0) {
 		const char *count = getenv("ANNIBALE_THUMBS"), *from = getenv("ANNIBALE_THUMB_FROM");
 
-		rw_thumbs_left = count != NULL ? atoi(count) : 0;
+		rw_thumbs_total = count != NULL ? atoi(count) : 0;
+		rw_thumbs_left = getenv("ANNIBALE_THUMB_ARM") != NULL ? 0 : rw_thumbs_total;
 		rw_thumb_from = from != NULL ? (unsigned)atoi(from) : 1;
 		rw_thumb_draws = getenv("ANNIBALE_THUMB_DRAWS") != NULL;
 		rw_thumb_text = getenv("ANNIBALE_THUMB_MATCH");
@@ -298,7 +320,8 @@ rw_thumb_match(const void *render)
 	for (unsigned i = 0; i < rw_kept_count; i++)
 		if (rw_kept[i].render == render)
 			found = matched || strstr(rw_kept[i].vertex_name, rw_thumb_text) != NULL ||
-			    strstr(rw_kept[i].fragment_name, rw_thumb_text) != NULL;
+			    strstr(rw_kept[i].fragment_name, rw_thumb_text) != NULL ||
+			    strstr(rw_kept[i].label, rw_thumb_text) != NULL;
 	pthread_mutex_unlock(&rw_kept_lock);
 	return found;
 }
@@ -831,8 +854,21 @@ rw_dump_pipeline_air(MTLRenderPipelineDescriptor *descriptor)
 {
 	if (getenv("ANNIBALE_DUMP_AIR") == NULL)
 		return;
-	rw_dump_air([descriptor vertexFunction], nil);
-	rw_dump_air([descriptor fragmentFunction], nil);
+	/* a labelled pipeline's functions go under its label, which TEXT can then name; the label
+	 * becomes one word of letters, digits, '.', '-' and '_' (airdump.py's NAME, a file name) */
+	NSString *owner = nil;
+	if ([descriptor label] != nil) {
+		NSMutableString *word = [[descriptor label] mutableCopy];
+		NSCharacterSet *other = [[NSCharacterSet characterSetWithCharactersInString:
+		    @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_"] invertedSet];
+
+		for (NSRange r = [word rangeOfCharacterFromSet:other]; r.location != NSNotFound;
+		     r = [word rangeOfCharacterFromSet:other])
+			[word replaceCharactersInRange:r withString:@"_"];
+		owner = [word autorelease];
+	}
+	rw_dump_air([descriptor vertexFunction], owner);
+	rw_dump_air([descriptor fragmentFunction], owner);
 	id linked = [descriptor respondsToSelector:@selector(fragmentLinkedFunctions)]
 	    ? [descriptor fragmentLinkedFunctions] : nil;
 	for (id function in [linked privateFunctions])

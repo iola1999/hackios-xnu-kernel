@@ -1,5 +1,17 @@
 /* Texture ownership, IOSurface properties and Metal texture operations, and the textures a buffer
  * makes over its own memory. */
+
+/* A texture's descriptor in one line, for the refusals this file makes itself. The compiler
+ * library puts the same line in front of its own refusals (texture_shape_summary). */
+static const char *
+rw_shape_text(const struct rwa_texture_shape *s, char *out, size_t size)
+{
+	snprintf(out, size, "pixel format %u, type %u, %ux%ux%u, %u levels, arrayLength %u, "
+		 "sampleCount %u, usage %#x", s->pixel_format, s->type, s->width, s->height, s->depth,
+		 s->mip_levels, s->array_length, s->sample_count, s->usage);
+	return out;
+}
+
 /* `-replaceRegion:` receives `MTLRegion` by value and reads six NSUInteger fields out of it. The
  * region is printed as six machine words before anything reads a field, because whether those six
  * words hold `origin.{x,y,z}` then `size.{width,height,depth}` is the question: a caller compiled
@@ -60,6 +72,12 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 
 @implementation AnnibaleMetalTexture
 
++ (instancetype)allocWithZone:(NSZone *)zone
+{
+	__atomic_add_fetch(&rw_textures_alive, 1, __ATOMIC_RELAXED);
+	return [super allocWithZone:zone];
+}
+
 + (void)load
 {
 	/* MTLTexture is what an application sees. MTLTextureImplementation is what Metal
@@ -105,6 +123,7 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 
 - (void)dealloc
 {
+	__atomic_sub_fetch(&rw_textures_alive, 1, __ATOMIC_RELAXED);
 	if (_texture != NULL) {
 		mesa.texture_destroy(_texture);
 		_texture = NULL;
@@ -237,6 +256,11 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 		region_words_suspect(_texture, (const uint64_t *)&region, bytes, (size_t)stride);
 
 	(void)image;
+	/* An Apple GPU reads a PVRTC level here as its blocks in Morton order whatever bytesPerRow
+	 * says (Metal's debug layer requires 0: "bytesPerRow must be 0 for %s"), and a stride of 0 is
+	 * how rwa_texture_write is told that order; a non-zero one would mean rows of blocks. */
+	if (_shape.pixel_format >= 160 && _shape.pixel_format <= 167)
+		stride = 0;
 	/* Counted here because rwa_texture_write lives in the compiler library, which this round
 	 * does not touch; this method is its only caller. */
 	__atomic_add_fetch(&hb_texwrite, 1, __ATOMIC_RELAXED);
@@ -334,7 +358,11 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 	view = mesa.texture_view(_texture, (unsigned)format, first, num_levels, why,
 				 sizeof(why));
 	if (view == NULL) {
-		rw_print("texture view: %s\n", why);
+		char described[192];
+
+		rw_print("texture view as format %lu, type %lu, levels %u+%u of %s: %s\n",
+			 (unsigned long)format, (unsigned long)type, first, num_levels,
+			 rw_shape_text(&_shape, described, sizeof(described)), why);
 		return nil;
 	}
 	if (mesa.texture_set_view_slices != NULL) {
@@ -562,7 +590,7 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 - (id)newTextureWithDescriptor:(id)descriptor offset:(NSUInteger)offset
 		   bytesPerRow:(NSUInteger)bytesPerRow
 {
-	char why[512] = { 0 };
+	char why[768] = { 0 };   /* the library's refusal starts with the whole descriptor */
 	struct rwa_texture_shape shape;
 	struct rwa_texture *texture;
 
@@ -824,8 +852,10 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 		    ![d respondsToSelector:framebufferOnly] ||
 		    !((BOOL (*)(id, SEL))objc_msgSend)(d, framebufferOnly) ||
 		    mesa.texture_rotate == NULL || mesa.texture_create == NULL) {
-			rw_print("unsupported rotated IOSurface descriptor: rotation %lu format %u\n",
-			    (unsigned long)rotation, shape.pixel_format);
+			char described[192];
+
+			rw_print("unsupported rotated IOSurface descriptor: rotation %lu, %s\n",
+			    (unsigned long)rotation, rw_shape_text(&shape, described, sizeof(described)));
 			return nil;
 		}
 		return [self newRotatedTextureWithShape:&shape iosurface:s];
@@ -837,7 +867,10 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 		return rw_combined_rgb2p(self, d, s, p, &shape);
 	if (ann_surface_plane(s, p, (const struct ann_texture_shape *)&shape, &took,
 	    &allocation_base, why, sizeof(why)) != 0) {
-		rw_print("surface plane %lu: %s\n", (unsigned long)p, why);
+		char described[192];
+
+		rw_print("surface plane %lu for %s: %s\n", (unsigned long)p,
+			 rw_shape_text(&shape, described, sizeof(described)), why);
 		return nil;
 	}
 	if (took.rowBytes % 64 != 0 || took.offset % 64 != 0) {

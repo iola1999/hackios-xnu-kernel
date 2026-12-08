@@ -809,7 +809,8 @@ done:
 		if (window_commits == 64) {
 			rw_print("command buffers: %lu committed, %.2f works each, encode %llu us, "
 			         "%lu flushes of %llu us each; per work: draw %llu us of %lu, copy "
-			         "%llu us of %lu, dispatch %llu us of %lu (last 64)\n", commits,
+			         "%llu us of %lu, dispatch %llu us of %lu (last 64); %lld buffers and "
+			         "%lld textures alive\n", commits,
 			         (double)window_works / (double)window_commits,
 			         window_encode / window_commits, window_flushes,
 			         window_flushes ? window_flush / window_flushes : 0,
@@ -821,7 +822,9 @@ done:
 			         rw_work_stats[RW_WORK_COPY].count,
 			         rw_work_stats[RW_WORK_DISPATCH].count ? rw_work_stats[RW_WORK_DISPATCH].us /
 			             rw_work_stats[RW_WORK_DISPATCH].count : 0,
-			         rw_work_stats[RW_WORK_DISPATCH].count);
+			         rw_work_stats[RW_WORK_DISPATCH].count,
+			         (long long)__atomic_load_n(&rw_buffers_alive, __ATOMIC_RELAXED),
+			         (long long)__atomic_load_n(&rw_textures_alive, __ATOMIC_RELAXED));
 			memset(rw_work_stats, 0, sizeof(rw_work_stats));
 			/* The pipeline table is asked for far less often than the line above it: a
 			 * window is about a tenth of a second here, and every window's table would

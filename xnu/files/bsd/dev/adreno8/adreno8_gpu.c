@@ -615,8 +615,8 @@ adreno8_gpu_hang_dump(void)
 			printf("adreno8: hang pipe %u %s base %#llx rem %u init %u\n", pipe, levels[i].name, base, rem, init);
 			if (base == 0 || rem > init)
 				continue;
-			if (i <= 1 && base < (1ull << 32))
-				adreno8_bo_describe_owner(levels[i].name, (uint32_t)base);
+			if (i <= 1)
+				adreno8_bo_describe_owner(levels[i].name, base);
 			uint32_t done = init - rem, before = done < 48 ? done : 48, after = rem < 16 ? rem : 16;
 			uint64_t at = base + 4ull * done;
 

@@ -176,7 +176,7 @@ bool adreno8_translation_walk(struct adreno8_gpu_space *sp, uint32_t va, vm_offs
 }
 const uint8_t *annibale_image_file(const char *d, const char *n, uint64_t *s, int *k) { (void)d;(void)n;(void)s;(void)k; return NULL; }
 void adreno8_bo_dump_tree(uint64_t b, uint32_t i) { (void)b;(void)i; }
-void adreno8_bo_describe_owner(const char *n, uint32_t a) { (void)n;(void)a; }
+void adreno8_bo_describe_owner(const char *n, uint64_t a) { (void)n;(void)a; }
 void adreno8_bo_dump_words(const char *w, uint64_t a, uint32_t c) { (void)w;(void)a;(void)c; }
 static uint64_t mach_absolute_time(void) { return 1000000ULL; }
 static void absolutetime_to_nanoseconds(uint64_t d, uint64_t *o) { *o = d; }

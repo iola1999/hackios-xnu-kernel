@@ -475,6 +475,10 @@ static void ensure_function_encoder(void);
 /* Buffer teardown instrumentation, gated on ANNIBALE_METAL_LOG_VERBOSE=1. When enabled, records
  * the first 32 buffers of a process and then every 256th. */
 static uint64_t rw_dealloc_count;
+/* Buffers and textures alive in this process, for the periodic "command buffers" line: an
+ * application that keeps making them without letting go shows here before its GPU handles (8192
+ * a client in the kernel) run out. */
+static int64_t rw_buffers_alive, rw_textures_alive;
 static bool
 rw_dealloc_print(void)
 {

@@ -100,6 +100,7 @@ struct FakeCall { uint64_t pendingDeadline; };
 static void IOLockLock(IOLock *l) { (void)l; }
 static void IOLockUnlock(IOLock *l) { (void)l; }
 static uint64_t mach_absolute_time(void) { return 12345678ULL; }
+static inline int cpu_number(void) { return 0; }
 static uint64_t micros(uint64_t t) { return t; }
 static void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline)
 {

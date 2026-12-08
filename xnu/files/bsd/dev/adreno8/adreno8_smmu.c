@@ -255,22 +255,21 @@ struct adreno8_gpu_space adreno8_secure_space = { "secure", SECURE_CONTEXT };
 
 bool adreno8_space_sync(struct adreno8_gpu_space *space);
 
-/* A level-2 table is remembered by its index (leaf_slot) and checked again before it is trusted. */
+/*
+ * adreno8_space_add_table enters every level-2 table in leaf_slot as it makes it, so a slot that
+ * does not name a matching table means there is none: a leaf without one costs no walk of tables[].
+ */
 static struct adreno8_space_table *
 adreno8_space_table(struct adreno8_gpu_space *space, unsigned level, uint32_t index)
 {
-	uint16_t *slot = level == 2 && index < sizeof(space->leaf_slot) / sizeof(space->leaf_slot[0]) ?
-	    &space->leaf_slot[index] : NULL;
+	if (level == 2 && index < sizeof(space->leaf_slot) / sizeof(space->leaf_slot[0])) {
+		unsigned slot = space->leaf_slot[index];
 
-	if (slot != NULL && *slot != 0 && *slot <= space->table_count &&
-	    space->tables[*slot - 1].level == 2 && space->tables[*slot - 1].index == index) {
-		return &space->tables[*slot - 1];
+		return slot != 0 && slot <= space->table_count && space->tables[slot - 1].level == 2 &&
+		    space->tables[slot - 1].index == index ? &space->tables[slot - 1] : NULL;
 	}
 	for (unsigned i = 0; i < space->table_count; i++) {
 		if (space->tables[i].level == level && space->tables[i].index == index) {
-			if (slot != NULL) {
-				*slot = (uint16_t)(i + 1);
-			}
 			return &space->tables[i];
 		}
 	}
@@ -322,6 +321,9 @@ adreno8_space_add_table(struct adreno8_gpu_space *space, unsigned level, uint32_
 		}
 	}
 	space->table_count++;
+	if (level == 2 && index < sizeof(space->leaf_slot) / sizeof(space->leaf_slot[0])) {
+		space->leaf_slot[index] = (uint16_t)space->table_count;
+	}
 	return t->table;
 }
 
@@ -332,19 +334,21 @@ adreno8_space_new_table(struct adreno8_gpu_space *space, unsigned level, uint32_
 }
 
 uint64_t *
-adreno8_space_entry(struct adreno8_gpu_space *space, uint32_t address)
+adreno8_space_entry(struct adreno8_gpu_space *space, uint64_t address)
 {
-	struct adreno8_space_table *leaf = adreno8_space_table(space, 2, address >> 21);
+	struct adreno8_space_table *leaf = address < SMMU_VA_LIMIT ?
+	    adreno8_space_table(space, 2, (uint32_t)(address >> 21)) : NULL;
 	return leaf == NULL ? NULL : &((uint64_t *)leaf->table)[address >> 12 & 0x1ff];
 }
 
 bool
-adreno8_space_prepare_page(struct adreno8_gpu_space *space, uint32_t address)
+adreno8_space_prepare_page(struct adreno8_gpu_space *space, uint64_t address)
 {
-	return (adreno8_space_table(space, 1, address >> 30) != NULL ||
-	    adreno8_space_add_table(space, 1, address >> 30) != 0) &&
-	    (adreno8_space_table(space, 2, address >> 21) != NULL ||
-	    adreno8_space_add_table(space, 2, address >> 21) != 0);
+	uint32_t i0 = (uint32_t)(address >> 30), i01 = (uint32_t)(address >> 21);
+
+	return address < SMMU_VA_LIMIT &&
+	    (adreno8_space_table(space, 1, i0) != NULL || adreno8_space_add_table(space, 1, i0) != 0) &&
+	    (adreno8_space_table(space, 2, i01) != NULL || adreno8_space_add_table(space, 2, i01) != 0);
 }
 
 /* What publishing has cost since the last line about it, written every 5 s while it goes on. */
@@ -413,11 +417,11 @@ adreno8_space_publish_range(struct adreno8_gpu_space *space, uint64_t address, u
 {
 	uint64_t began = mach_absolute_time(), end = address + size;
 
-	if (!space->is_on || ((address | size) & SMMU_GRANULE_MASK) != 0 || end > (1ULL << 32) || end < address) {
+	if (!space->is_on || ((address | size) & SMMU_GRANULE_MASK) != 0 || end > SMMU_VA_LIMIT || end < address) {
 		return false;
 	}
 	for (uint64_t at = address, stop; at < end; at = stop) {
-		uint64_t *entry = adreno8_space_entry(space, (uint32_t)at);
+		uint64_t *entry = adreno8_space_entry(space, at);
 
 		stop = (at | ((1ULL << 21) - 1)) + 1;   /* the end of this leaf's 2 MB */
 		stop = stop < end ? stop : end;
@@ -461,30 +465,29 @@ adreno8_space_next_free(struct adreno8_gpu_space *space, uint64_t va, uint64_t e
 }
 
 bool
-adreno8_space_find_range(struct adreno8_gpu_space *space, uint32_t start, uint32_t end,
-    uint32_t size, uint32_t alignment, uint32_t *address)
+adreno8_space_find_range(struct adreno8_gpu_space *space, uint64_t start, uint64_t end,
+    uint64_t size, uint64_t alignment, uint64_t *address)
 {
 	uint64_t candidate;
 
-	if (address == NULL || size == 0 || (size & SMMU_GRANULE_MASK) ||
-	    alignment < SMMU_GRANULE || (alignment & (alignment - 1)) || start >= end) {
+	if (address == NULL || size == 0 || (size & SMMU_GRANULE_MASK) || end > SMMU_VA_LIMIT || start >= end ||
+	    size > end - start || alignment < SMMU_GRANULE || (alignment & (alignment - 1))) {
 		return false;
 	}
-	candidate = ((uint64_t)start + alignment - 1) & ~(uint64_t)(alignment - 1);
+	candidate = (start + alignment - 1) & ~(alignment - 1);
 	while (candidate + size <= end) {
-		uint32_t at = 0;
+		uint64_t at = 0;
 		while (at < size) {
 			uint64_t va = candidate + at;
 			uint64_t leaf_end = (va | ((1ULL << 21) - 1)) + 1;
-			uint32_t step = (uint32_t)((leaf_end - va < (uint64_t)(size - at)) ?
-			    (leaf_end - va) : (uint64_t)(size - at));
+			uint64_t step = leaf_end - va < size - at ? leaf_end - va : size - at;
 			struct adreno8_space_table *leaf = adreno8_space_table(space, 2, (uint32_t)(va >> 21));
 			if (leaf == NULL) {
 				at += step;
 				continue;
 			}
 			const uint64_t *pte = (const uint64_t *)leaf->table;
-			uint32_t sub;
+			uint64_t sub;
 			for (sub = 0; sub < step; sub += SMMU_GRANULE) {
 				if (pte[((va + sub) >> 12) & 0x1ff] != 0) {
 					break;
@@ -496,11 +499,11 @@ adreno8_space_find_range(struct adreno8_gpu_space *space, uint32_t start, uint32
 			}
 		}
 		if (at == size) {
-			*address = (uint32_t)candidate;
+			*address = candidate;
 			return true;
 		}
 		candidate = (adreno8_space_next_free(space, candidate + at + SMMU_GRANULE, end) + alignment - 1) &
-		    ~(uint64_t)(alignment - 1);
+		    ~(alignment - 1);
 	}
 	return false;
 }
@@ -527,8 +530,7 @@ adreno8_space_map_region(struct adreno8_gpu_space *space, uint32_t address,
 		}
 	}
 	for (uint64_t at = 0; at < size; at += SMMU_GRANULE) {
-		uint32_t va = address + at;
-		if (!adreno8_space_prepare_page(space, va)) {
+		if (!adreno8_space_prepare_page(space, address + at)) {
 			return false;
 		}
 	}
@@ -643,7 +645,7 @@ adreno8_space_verify(struct adreno8_gpu_space *space, bool atos)
 		}
 		for (unsigned entry = 0; entry < 512; entry++) {
 			uint64_t pte = ((uint64_t *)t->table)[entry];
-			uint32_t address = (t->index << 21) | (entry << 12);
+			uint64_t address = (uint64_t)t->index << 21 | entry << 12;
 			uint64_t par;
 
 			if (pte == 0) {
@@ -665,13 +667,13 @@ adreno8_space_verify(struct adreno8_gpu_space *space, bool atos)
 			adreno8_smmu_write64(adreno8_smmu.base + cb + SMMU_CB_ATS1PR, address);
 			adreno8_settle();
 			if (!adreno8_wait_for(&adreno8_smmu, cb + SMMU_CB_ATSR, 1, 0, 1)) {
-				printf("adreno8: %u: ATOS timed out for IOVA %#x\n", adreno8_step, address);
+				printf("adreno8: %u: ATOS timed out for IOVA %#llx\n", adreno8_step, address);
 				return false;
 			}
 			par = adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_PAR);
 			par |= (uint64_t)adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_PAR + 4) << 32;
 			if ((par & 1) != 0 || (par & PTE_ADDRESS) != (pte & PTE_ADDRESS)) {
-				printf("adreno8: %u: ATOS IOVA %#x: PAR %#llx, expected PA %#llx\n", adreno8_step,
+				printf("adreno8: %u: ATOS IOVA %#llx: PAR %#llx, expected PA %#llx\n", adreno8_step,
 				    address, par, pte & PTE_ADDRESS);
 				return false;
 			}
@@ -890,7 +892,7 @@ adreno8_space_registers(struct adreno8_gpu_space *space)
 	uint32_t cb = (adreno8_smmu_pages + space->context) * adreno8_smmu_page;
 	bool ok;
 
-	/* TBI0/1 can read as one on MMU-500; all IOVAs here are untagged 32-bit values. */
+	/* TBI0/1 can read as one on MMU-500; all IOVAs here are untagged and below SMMU_VA_LIMIT. */
 	ok = adreno8_get(&adreno8_smmu, "cb sctlr", cb + SMMU_CB_SCTLR) == adreno8_smmu_sctlr(space->context);
 	ok &= adreno8_get(&adreno8_smmu, "cb a2r", adreno8_smmu_page + SMMU_CBA2R(space->context)) == 1;
 	ok &= adreno8_get(&adreno8_smmu, "cb bar", adreno8_smmu_page + SMMU_CBAR(space->context)) == STAGE_1;
@@ -1138,11 +1140,11 @@ adreno8_space_faulted(struct adreno8_gpu_space *space)
 		    adreno8_rd(adreno8_smmu.base + SMMU_SGFSR));
 		return true;
 	}
-	uint32_t address = adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FAR_LO);
-	struct adreno8_space_table *leaf = adreno8_space_table(space, 2, address >> 21);
+	uint64_t address = adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FAR_LO) |
+	    (uint64_t)adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FAR_HI) << 32;
+	const uint64_t *pte = adreno8_space_entry(space, address);
 	printf("adreno8: %u: fault context SCTLR %#x, leaf PTE %#llx, global FSR %#x\n", adreno8_step,
-	    adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_SCTLR),
-	    leaf != NULL ? ((uint64_t *)leaf->table)[address >> 12 & 0x1ff] : 0,
+	    adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_SCTLR), pte != NULL ? *pte : 0,
 	    adreno8_rd(adreno8_smmu.base + SMMU_SGFSR));
 	if (space == &adreno8_gpu_space)
 		adreno8_bo_describe_fault(address);

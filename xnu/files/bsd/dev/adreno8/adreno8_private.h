@@ -83,10 +83,10 @@ struct adreno8_space_table {
 struct adreno8_gpu_space {
 	const char *name;
 	uint32_t context;
-	/* 4 GiB at 4 KiB granule needs at most 1 L0 + 4 L1 + 2048 L2 = 2053 tables. */
-	struct adreno8_space_table tables[2064];
+	/* Up to ADRENO8_GPU_BO_END (16 GiB) at 4 KiB granule: at most 1 L0 + 16 L1 + 8192 L2 = 8209 tables. */
+	struct adreno8_space_table tables[8224];
 	unsigned table_count;
-	uint16_t leaf_slot[2048];                 /* each 2 MB's level-2 table, as its index in tables[] + 1; 0: not looked up yet */
+	uint16_t leaf_slot[8192];                 /* each 2 MB's level-2 table, as its index in tables[] + 1; 0: none */
 	unsigned secure_tables;           /* pages already assigned to {HLOS read/write, CP_PIXEL read} */
 	bool is_on;
 };
@@ -196,6 +196,7 @@ struct adreno8_gpu_space {
 #define SMMU_GRANULE            4096u
 #define SMMU_GRANULE_MASK       (SMMU_GRANULE - 1)
 #define SMMU_PHYS_LIMIT         (1ULL << 36) /* TCR2.PASIZE = 1; IDR2 on SM8750 reports 36 bits. */
+#define SMMU_VA_LIMIT           (1ULL << 39) /* TCR_39_BITS: the TTBR0 walk translates addresses below this */
 #define SMMU_SCR0               0x000
 #define SMMU_IDR0               0x020           /* [7:0] stream match registers */
 #define SMMU_IDR1               0x024           /* bit 31: 64K pages, [30:28] log2(pages)-1, [7:0] translation contexts */

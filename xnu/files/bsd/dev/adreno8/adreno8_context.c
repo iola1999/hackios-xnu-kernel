@@ -77,7 +77,8 @@ static bool context_tested, context_failed;
 
 #define SUBMIT_HISTORY 16u
 struct submit_record {
-	uint32_t context_id, timestamp, count, ib0_addr, ib0_words, ib_last_addr;
+	uint32_t context_id, timestamp, count, ib0_words;
+	uint64_t ib0_addr, ib_last_addr;
 	int pid;
 };
 static struct submit_record submit_history[SUBMIT_HISTORY];
@@ -594,7 +595,7 @@ adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint
 	}
 	for (uint32_t i = 0; i < count; i++) {
 		if (!addresses[i] || (addresses[i] & 3) || !words[i] || words[i] > 0xfffff ||
-		    addresses[i] >= (1ULL << 32) || addresses[i] + (uint64_t)words[i] * 4 > (1ULL << 32)) {
+		    addresses[i] >= ADRENO8_GPU_BO_END || addresses[i] + (uint64_t)words[i] * 4 > ADRENO8_GPU_BO_END) {
 			context_slot_fail(slot, "IB range");
 			return 0;
 		}
@@ -634,9 +635,9 @@ adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint
 		.context_id = s->id,
 		.timestamp = timestamp,
 		.count = count,
-		.ib0_addr = (uint32_t)addresses[0],
+		.ib0_addr = addresses[0],
 		.ib0_words = words[0],
-		.ib_last_addr = (uint32_t)addresses[count - 1],
+		.ib_last_addr = addresses[count - 1],
 		.pid = proc_selfpid(),
 	};
 	adreno8_wr(adreno8_gmu.base + GMU_HOST2GMU_SET, s->doorbell_bit);
@@ -710,7 +711,7 @@ adreno8_context_describe_inflight(void)
 
 		if (r->timestamp == 0)
 			continue;
-		printf("adreno8: submit ctx %u ts %u pid %d count %u ib0 %#x+%#x ib_last %#x\n",
+		printf("adreno8: submit ctx %u ts %u pid %d count %u ib0 %#llx+%#x ib_last %#llx\n",
 		    r->context_id, r->timestamp, r->pid, r->count, r->ib0_addr, r->ib0_words, r->ib_last_addr);
 	}
 }

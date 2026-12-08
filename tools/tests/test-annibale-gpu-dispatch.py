@@ -330,9 +330,9 @@ static void a830_boundaries() {
         if(mode==1) request.nr_cmds=83;
         if(mode==2) commands[0].size=0;
         if(mode==3) commands[0].size=0x400000;
-        if(mode==4) b->address=1ull<<32;
-        if(mode==5) { b->address=0xfffffffc; commands[0].size=8; }
-        if(mode==6) { b->address=0xfffffffc; valid=true; }
+        if(mode==4) b->address=GPU_ADDRESS_END;
+        if(mode==5) { b->address=GPU_ADDRESS_END-4; commands[0].size=8; }
+        if(mode==6) { b->address=GPU_ADDRESS_END-4; valid=true; }
         if(mode==7) { commands[0].size=0x3ffffc; valid=true; }
         if(mode==8) commands[0].size=3;
         if(mode==9) { b->address=UINT64_MAX-3; commands[0].submit_offset=4; }
@@ -478,7 +478,7 @@ def main():
         variants=[("ib_count","GPU_A830_SUBMIT_CMDS    82","GPU_A830_SUBMIT_CMDS    128"),
                   ("ib_zero","cmds[i].size == 0 || ",""),
                   ("ib_words","cmds[i].size / 4 > 0xfffff || ",""),
-                  ("ib_32bit","b->address >= (1ull << 32) ||\n\t\t    address >= (1ull << 32) || cmds[i].size > (1ull << 32) - address","false"),
+                  ("ib_window","b->address >= GPU_ADDRESS_END ||\n\t\t    address >= GPU_ADDRESS_END || cmds[i].size > GPU_ADDRESS_END - address","false"),
                   ("submit_sync","if (a830 && ((request->flags", "if (false && ((request->flags")]
         for label,old,new in variants:
             assert old in source

@@ -99,7 +99,7 @@ static void absolutetime_to_nanoseconds(uint64_t time, uint64_t *ns) { *ns = tim
 #define NSEC_PER_MSEC 1000000ull
 static bool adreno8_quiet;
 /* adreno8_bo.c names faulting BOs; tests that compile it remove this no-op. */
-void adreno8_bo_describe_fault(uint32_t fault) {}
+void adreno8_bo_describe_fault(uint64_t fault) {}
 static void adreno8_space_off(struct adreno8_gpu_space *, uint32_t);
 static bool adreno8_space_faulted(struct adreno8_gpu_space *);
 static uint32_t regs[0x40000 / 4];
@@ -113,12 +113,14 @@ static uint32_t reject_offset = ~0u, reject_value;
 static uint32_t sctlr_raz_mask, sctlr_enable_bits, tcr2_read_xor, s2cr_trans_raz_mask;
 static int alloc_fail_after = -1;
 struct allocation { uintptr_t va; size_t size; uint64_t pa; };
-static struct allocation allocations[2048];
+/* A page table for every 2 MB of the external BO window, as adreno8_private.h's tables[] holds. */
+static struct allocation allocations[16384];
 static unsigned allocation_count;
 static uint64_t next_pa = 0x80000000;
 static int kmem_alloc(int map, vm_offset_t *out, size_t size, int flags, int tag) {
     if (alloc_fail_after == 0) return 1;
     if (alloc_fail_after > 0) alloc_fail_after--;
+    assert(allocation_count < sizeof(allocations) / sizeof(allocations[0]));
     void *p = aligned_alloc(PAGE_SIZE, size);
     assert(p);
     memset(p, 0, size);
@@ -178,7 +180,7 @@ static uint64_t *physical_table(uint64_t pa) {
     assert(false);
     return NULL;
 }
-static uint64_t walk(uint64_t root, uint32_t va) {
+static uint64_t walk(uint64_t root, uint64_t va) {
     uint64_t entry = physical_table(root)[va >> 30];
     if ((entry & 3) != 3) return 1;
     entry = physical_table(entry & PTE_ADDRESS)[va >> 21 & 511];
@@ -240,7 +242,7 @@ static void mock_atos(vm_offset_t address, uint64_t value) {
     assert(regs[0x22804 / 4] == 0);
     uint64_t root = regs[(0x22000 + SMMU_CB_TTBR0) / 4];
     root |= (uint64_t)regs[(0x22000 + SMMU_CB_TTBR0 + 4) / 4] << 32;
-    uint64_t par = atos_ok ? walk(root & PTE_ADDRESS, (uint32_t)value) : 1;
+    uint64_t par = atos_ok ? walk(root & PTE_ADDRESS, value) : 1;
     regs[(0x22000 + 0x50) / 4] = par;
     regs[(0x22000 + 0x54) / 4] = par >> 32;
     ats_requests++;
@@ -556,7 +558,7 @@ int main(void) {
     assert((*adreno8_space_entry(&space, 0x1ff000) & ~PTE_ADDRESS) == 0xec3);
     assert(walk(space.tables[0].phys, 0x200000) == kvtophys(payload + 4096));
     assert(walk(space.tables[0].phys, 0x1ff000 + PAGE_SIZE) == kvtophys(payload + PAGE_SIZE));
-    uint32_t found;
+    uint64_t found;
     assert(adreno8_space_find_range(&space, 0x1ff000, 0x400000, 4096, 0x10000, &found));
     assert(found >= 0x1ff000 + 2 * PAGE_SIZE && (found & 0xffff) == 0);
     unsigned tables_before = space.table_count;

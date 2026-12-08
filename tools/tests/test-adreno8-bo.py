@@ -3,7 +3,7 @@
 
 Each mode runs in its own process: the guard page after each BO, the search that starts after the
 last reservation and wraps around, refusals that refuse one buffer, the failures that close every
-BO operation, and the ownership checks. Each mutation of adreno8_bo.c below has to fail a mode.
+BO operation, the ownership checks, and the high window above 4 GiB with its page tables. Each mutation of adreno8_bo.c below has to fail a mode.
 Dropped: the unmap that waited for EOP and GPU idle, since AnnibaleGPUMemory.inc's freeBuffer() now
 unmaps only after the last submission retired (tools/test-annibale-gpu-lifetime.py checks that).
 Dropped: the refill of a released hole from the lowest free page, replaced by the next-fit cursor.
@@ -52,7 +52,8 @@ CASES = r'''
 enum { NORMAL, BAD_SIZE_0, BAD_SIZE_1, BAD_SIZE_4095, BAD_SIZE_MAX, BAD_SIZE_4G, TABLE_FAIL,
        TWO_LEAVES, PA_ZERO, PA_UNALIGNED, PA_LIMIT, PA_MAX, UNMAP_FOREIGN, RELEASE_FOREIGN, DOUBLE_MAP,
        COMMIT_SYNC, RELEASE_MAPPED, HEALTH, UNMAP_SYNC, CORRUPT_PTE, GMU_TAG, SECURE_TAG,
-       REVERSE_MAP, CHECK_WINDOW, GUARD_ALLOC, GUARD_CHANGED, COHERENT, CURSOR, FIRST_FIT, CENSUS, FRAGMENTED_40M, MODES };
+       REVERSE_MAP, CHECK_WINDOW, GUARD_ALLOC, GUARD_CHANGED, COHERENT, CURSOR, FIRST_FIT, CENSUS, FRAGMENTED_40M,
+       HIGH_WINDOW, MODES };
 static uint32_t fit_seed = 12345;
 static uint32_t fit_next(void) { fit_seed = fit_seed * 1103515245u + 12345u; return fit_seed >> 8; }
 static vm_offset_t startup_memory;
@@ -70,9 +71,11 @@ static void fresh(void) {
     closed = idle_calls = 0;
     assert(kmem_alloc(kernel_map, &startup_memory, PAGE_SIZE, 0, 0) == KERN_SUCCESS);
     assert(adreno8_space_new_table(&adreno8_gpu_space, 0, 0));
+    /* The kernel's own GPU memory stays in the 32-bit range; no BO may be placed there. */
     assert(adreno8_space_map_region(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START,
         startup_memory, PAGE_SIZE, ADRENO8_MEM_READ | ADRENO8_MEM_EXEC));
     startup_pte = *adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START);
+    assert(adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_BO_START) == NULL);
     assert(adreno8_space_on(&adreno8_gpu_space, 0, 0));
 }
 /* What every guard entry holds: the zeroed guard page, read-only and not executable, tagged external. */
@@ -81,13 +84,13 @@ static uint64_t guard_pte(void) {
     assert((pte & (1ULL << 7)) && (pte & SMMU_PTE_XN) == SMMU_PTE_XN);
     return pte;
 }
-/* Bytes cleaned since event `from`, each event less than a table; whether one held `value` at `entry`. */
+/* Bytes cleaned since event `from`, one leaf's entries at most each; whether one held `value` at `entry`. */
 static uint64_t cleaned_since(unsigned from, const uint64_t *entry, uint64_t value, bool *seen) {
     uint64_t bytes = 0;
     vm_offset_t at = (vm_offset_t)entry;
     *seen = false;
     for (unsigned i = from; i < clean_count; i++) {
-        assert(cleaned[i].size < 4096);
+        assert(cleaned[i].size <= 512 * sizeof(uint64_t));
         bytes += cleaned[i].size;
         if (cleaned[i].start <= at && at + 8 <= cleaned[i].start + cleaned[i].snap_len &&
             !memcmp(cleaned[i].snap + (at - cleaned[i].start), &value, 8)) *seen = true;
@@ -115,7 +118,7 @@ int main(int argc, char **argv) {
     adreno8_gpu_coherent = mode == COHERENT;
     fresh();
     unsigned old_writes = writes, old_allocations = allocation_count;
-    assert(!adreno8_bo_ready() && !adreno8_bo_map(ADRENO8_GPU_IOVA_START, 0x50000000, false));
+    assert(!adreno8_bo_ready() && !adreno8_bo_map(ADRENO8_GPU_BO_START, 0x50000000, false));
     context_verified = false;
     assert(!adreno8_bo_enable() && !closed && !idle_calls);
     assert(writes == old_writes && allocation_count == old_allocations);
@@ -125,7 +128,7 @@ int main(int argc, char **argv) {
         alloc_fail_after = 0;
         assert(!adreno8_bo_enable() && closed && !bo_guard);
         alloc_fail_after = -1;
-        stays_closed(ADRENO8_GPU_IOVA_START + PAGE_SIZE, 4096); release_all(); return 0;
+        stays_closed(ADRENO8_GPU_BO_START, 4096); release_all(); return 0;
     }
     unsigned old_clean = clean_count;
     assert(adreno8_bo_enable() && adreno8_bo_ready() && idle_calls == 1);
@@ -142,47 +145,50 @@ int main(int argc, char **argv) {
         assert(adreno8_bo_ready() && !closed);
         bo_clock_step = 1ull << 40;
         assert(!adreno8_bo_ready() && closed);
-        stays_closed(ADRENO8_GPU_IOVA_START, 4096); release_all(); return 0;
+        stays_closed(ADRENO8_GPU_BO_START, 4096); release_all(); return 0;
     }
     if (mode >= BAD_SIZE_0 && mode <= BAD_SIZE_4G) {
-        const uint64_t bad_sizes[] = {0, 1, 4095, UINT64_MAX, (1ULL << 32)};
+        /* the last size is the whole window, whose span is one page past its end */
+        const uint64_t bad_sizes[] = {0, 1, 4095, UINT64_MAX, ADRENO8_GPU_BO_END - ADRENO8_GPU_BO_START};
         unsigned allocations = allocation_count;
         assert(!bo_reserve(bad_sizes[mode - BAD_SIZE_0]));
         assert(allocation_count == allocations && adreno8_bo_ready() && !closed);
         assert(*adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START) == startup_pte);
-        assert(*adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START + PAGE_SIZE) == 0);
+        assert(adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_BO_START) == NULL);
         /* only this request is refused: the next one gets the first room */
-        assert(bo_reserve(4096) == ADRENO8_GPU_IOVA_START + PAGE_SIZE);
+        assert(bo_reserve(4096) == ADRENO8_GPU_BO_START);
         release_all(); return 0;
     }
     if (mode == TABLE_FAIL) {
-        /* 5 MB from the first free page needs two new leaf tables; the second cannot be had */
+        /* 5 MB at the start of the window needs the window's level-1 table and three leaves;
+         * the first leaf cannot be had */
         unsigned tables = adreno8_gpu_space.table_count;
         alloc_fail_after = 1;
         assert(!bo_reserve(5u << 20) && last_refusal == ADRENO8_BO_REFUSE_NO_TABLE && adreno8_bo_ready() && !closed);
         /* the table made before the failure stays, and no leaf of this buffer was marked */
         assert(adreno8_gpu_space.table_count == tables + 1);
-        assert(*adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START + PAGE_SIZE) == 0);
+        assert(adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_BO_START) == NULL);
         alloc_fail_after = -1;
-        assert(bo_reserve(5u << 20) == ADRENO8_GPU_IOVA_START + PAGE_SIZE);
-        assert(adreno8_gpu_space.table_count == tables + 2 && adreno8_bo_ready() && !closed);
+        assert(bo_reserve(5u << 20) == ADRENO8_GPU_BO_START);
+        assert(adreno8_gpu_space.table_count == tables + 4 && adreno8_bo_ready() && !closed);
         release_all(); return 0;
     }
     if (mode == CURSOR) {
         uint64_t a = bo_reserve(4096), b = bo_reserve(4096);
-        assert(a == ADRENO8_GPU_IOVA_START + PAGE_SIZE && b == a + 8192);
+        assert(a == ADRENO8_GPU_BO_START && b == a + 8192);
         assert(adreno8_bo_release(a, 4096));
         /* the search starts after the last reservation, not in the room just given back */
         uint64_t c = bo_reserve(4096);
         assert(c == b + 8192);
         /* one that ends past BO_WINDOW sends the next search back to the start, where it finds that room */
         assert(bo_reserve(BO_WINDOW) == c + 8192);
+        assert(bo_free_from == ADRENO8_GPU_BO_START);
         assert(bo_reserve(4096) == a && adreno8_bo_ready() && !closed);
         release_all(); return 0;
     }
     if (mode == CENSUS) {
         /* a refusal's line: the live buffers, how much of the range is free, in how many runs, the longest */
-        const uint64_t mb = 1u << 20, range = ADRENO8_GPU_IOVA_END - ADRENO8_GPU_IOVA_START;
+        const uint64_t mb = 1u << 20, range = ADRENO8_GPU_BO_END - ADRENO8_GPU_BO_START;
         uint64_t a = bo_reserve(mb), b = bo_reserve(mb), c = bo_reserve(mb);
         assert(a && b == a + mb + 4096 && c == b + mb + 4096 && bo_held_count == 3 && bo_held_bytes == 3 * (mb + 4096));
         assert(adreno8_bo_release(b, mb) && bo_held_count == 2 && bo_held_bytes == 2 * (mb + 4096));
@@ -202,8 +208,8 @@ int main(int argc, char **argv) {
         assert(sscanf(line, "adreno8: no GPU addresses for a buffer of %llu KB: %u buffers hold %llu MB, %llu MB free "
             "in %u runs, the longest %llu KB; %u more", &kb, &buffers, &held, &free_mb, &runs, &longest, &unsaid) == 7);
         assert(kb == range >> 10 && buffers == 2 && held == (2 * (mb + 4096)) >> 20 && runs == 2 && unsaid == 0);
-        assert(free_mb == (range - PAGE_SIZE - 2 * (mb + 4096)) >> 20);
-        assert(longest == (ADRENO8_GPU_IOVA_END - (c + mb + 4096)) >> 10);
+        assert(free_mb == (range - 2 * (mb + 4096)) >> 20);
+        assert(longest == (ADRENO8_GPU_BO_END - (c + mb + 4096)) >> 10);
         assert(fgets(line, sizeof(line), said));
         const char *summary = strstr(line, "after reclaim NO_RANGE span ");
         unsigned fence;
@@ -214,28 +220,85 @@ int main(int argc, char **argv) {
         release_all(); return 0;
     }
     if (mode == FRAGMENTED_40M) {
+        /* 32 MB chunks over the first 4 GB of the window with every other one given back: no run
+         * inside that region holds 40 MB and its guard page, and a 40 MB request lands past it
+         * instead of being refused. Releasing one live separator merges two holes into room. */
         const uint64_t chunk = 32ull << 20, request = 40ull << 20;
-        const uint64_t start = ADRENO8_GPU_IOVA_START + PAGE_SIZE;
-        uint64_t holes[128];
+        const uint64_t start = ADRENO8_GPU_BO_START, fragmented = start + (4ull << 30);
+        uint64_t holes[128], got = 0;
         unsigned count = 0;
-        for (uint64_t at = start; at + chunk <= ADRENO8_GPU_IOVA_END; at += chunk) {
+        for (uint64_t at = start; at + chunk <= fragmented && count < 128; at += chunk) {
             uint64_t addr = bo_reserve(chunk - SMMU_GRANULE);
-            assert(addr == at && count < 128);
+            assert(addr == at);
             holes[count++] = addr;
+            clean_count = 0;                /* the fixture keeps every cache clean of the run */
         }
         assert(count > BO_WINDOW / chunk);
-        assert(holes[BO_WINDOW / chunk] >= ADRENO8_GPU_IOVA_START + BO_WINDOW);
+        assert(holes[BO_WINDOW / chunk] >= ADRENO8_GPU_BO_START + BO_WINDOW);
         /* Keep both boundary separators so the tail cannot extend the last hole. */
         for (unsigned i = 1; i + 1 < count; i += 2)
             assert(adreno8_bo_release(holes[i], chunk - SMMU_GRANULE));
         uint64_t held = bo_held_bytes;
+        assert(fragmented - start - held >= request + SMMU_GRANULE);
+        assert(!adreno8_space_find_range(&adreno8_gpu_space, start, fragmented, request + SMMU_GRANULE,
+            SMMU_GRANULE, &got));
+        /* The 32-bit range ended here and answered ADRENO8_BO_REFUSE_NO_RANGE; the window goes on. */
+        uint64_t past = bo_reserve(request);
+        assert(past == fragmented && held + request + SMMU_GRANULE == bo_held_bytes);
+        assert(adreno8_bo_release(past, request) && held == bo_held_bytes);
         unsigned tables = adreno8_gpu_space.table_count;
-        assert(ADRENO8_GPU_IOVA_END - start - held >= request + SMMU_GRANULE);
-        assert(!bo_reserve(request) && last_refusal == ADRENO8_BO_REFUSE_NO_RANGE);
-        assert(held == bo_held_bytes && tables == adreno8_gpu_space.table_count && !closed);
-        /* Release one live separator; the same request can now use the merged span. */
+        /* Release one live separator; the same span now fits inside the fragmented region. */
         assert(adreno8_bo_release(holes[2], chunk - SMMU_GRANULE));
-        assert(bo_reserve(request) == holes[1] && adreno8_bo_ready() && !closed);
+        assert(adreno8_space_find_range(&adreno8_gpu_space, start, fragmented, request + SMMU_GRANULE,
+            SMMU_GRANULE, &got) && got == holes[1]);
+        assert(tables == adreno8_gpu_space.table_count && adreno8_bo_ready() && !closed);
+        release_all(); return 0;
+    }
+    if (mode == HIGH_WINDOW) {
+        /* What Honor of Kings asked for: a 160 MB buffer while about 3 GB is held. Every address
+         * is above 4 GB, the tables are one per 2 MB mapped, and a hole is reused as it is. */
+        enum { CHUNKS = 12 };
+        static uint8_t leaf_seen[ADRENO8_GPU_BO_END >> 21], gib_seen[ADRENO8_GPU_BO_END >> 30];
+        const uint64_t chunk = 256ull << 20, big = 160ull << 20;
+        uint64_t live[CHUNKS + 1], sizes[CHUNKS + 1];
+        unsigned before = adreno8_gpu_space.table_count, leaves = 0, gibs = 0;
+
+        for (unsigned i = 0; i < CHUNKS; i++) {
+            live[i] = bo_reserve(chunk);
+            sizes[i] = chunk;
+            assert(live[i] >= (1ULL << 32) && live[i] < ADRENO8_GPU_BO_END);
+            clean_count = 0;
+        }
+        assert(bo_held_count == CHUNKS && bo_held_bytes == CHUNKS * (chunk + SMMU_GRANULE));
+        live[CHUNKS] = bo_reserve(big);
+        sizes[CHUNKS] = big;
+        assert(live[CHUNKS] >= (1ULL << 32) && live[CHUNKS] + big + SMMU_GRANULE <= ADRENO8_GPU_BO_END);
+        assert(bo_held_bytes == CHUNKS * (chunk + SMMU_GRANULE) + big + SMMU_GRANULE);
+        for (uint64_t at = 0; at < big; at += SMMU_GRANULE)
+            assert(*adreno8_space_entry(&adreno8_gpu_space, live[CHUNKS] + at) == ADRENO8_PTE_EXTERNAL);
+        assert(*adreno8_space_entry(&adreno8_gpu_space, live[CHUNKS] + big) == guard_pte());
+        /* one level-2 table for every 2 MB the reservations touch and one level-1 for every 1 GB */
+        for (unsigned i = 0; i <= CHUNKS; i++) {
+            for (uint64_t at = 0; at <= sizes[i]; at += SMMU_GRANULE) {
+                uint64_t leaf = (live[i] + at) >> 21;
+                leaves += !leaf_seen[leaf];
+                gibs += !gib_seen[leaf >> 9];
+                leaf_seen[leaf] = gib_seen[leaf >> 9] = 1;
+            }
+        }
+        assert(adreno8_gpu_space.table_count == before + leaves + gibs);
+        /* the kernel's own page in the 32-bit range is where it was */
+        assert(*adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START) == startup_pte);
+        unsigned tables = adreno8_gpu_space.table_count;
+        assert(adreno8_bo_release(live[5], chunk));
+        assert(*adreno8_space_entry(&adreno8_gpu_space, live[5]) == 0);
+        assert(*adreno8_space_entry(&adreno8_gpu_space, live[5] + chunk) == 0);
+        assert(bo_held_count == CHUNKS && adreno8_gpu_space.table_count == tables);
+        /* the hole is exactly one chunk and its guard page: the next one of that size takes it */
+        assert(bo_reserve(chunk) == live[5] && adreno8_gpu_space.table_count == tables);
+        assert(*adreno8_space_entry(&adreno8_gpu_space, live[5]) == ADRENO8_PTE_EXTERNAL);
+        assert(*adreno8_space_entry(&adreno8_gpu_space, live[5] + chunk) == guard_pte());
+        assert(adreno8_bo_ready() && !closed);
         release_all(); return 0;
     }
     if (mode == FIRST_FIT) {
@@ -244,12 +307,13 @@ int main(int argc, char **argv) {
         enum { WINDOW = 32u << 20, PAGES = WINDOW / 4096 };
         static uint32_t used[PAGES + 1];
         uint64_t live[160][2];
+        const uint64_t base = ADRENO8_GPU_BO_START;
         unsigned count = 0, found = 0, passed_runs = 0;
         while (count < 160) {
             uint64_t size = (uint64_t)(1 + fit_next() % 32) * 4096;
             live[count][1] = size;
             live[count][0] = bo_reserve(size);
-            assert(live[count][0] && live[count][0] + size < ADRENO8_GPU_IOVA_START + WINDOW / 2);
+            assert(live[count][0] && live[count][0] + size < base + WINDOW / 2);
             count++;
         }
         for (unsigned i = 0; i < count; i += 3) assert(adreno8_bo_release(live[i][0], live[i][1]));
@@ -259,29 +323,29 @@ int main(int argc, char **argv) {
         for (unsigned i = 1; i + 1 < PAGES / 2 && lones < 64; i += 2 + fit_next() % 64) {
             uint64_t *e[3];
             for (unsigned j = 0; j < 3; j++)
-                e[j] = adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START + (i - 1 + j) * 4096);
+                e[j] = adreno8_space_entry(&adreno8_gpu_space, base + (i - 1 + j) * 4096);
             if (e[0] && e[1] && e[2] && !*e[0] && !*e[1] && !*e[2]) { *e[1] = ADRENO8_PTE_EXTERNAL; lone[lones++] = e[1]; }
         }
         assert(lones > 8);
         for (unsigned i = 0; i < PAGES; i++) {
-            uint64_t *entry = adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START + i * 4096);
+            uint64_t *entry = adreno8_space_entry(&adreno8_gpu_space, base + (uint64_t)i * 4096);
             used[i + 1] = used[i] + (entry != NULL && *entry != 0);
         }
         const uint32_t sizes[] = {4096, 8192, 65536, 200704, 1u << 20, 3u << 20};
         const uint32_t aligns[] = {4096, 65536, 2u << 20};
         for (unsigned s = 0; s < 6; s++) for (unsigned a = 0; a < 3; a++) for (unsigned k = 0; k < 8; k++) {
-            uint32_t start = ADRENO8_GPU_IOVA_START + (k == 0 ? 0 : (fit_next() % (PAGES / 2)) * 4096);
-            uint32_t end = k == 7 ? start + sizes[s] + 4096 : ADRENO8_GPU_IOVA_START + WINDOW, got = 0, want = 0;
+            uint64_t start = base + (k == 0 ? 0 : (fit_next() % (PAGES / 2)) * 4096);
+            uint64_t end = k == 7 ? start + sizes[s] + 4096 : base + WINDOW, got = 0, want = 0;
             bool have = false;
-            for (uint64_t c = ((uint64_t)start + aligns[a] - 1) & ~(uint64_t)(aligns[a] - 1);
+            for (uint64_t c = (start + aligns[a] - 1) & ~(uint64_t)(aligns[a] - 1);
                  c + sizes[s] <= end && !have; c += aligns[a]) {
-                uint64_t p = (c - ADRENO8_GPU_IOVA_START) / 4096;
-                if (used[p + sizes[s] / 4096] == used[p]) { want = (uint32_t)c; have = true; }
+                uint64_t p = (c - base) / 4096;
+                if (used[p + sizes[s] / 4096] == used[p]) { want = c; have = true; }
             }
             assert(adreno8_space_find_range(&adreno8_gpu_space, start, end, sizes[s], aligns[a], &got) == have);
             assert(!have || got == want);
             found += have;
-            passed_runs += have && want > ((uint64_t)start + aligns[a] - 1) / aligns[a] * aligns[a];
+            passed_runs += have && want > (start + aligns[a] - 1) / aligns[a] * aligns[a];
         }
         /* some answers lie past a run in use, and some short ranges hold no room at all */
         assert(found > 0 && found < 144 && passed_runs > 0);
@@ -290,13 +354,13 @@ int main(int argc, char **argv) {
     }
     uint64_t size = mode == TWO_LEAVES ? (2u << 20) + 4096 : 3 * 4096;
     uint64_t address = bo_reserve(size);
-    assert(address == ADRENO8_GPU_IOVA_START + PAGE_SIZE);
+    assert(address == ADRENO8_GPU_BO_START);
     /* each reservation is followed by its guard page, and the next one starts after that */
     uint64_t next = bo_reserve(4096);
     assert(next == address + size + 4096);
-    uint32_t unused;
-    assert(adreno8_space_find_range(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START,
-        ADRENO8_GPU_IOVA_END, 4096, 4096, &unused) && unused == next + 8192);
+    uint64_t unused;
+    assert(adreno8_space_find_range(&adreno8_gpu_space, ADRENO8_GPU_BO_START,
+        ADRENO8_GPU_BO_END, 4096, 4096, &unused) && unused == next + 8192);
     for (uint64_t at = 0; at < size; at += 4096)
         assert(*adreno8_space_entry(&adreno8_gpu_space, address + at) == ADRENO8_PTE_EXTERNAL);
     uint64_t *guard = adreno8_space_entry(&adreno8_gpu_space, address + size);
@@ -310,6 +374,7 @@ int main(int argc, char **argv) {
         stays_closed(address, size); release_all(); return 0;
     }
     if (mode == UNMAP_FOREIGN || mode == RELEASE_FOREIGN) {
+        /* the kernel's own page in the 32-bit range is outside the BO window: refused, not touched */
         bool result = mode == UNMAP_FOREIGN ? adreno8_bo_unmap(ADRENO8_GPU_IOVA_START, PAGE_SIZE) :
             adreno8_bo_release(ADRENO8_GPU_IOVA_START, PAGE_SIZE);
         assert(!result && *adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START) == startup_pte);
@@ -404,8 +469,8 @@ int main(int argc, char **argv) {
 MODES = CASES[CASES.index("enum {"):CASES.index("MODES };")].count(",")
 
 MUTATIONS = (
-    ("size 0 accepted", "if (!size || !bo_range(ADRENO8_GPU_IOVA_START, span) ||",
-     "if (!bo_range(ADRENO8_GPU_IOVA_START, span) ||"),
+    ("size 0 accepted", "if (!size || !bo_range(ADRENO8_GPU_BO_START, span) ||",
+     "if (!bo_range(ADRENO8_GPU_BO_START, span) ||"),
     ("no guard page", "\t*adreno8_space_entry(&adreno8_gpu_space, address + size) = bo_guard_pte;\n", ""),
     ("guard page outside the commit",
      "if (address + size < bo_mapped_low) bo_mapped_low = address + size;\n"
@@ -413,9 +478,11 @@ MUTATIONS = (
      "if (address < bo_mapped_low) bo_mapped_low = address;\n"
      "\tif (address + size > bo_mapped_high) bo_mapped_high = address + size;"),
     ("release keeps the guard", "\t*guard = 0;\n", ""),
-    ("search from the lowest page", "uint32_t address, from = bo_free_from;",
-     "uint32_t address, from = ADRENO8_GPU_IOVA_START;"),
-    ("cursor never wraps", "address + span < ADRENO8_GPU_IOVA_START + BO_WINDOW ?", "true ?"),
+    ("search from the lowest page", "uint64_t address, from = bo_free_from;",
+     "uint64_t address, from = ADRENO8_GPU_BO_START;"),
+    ("cursor never wraps", "address + span < ADRENO8_GPU_BO_START + BO_WINDOW ?", "true ?"),
+    ("BOs placed in the 32-bit range", "static uint64_t bo_free_from = ADRENO8_GPU_BO_START;",
+     "static uint64_t bo_free_from = ADRENO8_GPU_IOVA_START;"),
     ("missing table closes submissions", 'printf("adreno8: no page table for GPU address',
      'adreno8_bo_stop();\n\t\t\tprintf("adreno8: no page table for GPU address'),
     ("unmap of a page it does not own", 'if (!entry || !bo_owned(*entry)) return bo_fail("unmap ownership");',
@@ -429,6 +496,9 @@ MUTATIONS = (
 )
 # adreno8_smmu.c's search, which the fixture compiles from the production source
 SMMU_MUTATIONS = (
+    ("a level-2 table is not remembered",
+     "\tif (level == 2 && index < sizeof(space->leaf_slot) / sizeof(space->leaf_slot[0])) {\n"
+     "\t\tspace->leaf_slot[index] = (uint16_t)space->table_count;\n\t}\n", ""),
     ("the walk past a run skips a free page", "adreno8_space_next_free(space, candidate + at + SMMU_GRANULE, end)",
      "adreno8_space_next_free(space, candidate + at + 2 * SMMU_GRANULE, end)"),
     ("the walk past a run ignores free entries", "if (pte[(va >> 12) & 0x1ff] == 0) {\n\t\t\t\treturn va;",
@@ -449,7 +519,7 @@ def build(target, page_size, label):
 def main():
     fixture = runpy.run_path(str(ROOT / "tools/tests/test-adreno8-smmu.py"))
     stub = fixture["stub"].replace("assert(size == 4096);", "assert(size != 0);")
-    stub = stub.replace("void adreno8_bo_describe_fault(uint32_t fault) {}", "", 1)
+    stub = stub.replace("void adreno8_bo_describe_fault(uint64_t fault) {}", "", 1)
     setup = fixture["tests"].split("int main(void) {")[0]
     production = (DEV / "adreno8_bo.c").read_text()
     with tempfile.TemporaryDirectory(prefix="adreno8-bo-") as directory:

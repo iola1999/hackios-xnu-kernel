@@ -8,8 +8,14 @@
 #define ADRENO8_MEM_EXEC  4u
 #define ADRENO8_MEM_PRIV  8u
 
+/* The kernel's own GPU memory (struct adreno8_memory, 32-bit addresses in its fields and in HFI). */
 #define ADRENO8_GPU_IOVA_START 0x10000000u
 #define ADRENO8_GPU_IOVA_END   0xe0000000u
+
+/* External BOs (adreno8_bo_reserve) are placed only here: 12 GiB above the 32-bit range, inside
+ * the 39-bit TTBR0 range. struct adreno8_gpu_space has a table slot for every 2 MB below the end. */
+#define ADRENO8_GPU_BO_START   0x100000000ULL
+#define ADRENO8_GPU_BO_END     0x400000000ULL
 
 /* kgsl_iommu.h at d50b305f7da9: KGSL_IOMMU_SECURE_BASE32 starts the 32-bit secure
  * subset of the SECVID trusted range. The allocator's uint32_t exclusive
@@ -25,8 +31,8 @@ struct adreno8_memory {
 
 /* Calls are serialized by the boot/HFI caller. Published mappings last until reset. */
 extern struct adreno8_gpu_space adreno8_gpu_space;
-bool adreno8_space_find_range(struct adreno8_gpu_space *, uint32_t start, uint32_t end,
-    uint32_t size, uint32_t alignment, uint32_t *address);
+bool adreno8_space_find_range(struct adreno8_gpu_space *, uint64_t start, uint64_t end,
+    uint64_t size, uint64_t alignment, uint64_t *address);
 bool adreno8_space_map_region(struct adreno8_gpu_space *, uint32_t address,
     vm_offset_t memory, uint32_t size, uint32_t prot);
 /* Check an active non-secure space without changing registers or issuing ATOS. */

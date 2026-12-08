@@ -27,8 +27,9 @@ extern uint32_t adreno8_smmu_page, adreno8_smmu_pages;
  * an unmapped reservation is exactly this value, with the Valid bit clear. */
 #define ADRENO8_PTE_EXTERNAL     (1ULL << 55)
 
-uint64_t *adreno8_space_entry(struct adreno8_gpu_space *, uint32_t address);
-bool adreno8_space_prepare_page(struct adreno8_gpu_space *, uint32_t address);
+/* NULL for an address without a level-2 table, including any at or above SMMU_VA_LIMIT. */
+uint64_t *adreno8_space_entry(struct adreno8_gpu_space *, uint64_t address);
+bool adreno8_space_prepare_page(struct adreno8_gpu_space *, uint64_t address);
 bool adreno8_space_publish(struct adreno8_gpu_space *);
 bool adreno8_space_publish_range(struct adreno8_gpu_space *, uint64_t address, uint64_t size);
 bool adreno8_space_sync(struct adreno8_gpu_space *space);
