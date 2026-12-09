@@ -114,6 +114,22 @@ static int annibale_ufs_part_read(const char *part, uint64_t offset, void *buf, 
 }
 @FAT@
 static uint8_t out[65536];
+struct stream_cap {
+    uint8_t *buf;
+    size_t cap;
+    size_t total;
+    unsigned calls;
+    size_t stop_after;
+};
+static bool stream_collect(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len) {
+    struct stream_cap *sc = (struct stream_cap *)ctx;
+    sc->calls++;
+    if (offset + len > sc->cap) return false;
+    memcpy(sc->buf + offset, data, len);
+    if (offset + len > sc->total) sc->total = (size_t)(offset + len);
+    if (sc->stop_after != 0 && sc->total >= sc->stop_after) return false;
+    return true;
+}
 static void expect(const char *path, const char *file) {
     static uint8_t want[65536]; uint64_t size = 0;
     FILE *f = fopen(file, "rb"); assert(f); size_t n = fread(want, 1, sizeof(want), f); fclose(f);
@@ -121,6 +137,16 @@ static void expect(const char *path, const char *file) {
     memset(out, 0xee, sizeof(out));
     assert(annibale_ufs_fat16_path_read(path, &size, out, sizeof(out)) && size == n && !memcmp(out, want, n) && out[n] == 0xee);
     assert(!annibale_ufs_fat16_path_read(path, &size, out, n - 1));
+    if (strncmp(path, "image/", 6) == 0 || strncmp(path, "IMAGE/", 6) == 0) {
+        const char *rel = path + 6;
+        struct stream_cap sc = { .buf = out, .cap = sizeof(out), .total = 0, .calls = 0, .stop_after = 0 };
+        memset(out, 0xdd, sizeof(out));
+        assert(annibale_ufs_fat16_fw_stream(rel, &size, sizeof(out), stream_collect, &sc));
+        assert(size == n && sc.total == n && sc.calls >= 1 && !memcmp(out, want, n) && out[n] == 0xdd);
+        assert(!annibale_ufs_fat16_fw_stream(rel, &size, n - 1, stream_collect, &sc));
+        struct stream_cap abort_sc = { .buf = out, .cap = sizeof(out), .total = 0, .calls = 0, .stop_after = 1 };
+        assert(!annibale_ufs_fat16_fw_stream(rel, &size, sizeof(out), stream_collect, &abort_sc));
+    }
 }
 int main(int argc, char **argv) {
     assert(argc == 5);

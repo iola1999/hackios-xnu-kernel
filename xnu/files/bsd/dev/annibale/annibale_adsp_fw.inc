@@ -1,6 +1,11 @@
 #ifndef _ANNIBALE_ADSP_FW_INC_
 #define _ANNIBALE_ADSP_FW_INC_
 
+#include "annibale_carveout.h"
+
+extern bool annibale_ufs_fat16_fw_stream(const char *name, uint64_t *size_out, uint64_t dst_cap,
+    bool (*sink)(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len), void *ctx);
+
 /* ---- TrustZone PAS SMC calls & Firmware Loader ----------------------------------------------- */
 
 static int scm_pas_call(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *res1)
@@ -190,50 +195,35 @@ static bool pas_stage_and_setup(const char *stem, uint32_t pas_id, uint32_t regi
 		say("PAS_MEM_SETUP(pas=%#x) returned %d/%#llx\n", pas_id, rc, res1);
 		return false;
 	}
-	volatile uint8_t *carveout = (volatile uint8_t *)ml_io_map_unmappable(region_base, region_size, VM_WIMG_WCOMB);
-	if (carveout == NULL) return false;
+	(void)region_size;
 	for (unsigned s = 0; s < fw->segments; s++) {
 		uint32_t at = fw->segment[s].at, fsz = fw->segment[s].file_size, msz = fw->segment[s].memory_size;
 		const uint8_t *src = fw->segment[s].file;
 		if (src != NULL) {
-			uint32_t i = 0;
-			while (i < fsz && (((uintptr_t)(carveout + at + i)) & 7UL) != 0) {
-				carveout[at + i] = src[i];
-				i++;
-			}
-			while (i + 8u <= fsz) {
-				uint64_t w;
-				memcpy(&w, src + i, sizeof(w));
-				*(volatile uint64_t *)(carveout + at + i) = w;
-				i += 8u;
-			}
-			while (i < fsz) {
-				carveout[at + i] = src[i];
-				i++;
+			if (!annibale_carveout_copy((uint64_t)region_base + at, src, fsz)) {
+				return false;
 			}
 		} else if (fsz != 0) {
 			char bname[32];
 			uint64_t bsz = 0;
+			struct annibale_carveout_stream stream = {
+				.base_phys = (uint64_t)region_base + at,
+				.total_len = fsz,
+			};
 			snprintf(bname, sizeof(bname), "%s.b%02u", stem, fw->segment[s].seg_idx);
-			if (!annibale_ufs_fat16_fw_read(bname, &bsz, carveout + at, fsz) || bsz != fsz) {
-				ml_io_unmap((vm_offset_t)carveout, region_size);
+			bool ok = annibale_ufs_fat16_fw_stream(bname, &bsz, fsz,
+			    annibale_carveout_stream_write, &stream);
+			annibale_carveout_stream_close(&stream);
+			if (!ok || bsz != fsz) {
 				return false;
 			}
 		}
-		uint32_t cur = at + fsz, end = at + msz;
-		while (cur < end && (((uintptr_t)(carveout + cur)) & 7UL) != 0) {
-			carveout[cur++] = 0;
-		}
-		while (cur + 8u <= end) {
-			*(volatile uint64_t *)(carveout + cur) = 0ULL;
-			cur += 8u;
-		}
-		while (cur < end) {
-			carveout[cur++] = 0;
+		if (msz > fsz &&
+		    !annibale_carveout_zero((uint64_t)region_base + at + fsz, (uint64_t)(msz - fsz))) {
+			return false;
 		}
 	}
 	__builtin_arm_dsb(0xf);
-	ml_io_unmap((vm_offset_t)carveout, region_size);
 	return true;
 }
 

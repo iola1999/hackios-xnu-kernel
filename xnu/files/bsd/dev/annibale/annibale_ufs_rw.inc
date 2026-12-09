@@ -633,8 +633,11 @@ ufs_fat16_lookup(const char *part, uint32_t fat_off, uint32_t root_off, uint32_t
  * A file of the modem firmware volume by its path from the volume's root, components separated by
  * '/': its size, and its bytes when dst_buf is given. The first of the four partitions that has it.
  */
-bool
-annibale_ufs_fat16_path_read(const char *path, uint64_t *size_out, volatile void *dst_buf, uint64_t dst_cap)
+typedef bool (*annibale_fat16_sink_t)(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len);
+
+static bool
+ufs_fat16_path_read_impl(const char *path, uint64_t *size_out, volatile void *dst_buf, uint64_t dst_cap,
+    annibale_fat16_sink_t sink, void *sink_ctx)
 {
 	static const char *const parts[4] = {
 		"modem_a", "modemfirmware_a", "modem_b", "modemfirmware_b"
@@ -676,7 +679,7 @@ annibale_ufs_fat16_path_read(const char *path, uint64_t *size_out, volatile void
 		}
 		if (!found || file_sz == 0) continue;
 		if (size_out != NULL) *size_out = file_sz;
-		if (dst_buf == NULL) {
+		if (dst_buf == NULL && sink == NULL) {
 			kfree_data(sec, 8192);
 			return true;
 		}
@@ -738,6 +741,14 @@ annibale_ufs_fat16_path_read(const char *path, uint64_t *size_out, volatile void
 					cur = 0xffff;
 					break;
 				}
+				if (sink != NULL) {
+					if (!sink(sink_ctx, (uint64_t)written + off, io_buf, ask)) {
+						rem = 1;
+						cur = 0xffff;
+						break;
+					}
+					continue;
+				}
 				volatile uint8_t *dst_p = out + written + off;
 				uint32_t b = 0;
 				while (b < ask && (((uintptr_t)(dst_p + b)) & 7UL) != 0) {
@@ -772,6 +783,12 @@ annibale_ufs_fat16_path_read(const char *path, uint64_t *size_out, volatile void
 	return false;
 }
 
+bool
+annibale_ufs_fat16_path_read(const char *path, uint64_t *size_out, volatile void *dst_buf, uint64_t dst_cap)
+{
+	return ufs_fat16_path_read_impl(path, size_out, dst_buf, dst_cap, NULL, NULL);
+}
+
 /* A firmware image by name: image/NAME on that volume. */
 bool
 annibale_ufs_fat16_fw_read(const char *name, uint64_t *size_out, volatile void *dst_buf, uint64_t dst_cap)
@@ -782,6 +799,18 @@ annibale_ufs_fat16_fw_read(const char *name, uint64_t *size_out, volatile void *
 		return false;
 	}
 	return annibale_ufs_fat16_path_read(path, size_out, dst_buf, dst_cap);
+}
+
+bool
+annibale_ufs_fat16_fw_stream(const char *name, uint64_t *size_out, uint64_t dst_cap,
+    annibale_fat16_sink_t sink, void *sink_ctx)
+{
+	char path[160];
+
+	if (sink == NULL || (size_t)snprintf(path, sizeof(path), "image/%s", name) >= sizeof(path)) {
+		return false;
+	}
+	return ufs_fat16_path_read_impl(path, size_out, NULL, dst_cap, sink, sink_ctx);
 }
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);

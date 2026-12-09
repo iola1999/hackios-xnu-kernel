@@ -33,15 +33,21 @@ def extract_c_function(src: str, signature_prefix: str) -> str:
 
 assert "ml_io_map_unmappable(mem_phys, region_size" not in ipa_src
 assert "#define IPA_CARVEOUT_MAP_CHUNK" in ipa_src
+assert "annibale_ufs_fat16_fw_stream(" in IPA_C.with_name("annibale_ipa_mdt.inc").read_text()
+assert "annibale_ufs_fat16_fw_stream(" in IPA_C.with_name("annibale_adsp_fw.inc").read_text()
+assert "ml_io_map_unmappable(" not in (ROOT / "xnu/files/bsd/dev/mhi/mhi_pcie_fw.c").read_text()
+
+carveout_src = IPA_C.with_name("annibale_carveout.h").read_text()
+carveout_clean = "\n".join(
+    line for line in carveout_src.splitlines()
+    if not line.startswith("#ifndef _ANNIBALE_CARVEOUT_H_")
+    and not line.startswith("#define _ANNIBALE_CARVEOUT_H_")
+    and not line.startswith("#endif /* _ANNIBALE_CARVEOUT_H_ */")
+)
 
 ipa_defines = "\n".join(re.findall(r"^#define IPA_(?:GSI_MEM_(?:PHYS|SIZE)|PAS_ID)\b.*", ipa_src, re.M))
 helpers_src = "\n\n".join([
-    extract_c_function(ipa_src, "ipa_wcomb_copy("),
-    extract_c_function(ipa_src, "ipa_wcomb_zero("),
-    extract_c_function(ipa_src, "ipa_carveout_map_range("),
-    extract_c_function(ipa_src, "ipa_carveout_copy("),
-    extract_c_function(ipa_src, "ipa_carveout_zero("),
-    extract_c_function(ipa_src, "ipa_carveout_read32("),
+    carveout_clean,
     extract_c_function(ipa_src, "annibale_read_fw_file("),
     extract_c_function(IPA_C.with_name("annibale_ipa_mdt.inc").read_text(), "annibale_load_mdt_image("),
 ])
@@ -73,7 +79,7 @@ struct ipa_elf32_phdr {{
 }};
 
 #define MPSS_TEST_BASE 0x8bc00000ULL
-#define MOCK_CAP  0x01000000ULL
+#define MOCK_CAP  0x03200000ULL
 #define MOCK_REGION_REPORTED 0x0f600000ULL
 
 static uint64_t mock_base = MPSS_TEST_BASE;
@@ -184,6 +190,28 @@ static bool annibale_ufs_fat16_fw_read(const char *name, uint64_t *sz, volatile 
             }}
             for (uint32_t j = 0; j < mock_files[i].size; j++) {{
                 ((volatile uint8_t *)dst)[j] = mock_files[i].data[j];
+            }}
+            return true;
+        }}
+    }}
+    return false;
+}}
+
+static bool annibale_ufs_fat16_fw_stream(const char *name, uint64_t *sz, uint64_t cap,
+    bool (*sink)(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len), void *ctx) {{
+    for (unsigned i = 0; i < mock_file_count; i++) {{
+        if (!mock_files[i].is_override && strcmp(mock_files[i].name, name) == 0) {{
+            *sz = mock_files[i].size;
+            if (mock_files[i].size > cap) {{
+                return false;
+            }}
+            const uint32_t io_cap = 262144u;
+            for (uint32_t off = 0; off < mock_files[i].size; off += io_cap) {{
+                uint32_t ask = mock_files[i].size - off;
+                if (ask > io_cap) ask = io_cap;
+                if (!sink(ctx, off, mock_files[i].data + off, ask)) {{
+                    return false;
+                }}
             }}
             return true;
         }}
@@ -396,7 +424,7 @@ int main(int argc, char **argv) {{
     mock_carveout = calloc(1, MOCK_CAP);
     assert(mock_carveout != NULL);
 
-    /* Case 1: Sub-16 KiB unaligned segment, >4 MiB override copy, >4 MiB BSS, and tail zeroing in 246 MiB region. */
+    /* Case 1: Sub-16 KiB unaligned segment, >4 MiB override copy, >4 MiB UFS stream, >4 MiB BSS, and tail zeroing. */
     reset_env();
     uint32_t seg1_off = 0x1240u;
     uint32_t seg1_filesz = 0x500u;
@@ -404,36 +432,43 @@ int main(int argc, char **argv) {{
     uint32_t seg2_off = 0x10400u;
     uint32_t seg2_filesz = 0x480000u; /* 4.5 MiB: crosses IPA_CARVEOUT_MAP_CHUNK */
     uint32_t seg2_memsz = 0xa00000u;  /* +5.5 MiB BSS: crosses chunk twice */
+    uint32_t seg3_off = 0xa20300u;
+    uint32_t seg3_filesz = 0x4c0000u; /* 4.75 MiB UFS non-override: must stream in <= 4 MiB chunks */
+    uint32_t seg3_memsz = 0x500000u;
 
-    uint8_t mdt1[52 + 3 * 32];
-    struct ipa_elf32_phdr phs1[3] = {{
-        {{ .type = 1, .paddr = (uint32_t)mock_base, .filesz = 52 + 3 * 32, .memsz = 0x1000, .flags = 0 }},
+    uint8_t mdt1[52 + 4 * 32];
+    struct ipa_elf32_phdr phs1[4] = {{
+        {{ .type = 1, .paddr = (uint32_t)mock_base, .filesz = 52 + 4 * 32, .memsz = 0x1000, .flags = 0 }},
         {{ .type = 1, .paddr = (uint32_t)mock_base + seg1_off, .filesz = seg1_filesz, .memsz = seg1_memsz, .flags = 0 }},
         {{ .type = 1, .paddr = (uint32_t)mock_base + seg2_off, .filesz = seg2_filesz, .memsz = seg2_memsz, .flags = 0 }},
+        {{ .type = 1, .paddr = (uint32_t)mock_base + seg3_off, .filesz = seg3_filesz, .memsz = seg3_memsz, .flags = 0 }},
     }};
-    build_elf(mdt1, 52, phs1, 3);
+    build_elf(mdt1, 52, phs1, 4);
 
     uint8_t *b00 = malloc(phs1[0].filesz);
     uint8_t *b01 = malloc(seg1_filesz);
     uint8_t *b02 = malloc(seg2_filesz);
-    assert(b00 && b01 && b02);
+    uint8_t *b03 = malloc(seg3_filesz);
+    assert(b00 && b01 && b02 && b03);
     for (uint32_t i = 0; i < phs1[0].filesz; i++) b00[i] = (uint8_t)(0x10u + (i & 0x3fu));
     b00[0] = 0x41; b00[1] = 0x42; b00[2] = 0x43; b00[3] = 0x44;
     memset(b01, 0x3c, seg1_filesz);
     for (uint32_t i = 0; i < seg2_filesz; i++) b02[i] = (uint8_t)(0x80u ^ (i & 0x7fu));
+    for (uint32_t i = 0; i < seg3_filesz; i++) b03[i] = (uint8_t)(0x33u + (i & 0x55u));
 
     strcpy(mock_files[0].name, "modem.mdt"); mock_files[0].data = mdt1; mock_files[0].size = sizeof(mdt1); mock_files[0].is_override = false;
     strcpy(mock_files[1].name, "modem.b00"); mock_files[1].data = b00; mock_files[1].size = phs1[0].filesz; mock_files[1].is_override = false;
     strcpy(mock_files[2].name, "modem.b01"); mock_files[2].data = b01; mock_files[2].size = seg1_filesz; mock_files[2].is_override = false;
     strcpy(mock_files[3].name, "modem.b02"); mock_files[3].data = b02; mock_files[3].size = seg2_filesz; mock_files[3].is_override = true;
-    mock_file_count = 4;
+    strcpy(mock_files[4].name, "modem.b03"); mock_files[4].data = b03; mock_files[4].size = seg3_filesz; mock_files[4].is_override = false;
+    mock_file_count = 5;
 
     uint32_t used_pas = 99;
     assert(annibale_load_mdt_image("modem", 4, 0, mock_base, MOCK_REGION_REPORTED, &used_pas));
     assert(used_pas == 4);
     assert(pas_init_calls == 1 && mock_setup.calls == 1 && mock_setup.phys == mock_base);
     assert(mock_setup.size == MOCK_REGION_REPORTED);
-    assert(!map_open && map_calls == unmap_calls && map_calls >= 6);
+    assert(!map_open && map_calls == unmap_calls && map_calls >= 8);
     assert(max_map_sz <= IPA_CARVEOUT_MAP_CHUNK + PAGE_SIZE);
     assert(memcmp(mock_carveout, b00, phs1[0].filesz) == 0);
     assert(mock_carveout[seg1_off - 1] == 0x5a);
@@ -442,20 +477,40 @@ int main(int argc, char **argv) {{
     assert(mock_carveout[seg1_off + seg1_memsz] == 0x5a);
     assert(memcmp(mock_carveout + seg2_off, b02, seg2_filesz) == 0);
     for (uint32_t z = seg2_off + seg2_filesz; z < seg2_off + seg2_memsz; z++) assert(mock_carveout[z] == 0);
-    uint32_t highest = seg2_off + seg2_memsz;
+    assert(memcmp(mock_carveout + seg3_off, b03, seg3_filesz) == 0);
+    for (uint32_t z = seg3_off + seg3_filesz; z < seg3_off + seg3_memsz; z++) assert(mock_carveout[z] == 0);
+    uint32_t highest = seg3_off + seg3_memsz;
     uint32_t span = (highest + 0xfffu) & ~0xfffu;
     for (uint32_t z = highest; z < span; z++) assert(mock_carveout[z] == 0);
 
     /* Case 2: Map failure mid-way must unmap/free cleanly without leaks. */
     reset_env();
-    mock_file_count = 4;
+    mock_file_count = 5;
     fail_on_map_call = 3;
     assert(!annibale_load_mdt_image("modem", 4, 0, mock_base, MOCK_REGION_REPORTED, &used_pas));
     assert(!map_open && map_calls == 3 && unmap_calls == 2);
 
+    /* Case 3: Verify 48,660,480-byte issue-#4 segment streams across 12 bounded windows without exceeding 4 MiB + PAGE_SIZE. */
+    uint8_t *big = malloc(48660480u);
+    assert(big != NULL);
+    for (size_t i = 0; i < 48660480u; i++) big[i] = (uint8_t)(i * 13u + 7u);
+    struct annibale_carveout_stream big_stream = {{ .base_phys = mock_base, .total_len = 48660480ULL }};
+    reset_env();
+    for (uint64_t off = 0; off < 48660480ULL; off += 262144u) {{
+        uint32_t ask = (48660480ULL - off) > 262144u ? 262144u : (uint32_t)(48660480ULL - off);
+        assert(annibale_carveout_stream_write(&big_stream, off, big + off, ask));
+        assert(max_map_sz <= IPA_CARVEOUT_MAP_CHUNK + PAGE_SIZE);
+    }}
+    annibale_carveout_stream_close(&big_stream);
+    assert(!map_open && map_calls == 12 && unmap_calls == 12);
+    assert(memcmp(mock_carveout, big, 48660480u) == 0);
+    assert(mock_carveout[48660480u] == 0x5a);
+    free(big);
+
     free(b00);
     free(b01);
     free(b02);
+    free(b03);
     test_k90_gsi_image();
 
     /* Absolute ELF end 0x1123 rounds to 0x2000, then subtract the base 0x123. */

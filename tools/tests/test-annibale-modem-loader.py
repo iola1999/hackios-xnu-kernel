@@ -10,8 +10,12 @@ loader_fixture = Path(__file__).with_name("annibale-modem-loader.fixture.c").rea
 wms_fixture = Path(__file__).with_name("annibale-modem-loader-wms.fixture.c").read_text()
 ANNIBALE = ROOT / "xnu/files/bsd/dev/annibale"
 
-ipa_src = (ANNIBALE / "annibale_ipa.c").read_text().replace(
-    '#include "annibale_ipa_mdt.inc"\n', (ANNIBALE / "annibale_ipa_mdt.inc").read_text())
+ipa_src = (
+    (ANNIBALE / "annibale_ipa.c")
+    .read_text()
+    .replace('#include "annibale_carveout.h"\n', (ANNIBALE / "annibale_carveout.h").read_text() + "\n")
+    .replace('#include "annibale_ipa_mdt.inc"\n', (ANNIBALE / "annibale_ipa_mdt.inc").read_text())
+)
 adsp_fw_src = (ANNIBALE / "annibale_adsp_fw.inc").read_text()
 boot_inc = (ANNIBALE / "annibale_modem_boot.inc").read_text()
 svc_inc = (ANNIBALE / "annibale_modem_svc.inc").read_text().replace('#include "annibale_modem_rmtfs.inc"', (ANNIBALE / "annibale_modem_rmtfs.inc").read_text())
@@ -385,6 +389,18 @@ static bool annibale_ufs_fat16_fw_read(const char *name, uint64_t *size_out, vol
                 for (uint64_t k = 0; k < mock_files.sizes[i]; k++) d[k] = mock_files.data[i][k];
             }}
             return true;
+        }}
+    }}
+    return false;
+}}
+
+static bool annibale_ufs_fat16_fw_stream(const char *name, uint64_t *size_out, uint64_t dst_cap,
+    bool (*sink)(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len), void *ctx) {{
+    for (unsigned i = 0; i < mock_files.count; i++) {{
+        if (strcmp(mock_files.names[i], name) == 0) {{
+            if (size_out) *size_out = mock_files.sizes[i];
+            if (dst_cap < mock_files.sizes[i]) return false;
+            return sink(ctx, 0, mock_files.data[i], (uint32_t)mock_files.sizes[i]);
         }}
     }}
     return false;

@@ -45,7 +45,7 @@
 #include "../annibale/annibale_apps_smmu_private.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+extern vm_offset_t io_map(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags, vm_prot_t prot, bool unmappable);
 extern uint64_t kvtophys(vm_offset_t va);
 extern const uint8_t *annibale_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 
@@ -158,7 +158,8 @@ dma_open(void)
 	}
 	dma.pa = low;
 	dma.size = mb << 20;
-	dma.va = ml_io_map_unmappable((vm_offset_t)dma.pa, (vm_size_t)dma.size, VM_WIMG_DEFAULT);
+	/* lowdma stays mapped for the whole boot; pinning it permanently avoids a 256 MiB guard-object chunk in kmem_io. */
+	dma.va = io_map((vm_map_offset_t)dma.pa, (vm_size_t)dma.size, VM_WIMG_DEFAULT, VM_PROT_DEFAULT, false);
 	return dma.va != 0;
 }
 

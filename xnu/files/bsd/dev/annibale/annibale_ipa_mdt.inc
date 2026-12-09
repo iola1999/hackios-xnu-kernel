@@ -173,7 +173,7 @@ annibale_load_mdt_image(const char *prefix, uint32_t pas_id, uint32_t alt_pas_id
 					}
 					goto out;
 				}
-				copied = ipa_carveout_copy(mem_phys + rel_off, seg_buf, ph.filesz);
+				copied = annibale_carveout_copy(mem_phys + rel_off, seg_buf, ph.filesz);
 				if (seg_free) {
 					kfree_data(seg_buf, seg_sz);
 				}
@@ -183,46 +183,38 @@ annibale_load_mdt_image(const char *prefix, uint32_t pas_id, uint32_t alt_pas_id
 					goto out;
 				}
 			} else {
-				vm_size_t seg_map_sz = 0;
-				uint64_t seg_va_off = 0;
-				vm_offset_t seg_va = ipa_carveout_map_range(mem_phys + rel_off,
-				    ph.filesz, &seg_map_sz, &seg_va_off);
-				bool read_ok;
-
-				if (seg_va == 0) {
-					printf("annibale-ipa: %s seg %s map failed (phys=%#llx sz=%#x)\n",
-					    mdt_name, seg_name, mem_phys + rel_off, ph.filesz);
-					goto out;
-				}
-				read_ok = annibale_ufs_fat16_fw_read(seg_name, &seg_sz,
-				    (volatile uint8_t *)(seg_va + seg_va_off), ph.filesz);
-				__builtin_arm_dsb(0xf);
-				ml_io_unmap(seg_va, seg_map_sz);
+				struct annibale_carveout_stream stream = {
+					.base_phys = mem_phys + rel_off,
+					.total_len = ph.filesz,
+				};
+				bool read_ok = annibale_ufs_fat16_fw_stream(seg_name, &seg_sz, ph.filesz,
+				    annibale_carveout_stream_write, &stream);
+				annibale_carveout_stream_close(&stream);
 				if (!read_ok || seg_sz != ph.filesz) {
-					printf("annibale-ipa: %s seg %s read failed (got=%llu exp=%u)\n",
-					    mdt_name, seg_name, seg_sz, ph.filesz);
+					printf("annibale-ipa: %s seg %s stream failed (phys=%#llx got=%llu exp=%#x)\n",
+					    mdt_name, seg_name, mem_phys + rel_off, seg_sz, ph.filesz);
 					goto out;
 				}
 			}
 		}
 		if (ph.memsz > ph.filesz &&
-		    !ipa_carveout_zero(mem_phys + rel_off + ph.filesz, ph.memsz - ph.filesz)) {
+		    !annibale_carveout_zero(mem_phys + rel_off + ph.filesz, ph.memsz - ph.filesz)) {
 			printf("annibale-ipa: %s seg %u zero map failed (phys=%#llx sz=%#x)\n",
 			    mdt_name, i, mem_phys + rel_off + ph.filesz, ph.memsz - ph.filesz);
 			goto out;
 		}
 	}
-	if (span > highest_off && !ipa_carveout_zero(mem_phys + highest_off, span - highest_off)) {
+	if (span > highest_off && !annibale_carveout_zero(mem_phys + highest_off, span - highest_off)) {
 		printf("annibale-ipa: %s tail zero map failed (phys=%#llx sz=%#llx)\n",
 		    mdt_name, mem_phys + highest_off, span - highest_off);
 		goto out;
 	}
 	uint32_t w0 = 0, wlast = 0;
 	if (span >= sizeof(w0)) {
-		(void)ipa_carveout_read32(mem_phys, &w0);
+		(void)annibale_carveout_read32(mem_phys, &w0);
 	}
 	if (highest_off >= 4u) {
-		(void)ipa_carveout_read32(mem_phys + ((highest_off - 4u) & ~3ULL), &wlast);
+		(void)annibale_carveout_read32(mem_phys + ((highest_off - 4u) & ~3ULL), &wlast);
 	}
 	printf("annibale-ipa: staged %s phys=%#llx span=%#llx highest=%#llx w0=%#x wlast=%#x\n",
 	    prefix, mem_phys, span, highest_off, w0, wlast);

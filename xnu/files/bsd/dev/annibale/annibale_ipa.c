@@ -680,6 +680,8 @@ annibale_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_
 }
 
 extern bool annibale_ufs_fat16_fw_read(const char *name, uint64_t *size_out, volatile void *dst_buf, uint64_t dst_cap);
+extern bool annibale_ufs_fat16_fw_stream(const char *name, uint64_t *size_out, uint64_t dst_cap,
+    bool (*sink)(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len), void *ctx);
 
 int64_t
 annibale_tz_pas_is_supported(uint32_t pas_id, uint64_t *res1_out)
@@ -775,133 +777,8 @@ annibale_read_fw_file(const char *name, uint64_t *size_out, uint64_t *alloc_sz_o
 	return NULL;
 }
 
-static void
-ipa_wcomb_copy(volatile uint8_t *dst, const uint8_t *src, uint32_t len)
-{
-	uint32_t i = 0;
-
-	while (i < len && (((uintptr_t)(dst + i)) & 7UL) != 0) {
-		dst[i] = src[i];
-		i++;
-	}
-	while (i + 8u <= len) {
-		uint64_t w;
-		memcpy(&w, src + i, sizeof(w));
-		*(volatile uint64_t *)(dst + i) = w;
-		i += 8u;
-	}
-	while (i < len) {
-		dst[i] = src[i];
-		i++;
-	}
-}
-
-static void
-ipa_wcomb_zero(volatile uint8_t *dst, uint32_t len)
-{
-	uint32_t i = 0;
-
-	while (i < len && (((uintptr_t)(dst + i)) & 7UL) != 0) {
-		dst[i++] = 0;
-	}
-	while (i + 8u <= len) {
-		*(volatile uint64_t *)(dst + i) = 0ULL;
-		i += 8u;
-	}
-	while (i < len) {
-		dst[i++] = 0;
-	}
-}
-
-#define IPA_CARVEOUT_MAP_CHUNK  0x00400000ULL
-
-static vm_offset_t
-ipa_carveout_map_range(uint64_t phys, uint64_t len, vm_size_t *map_sz_out, uint64_t *va_off_out)
-{
-	uint64_t pa_start, pa_end, span_sz;
-	vm_size_t map_sz;
-
-	if (len == 0 || len > UINT64_MAX - (uint64_t)PAGE_MASK ||
-	    phys > UINT64_MAX - len - (uint64_t)PAGE_MASK) {
-		return 0;
-	}
-	pa_start = phys & ~(uint64_t)PAGE_MASK;
-	pa_end = (phys + len + (uint64_t)PAGE_MASK) & ~(uint64_t)PAGE_MASK;
-	span_sz = pa_end - pa_start;
-	map_sz = (vm_size_t)span_sz;
-	if (pa_end <= pa_start || (uint64_t)map_sz != span_sz) {
-		return 0;
-	}
-	*map_sz_out = map_sz;
-	*va_off_out = phys - pa_start;
-	return ml_io_map_unmappable((vm_offset_t)pa_start, map_sz, VM_WIMG_WCOMB);
-}
-
-static bool
-ipa_carveout_copy(uint64_t phys, const uint8_t *src, uint32_t len)
-{
-	uint32_t done = 0;
-
-	while (done < len) {
-		uint32_t chunk = len - done;
-		vm_size_t map_sz = 0;
-		uint64_t va_off = 0;
-		vm_offset_t va;
-
-		if (chunk > IPA_CARVEOUT_MAP_CHUNK) {
-			chunk = (uint32_t)IPA_CARVEOUT_MAP_CHUNK;
-		}
-		va = ipa_carveout_map_range(phys + done, chunk, &map_sz, &va_off);
-		if (va == 0) {
-			return false;
-		}
-		ipa_wcomb_copy((volatile uint8_t *)(va + va_off), src + done, chunk);
-		__builtin_arm_dsb(0xf);
-		ml_io_unmap(va, map_sz);
-		done += chunk;
-	}
-	return true;
-}
-
-static bool
-ipa_carveout_zero(uint64_t phys, uint64_t len)
-{
-	uint64_t done = 0;
-
-	while (done < len) {
-		uint64_t rem = len - done;
-		uint32_t chunk = rem > IPA_CARVEOUT_MAP_CHUNK ?
-		    (uint32_t)IPA_CARVEOUT_MAP_CHUNK : (uint32_t)rem;
-		vm_size_t map_sz = 0;
-		uint64_t va_off = 0;
-		vm_offset_t va;
-
-		va = ipa_carveout_map_range(phys + done, chunk, &map_sz, &va_off);
-		if (va == 0) {
-			return false;
-		}
-		ipa_wcomb_zero((volatile uint8_t *)(va + va_off), chunk);
-		__builtin_arm_dsb(0xf);
-		ml_io_unmap(va, map_sz);
-		done += chunk;
-	}
-	return true;
-}
-
-static bool
-ipa_carveout_read32(uint64_t phys, uint32_t *val_out)
-{
-	vm_size_t map_sz = 0;
-	uint64_t va_off = 0;
-	vm_offset_t va = ipa_carveout_map_range(phys, sizeof(uint32_t), &map_sz, &va_off);
-
-	if (va == 0) {
-		return false;
-	}
-	*val_out = *(volatile const uint32_t *)(va + va_off);
-	ml_io_unmap(va, map_sz);
-	return true;
-}
+#define IPA_CARVEOUT_MAP_CHUNK  ANNIBALE_CARVEOUT_MAP_CHUNK
+#include "annibale_carveout.h"
 
 static int64_t
 pas_init_try(uint32_t pas, uint64_t hdr_pa, uint64_t *res1, bool *terminal)
