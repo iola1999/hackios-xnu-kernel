@@ -571,7 +571,14 @@ goodix_any_contact_down(void)
 	return false;
 }
 
-#define GOODIX_PANEL_OFF_MS     250u    /* idle look interval while the panel is off; edges stay latched */
+/*
+ * Idle look interval while the panel is off. The latched edge only says that a report came; the
+ * chip keeps just its latest frame, so a look must come while the finger is still down, or a
+ * tap that went down and up between two looks reads as an empty frame and wakes nothing. The
+ * interval stays shorter than a light tap; each look is two TLMM register reads, with no SPI
+ * transfer unless an edge was latched.
+ */
+#define GOODIX_PANEL_OFF_MS     30u
 
 static bool goodix_panel_off;
 
@@ -652,7 +659,9 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			if (latency) {
 				annibale_tl("tl: c before %llu seen %llu read %llu\n", before, looked, read_at);
 			}
-		} else if (looked - last_poll_us >= GOODIX_FALLBACK_US) {
+		} else if (!(int_latched && __atomic_load_n(&goodix_panel_off, __ATOMIC_ACQUIRE)) &&
+		    looked - last_poll_us >= GOODIX_FALLBACK_US) {
+			/* with the panel off, the latched edge stands in for the fallback read */
 			chip_poll();
 			read_at = micros_now();
 			last_poll_us = read_at;
