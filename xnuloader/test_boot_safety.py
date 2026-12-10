@@ -372,6 +372,7 @@ class TestStandalonePackager(unittest.TestCase):
             self.assertEqual(entries['rdimage'], boot.read_bytes())
             self.assertEqual(entries['ramdisk'], helper.read_bytes())
             self.assertEqual(entries['kernel'], kernel.read_bytes())
+            self.assertEqual(entries['memsize'], b'340000000\0')
             self.assertNotIn('rdfile', entries)
             self.assertNotIn('rdres', entries)
             self.assertTrue(entries['cmdline'].endswith(b'\0'))

@@ -14,7 +14,7 @@ import sys
 
 MAX_RESIDENT_BOOT_BYTES = 64 * 1024 * 1024
 DEFAULT_IDENTITY = "v57"
-DEFAULT_MEMSIZE = "300000000"
+DEFAULT_MEMSIZE = "340000000"
 DEFAULT_CMDLINE = (
     "debug=0x10e rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 cpus=4 bootcpu=7 "
     "small_cores_after=0 adreno8=23 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 "
@@ -196,7 +196,7 @@ def main() -> int:
     parser.add_argument("--identity", default=DEFAULT_IDENTITY,
                         help="identity (v57 for iOS 26)")
     parser.add_argument("--memsize", default=DEFAULT_MEMSIZE,
-                        help="memsize in hex")
+                        help="memory window request cap in hex bytes (default: 13 GiB)")
     parser.add_argument("--wifi-mac-file", type=Path, help="factory Wi-Fi address imported from this phone")
     parser.add_argument("--cmdline", default=DEFAULT_CMDLINE,
                         help="boot arguments cmdline")

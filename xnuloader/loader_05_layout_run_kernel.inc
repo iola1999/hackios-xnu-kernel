@@ -412,7 +412,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		print("unexpected kernel layout\n");
 		return 0;
 	}
-	if (checkpoint != CHECKPOINT_SELFTEST) ui_boot_progress(8, "Allocating 12 GB physical memory window...", log_buf, log_len);
+	if (checkpoint != CHECKPOINT_SELFTEST) ui_boot_progress(8, "Allocating physical memory window...", log_buf, log_len);
 	if (!choose_window(&pi)) {
 		return 0;
 	}
