@@ -1127,7 +1127,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			if ((reason == 0 || reason == LOADER_RETURN_DEVICE_HELD) &&
 			    (loader_ctx[CTX_ELR] & ~0xffULL) == LOADER_INTENT_MAGIC) {
 				kernel_return_intent = loader_ctx[CTX_ELR] & 0xff;
-				print("iOS asked to %s\n", kernel_return_intent == LOADER_INTENT_POWEROFF ? "power off" : "restart");
+				print("iOS asked to %s\n", kernel_return_intent == LOADER_INTENT_POWEROFF ? "power off" :
+				    kernel_return_intent == LOADER_INTENT_GESTURE ? "wait here (five fingers on the screen)" : "restart");
 			}
 			set_result(kernel_resources_held ? "returned-held" : "returned", klog_len, 0);
 		}

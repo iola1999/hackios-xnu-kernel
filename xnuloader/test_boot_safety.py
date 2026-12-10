@@ -153,6 +153,7 @@ static void *running_live = NULL;
 static int kernel_resources_held = 0, firmware_fault = 0, held_irq_masked = 0;
 static int usb_connected = 1, skip_ufs_arbitration = 0;
 static uint64_t host_last_cmd = 0, fake_cntvct = 1000;
+static int boot_fallback_stay = 0;
 static char log_buf[4096];
 static uint32_t log_len = 0;
 static char last_result[64] = "early-exception 0 0xffffffff0071a42c0";
@@ -167,7 +168,8 @@ static int str_eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
 static int starts_with(const char *s, const char *p) { return strncmp(s, p, strlen(p)) == 0; }
 static void print(const char *fmt, ...) { (void)fmt; }
 static void wdt_pet(void) {}
-static void reboot(void) {}
+static int reboots;
+static void reboot(void) { reboots++; }
 static void clean_dcache(uint64_t s, uint64_t e) { (void)s; (void)e; }
 typedef struct { uint32_t media_id; uint32_t block_size; uint64_t last_block; } efi_media;
 typedef struct efi_block_io {
@@ -298,6 +300,26 @@ int main(void) {
     if (ui_boot_menu() != MENU_CHOICE_IOS) return 9;
     uint64_t plugged_secs = (fake_cntvct - t0) / 19200000ULL;
     if (plugged_secs < 15 || plugged_secs > 17) return 10;
+
+    /* Host silence restarts the fallback after 120 s, except after the five-finger gesture,
+     * where a person is there and the loader waits with no time limit. */
+    const uint64_t sec = 19200000ULL;
+    boot_fallback_stay = 0;
+    boot_fallback_enter();
+    reboots = 0;
+    fake_cntvct += 119 * sec;
+    boot_fallback_check();
+    if (reboots != 0) return 21;
+    fake_cntvct += 2 * sec;
+    boot_fallback_check();
+    if (reboots != 1) return 22;
+
+    boot_fallback_stay = 1;
+    boot_fallback_enter();
+    reboots = 0;
+    fake_cntvct += 3600 * sec;
+    boot_fallback_check();
+    if (reboots != 0) return 23;
 
     free(fb);
     return 0;

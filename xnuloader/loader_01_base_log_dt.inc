@@ -381,12 +381,14 @@ static int firmware_fault;              /* UEFI exception handler ran (set in ex
 /* Return stub x2; x3 identifies the device. Iris PAS9 uses code 9. */
 #define LOADER_RETURN_DEVICE_HELD 3
 
-/* Return stub x4 after reason 0 or 3: what iOS asked for when it ended the run, MAGIC with POWEROFF
- * or RESTART in the low byte (the kernel's copy is in osfmk/arm64/loader_return.c). Anything else
- * there means nothing asked: older kernels leave their TCR_EL1 in x4. */
+/* Return stub x4 after reason 0 or 3: what iOS asked for when it ended the run, MAGIC with POWEROFF,
+ * RESTART or GESTURE (five fingers held on the screen) in the low byte (the kernel's copy is in
+ * osfmk/arm64/loader_return.c). Anything else there means nothing asked: older kernels leave their
+ * TCR_EL1 in x4. */
 #define LOADER_INTENT_MAGIC     0x52455455524E0000ULL   /* "RETURN" */
 #define LOADER_INTENT_POWEROFF  1
 #define LOADER_INTENT_RESTART   2
+#define LOADER_INTENT_GESTURE   3
 
 /* PSCI return codes as the SMC Calling Convention spells them out, the way TF-A defines
  * them in include/lib/psci/psci.h (PSCI_RET_*). tools/test-loader-lifecycle.py asserts

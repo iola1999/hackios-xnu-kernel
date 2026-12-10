@@ -1021,7 +1021,8 @@ ui_draw_fault_banner(const char *status_line, const char *klog, uint64_t klog_le
 	ui_round_rect(card_x, top_y, card_w, card_h, 36, 3, UI_FAULT_BG, UI_FAULT_BORDER, UI_BG);
 	ui_round_rect(card_x + 20, top_y + 20, card_w - 40, 68, 22, 0, UI_FAULT_HDR_BG, UI_FAULT_HDR_BG, UI_FAULT_BG);
 
-	const char *hdr = "KERNEL FAULT / HUNG - FASTBOOT RECOVERY";
+	const char *hdr = boot_fallback_stay ? "BACK FROM IOS - STATUS AND KERNEL LOG" :
+	    "KERNEL FAULT / HUNG - FASTBOOT RECOVERY";
 	int hw = ui_measure_text_ex(hdr, 44, UI_AMOUNT_SCALE, 0);
 	ui_draw_text_ex(((int)SCREEN.width - hw) / 2, top_y + 38, hdr, UI_AMOUNT_SCALE, 44, UI_RED, UI_FAULT_HDR_BG, 0, 1);
 
@@ -1103,15 +1104,17 @@ boot_fallback_enter(void)
 	usb_menu_interrupted = 0;
 	if (SCREEN.base != 0) UI.ready = 1;
 	host_last_cmd = READ_SYSREG(CNTVCT_EL0);
-	ui_stage("BOOT FALLBACK - FASTBOOT MODE");
+	ui_stage(boot_fallback_stay ? "BACK FROM IOS - FASTBOOT MODE" : "BOOT FALLBACK - FASTBOOT MODE");
 	ui_draw_fault_banner(saved_status, (const char *)loader_ctx[CTX_LOG_PA], loader_ctx[CTX_LOG_LEN]);
 	UI.log_seen = log_len;
 }
 
+/* Two minutes of host silence restart the phone, so a run nobody watches comes back on its own.
+ * After the five-finger gesture a person is there: the loader waits for them instead. */
 static void
 boot_fallback_check(void)
 {
-	if (boot_fallback_active &&
+	if (boot_fallback_active && !boot_fallback_stay &&
 	    READ_SYSREG(CNTVCT_EL0) - host_last_cmd > 120 * READ_SYSREG(CNTFRQ_EL0)) {
 		reboot();
 	}

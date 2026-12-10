@@ -34,11 +34,12 @@ struct kernel_live { unsigned stop; };
 static struct kernel_live live;
 static const struct kernel_live *running_live;
 static int kernel_resources_held, firmware_fault, held_irq_masked;
-static int usb_menu_interrupted, boot_fallback_active, usb_out_lost, usb_in_lost;
+static int usb_menu_interrupted, boot_fallback_active, boot_fallback_stay, usb_out_lost, usb_in_lost;
 static int usb_connected = 1, wdt_armed = 1, usb_run_requested, boot_menu_active;
 static uint64_t kernel_return_intent;
 #define LOADER_INTENT_POWEROFF 1
 #define LOADER_INTENT_RESTART 2
+#define LOADER_INTENT_GESTURE 3
 #define PSCI_SYSTEM_OFF 0x84000008u
 static int64_t psci_call(uint64_t f, uint64_t a, uint64_t b, uint64_t c)
 { (void)f; (void)a; (void)b; (void)c; return -1; }
@@ -124,7 +125,8 @@ static void *USB = &live;
 static int usb_start(void) { return 1; }
 static void flush_log(void) {}
 static void usb_command_loop(void) { command_loops++; longjmp(entry_return, 1); }
-static int run_kernel(int cp, uint64_t n) { (void)cp; (void)n; kernels++; return 1; }
+static uint64_t next_intent;
+static int run_kernel(int cp, uint64_t n) { (void)cp; (void)n; kernels++; kernel_return_intent = next_intent; return 1; }
 '''
 
 SCENARIOS = r'''
@@ -201,7 +203,10 @@ int main(int argc, char **argv)
         fail_slot_switch = !strcmp(name, "android-switch-failed");
         int choice = !strcmp(name, "manual") ? MENU_CHOICE_FASTBOOT :
             (!strcmp(name, "android") || fail_slot_switch) ? MENU_CHOICE_ANDROID : MENU_CHOICE_IOS;
-        int have = !strcmp(name, "standalone") || fail_slot_switch;
+        int have = !strncmp(name, "standalone", 10) || fail_slot_switch;
+        /* no computer on USB after the run: restart; the five-finger gesture: wait, no time limit */
+        if (!strcmp(name, "standalone-alone")) usb_connected = 0;
+        if (!strcmp(name, "standalone-gesture")) next_intent = LOADER_INTENT_GESTURE;
         int usb_mode = !strcmp(name, "usb-mode");
         entry_active = 1;
         if (!setjmp(entry_return)) entry_after_menu(choice, have || usb_mode, usb_mode);
@@ -211,6 +216,11 @@ int main(int argc, char **argv)
         } else if (fail_slot_switch) {
             assert(!resets && !kernels && command_loops == 1 && usb_menu_interrupted);
             assert(!strcmp(last_result, "android-slot-failed"));
+        } else if (!strcmp(name, "standalone-alone")) {
+            assert(kernels == 1 && resets == 1 && !command_loops && !boot_fallback_active);
+        } else if (!strcmp(name, "standalone-gesture")) {
+            assert(kernels == 1 && command_loops == 1 && boot_fallback_active && boot_fallback_stay);
+            elapsed(86400); assert(!resets && pets == 1);
         } else if (have) {
             assert(kernels == 1 && command_loops == 1 && boot_fallback_active);
             elapsed(181); assert(resets == 1 && !pets);
@@ -247,7 +257,7 @@ def harness(sources):
 
 CASES = ['recovery', 'fallback', 'unselected', 'ownership', 'menu-draw', 'menu-poll',
          'menu-query', 'menu-takeover', 'menu-run', 'run-revokes', 'manual', 'android', 'android-switch-failed',
-         'standalone', 'loader-only', 'usb-mode']
+         'standalone', 'loader-only', 'usb-mode', 'standalone-alone', 'standalone-gesture']
 
 
 def run(sources, path):

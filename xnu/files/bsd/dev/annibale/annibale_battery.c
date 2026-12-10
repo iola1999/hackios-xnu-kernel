@@ -836,6 +836,27 @@ usb_host_link(uint32_t dctl, uint32_t dsts)
 }
 
 /*
+ * Whether a computer is on the USB link now, by the controller's own registers as above; the
+ * loader's record of the cable can be older than the run. *link gets DSTS.USBLNKST, or 0xff
+ * when the controller is not mapped (battery=0): then nothing can be told, and true is answered.
+ */
+bool annibale_usb_host_attached(uint32_t *link);
+
+bool
+annibale_usb_host_attached(uint32_t *link)
+{
+	if (dwc3_dev == 0) {
+		*link = 0xff;
+		return true;
+	}
+	uint32_t dctl = *(volatile uint32_t *)(dwc3_dev + 0x704);
+	uint32_t dsts = *(volatile uint32_t *)(dwc3_dev + 0x70c);
+
+	*link = (dsts >> 18) & 0x0fu;
+	return usb_host_link(dctl, dsts);
+}
+
+/*
  * Whether a supply is attached. The charger is the audio DSP's (its PMIH010X peripherals belong to
  * system 4), so its own VBUS measurement (MCA 0x20002) decides while the DSP answers for it: VBUS_NOW
  * when it answered this sample's request, VBUS_KNOWN within MCA_RECENT_NS. Without a recent answer, a

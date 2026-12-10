@@ -5,11 +5,14 @@
 
 /*
  * Explicit Fastboot residency feeds the watchdog while resources are idle and USB endpoints
- * remain usable, including with the cable unplugged. Other states retain the host-silence
- * deadline. A running kernel feeds it on its own (hv_wdt_pet), whatever the host does.
+ * remain usable, including with the cable unplugged. So does the fallback after a five-finger
+ * return (boot_fallback_stay): only a person can make that gesture, and they restart the phone
+ * themselves or from the computer. Other states retain the host-silence deadline. A running
+ * kernel feeds it on its own (hv_wdt_pet), whatever the host does.
  */
 #define HOST_SILENCE_SECONDS 180
 static uint64_t host_last_cmd;
+static int boot_fallback_stay;
 static int fastboot_idle_resident(void);
 
 #define VIRT_WDT_CONTROL   0x86000005u
@@ -48,7 +51,7 @@ wdt_pet(void)
 	if (running_live != NULL) {
 		host_last_cmd = READ_SYSREG(CNTVCT_EL0);
 	}
-	if (wdt_armed && (fastboot_idle_resident() ||
+	if (wdt_armed && (fastboot_idle_resident() || boot_fallback_stay ||
 	    READ_SYSREG(CNTVCT_EL0) - host_last_cmd < HOST_SILENCE_SECONDS * READ_SYSREG(CNTFRQ_EL0))) {
 		smc_call(VIRT_WDT_PET, 0, 0, NULL, NULL);
 	}

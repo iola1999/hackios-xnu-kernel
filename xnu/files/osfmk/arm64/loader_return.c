@@ -626,13 +626,16 @@ static_kvtophys(const void *va)
 /*
  * What iOS asked for when it ended the run (loader_return_for), for the loader in the return
  * stub's x4, which carries nothing else on an orderly return: LOADER_INTENT_MAGIC with
- * LOADER_INTENT_POWEROFF or LOADER_INTENT_RESTART in the low byte (xnuloader's copy of these is
- * in loader_01_base_log_dt.inc).  A loader started from its menu then powers the phone off or
- * restarts it; one the host started keeps its command loop.  0: nothing asked.
+ * LOADER_INTENT_POWEROFF, LOADER_INTENT_RESTART or LOADER_INTENT_GESTURE in the low byte
+ * (xnuloader's copy of these is in loader_01_base_log_dt.inc).  A loader started from its menu
+ * then powers the phone off or restarts it, or, for the five-finger gesture, waits in Fastboot
+ * for the person and the computer with no time limit; one the host started keeps its command
+ * loop.  0: nothing asked.
  */
 #define LOADER_INTENT_MAGIC     0x52455455524E0000ULL   /* "RETURN" */
 #define LOADER_INTENT_POWEROFF  1
 #define LOADER_INTENT_RESTART   2
+#define LOADER_INTENT_GESTURE   3
 static uint64_t loader_return_intent;
 
 /*
@@ -858,6 +861,16 @@ void
 loader_return_for(bool poweroff)
 {
 	loader_return_intent = LOADER_INTENT_MAGIC | (poweroff ? LOADER_INTENT_POWEROFF : LOADER_INTENT_RESTART);
+	loader_return();
+}
+
+/* A person held five fingers on the screen: the loader is told so, then the run ends as loader_return does. */
+void loader_return_by_gesture(void);
+
+void
+loader_return_by_gesture(void)
+{
+	loader_return_intent = LOADER_INTENT_MAGIC | LOADER_INTENT_GESTURE;
 	loader_return();
 }
 
