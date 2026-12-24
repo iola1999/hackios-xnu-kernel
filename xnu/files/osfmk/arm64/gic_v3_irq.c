@@ -289,16 +289,36 @@ gic_v3_spi_forget(uint32_t intid)
 }
 
 /*
- * A driver takes an SPI: edge- or level-triggered, Group 1, the default priority, routed to the
- * processor this runs on, and enabled. The handler runs in interrupt context, with interrupts off,
- * before the interrupt is ended; for a level-triggered one it has to quiet the source or mask the
- * interrupt (gic_v3_spi_mask()). Thread context.
+ * Pick an online cluster-0 (medium) core for SPI routing when one is present: cluster 1
+ * (the fast cores on SM8750) is parked by cpufreq_park so it can stay in CL5, and pinning
+ * an active SPI such as ADSP IPCC to a parked fast core wakes cluster 1 out of CL5 on
+ * every interrupt. Falls back to the calling processor when no cluster-0 core is online.
+ */
+static uint64_t
+gic_spi_default_route(void)
+{
+	int last = ml_get_max_cpu_number();
+
+	for (int i = 0; i <= last && i < MAX_CPUS; i++) {
+		cpu_data_t *c = cpu_datap(i);
+
+		if (c != NULL && gicr_cpu_base[i] != 0 && ((c->cpu_phys_id >> 16) & 0xffu) == 0u) {
+			return (uint64_t)c->cpu_phys_id & 0x00ffffffull;
+		}
+	}
+	return __builtin_arm_rsr64("MPIDR_EL1") & 0xff00ffffffull;
+}
+
+/*
+ * A driver takes an SPI: edge- or level-triggered, Group 1, the default priority, routed to an
+ * online cluster-0 processor (or the calling processor if none), and enabled. The handler runs
+ * in interrupt context, with interrupts off, before the interrupt is ended; for a level-triggered
+ * one it has to quiet the source or mask the interrupt (gic_v3_spi_mask()). Thread context.
  */
 kern_return_t
 gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context)
 {
-	uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
-	uint64_t route = mpidr & 0xff00ffffffull;
+	uint64_t route = gic_spi_default_route();
 	struct gic_spi *slot = NULL;
 	uint32_t config;
 

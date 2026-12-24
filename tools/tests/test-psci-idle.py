@@ -153,7 +153,8 @@ static void reset_state(void) {
     psci_stat_residency_feat = psci_stat_count_feat = -1;
     psci_sleep_lock = psci_asleep = 0;
 #define CLEAR(x) memset(x, 0, sizeof(x))
-    CLEAR(psci_c4_min_ticks); CLEAR(psci_wake_at); CLEAR(psci_cluster_down); CLEAR(psci_refusals); CLEAR(psci_ask_again);
+    CLEAR(psci_c4_min_ticks); CLEAR(psci_wake_at); CLEAR(psci_cluster_down); CLEAR(psci_refusals);
+    CLEAR(psci_cl5_short); CLEAR(psci_cl5_short_hold); CLEAR(psci_ask_again);
     CLEAR(psci_c4_count); CLEAR(psci_c4_ticks); CLEAR(psci_c4_err_count); CLEAR(psci_cl5_count);
     CLEAR(psci_cl5_denied_count); CLEAR(psci_cl5_err_count); CLEAR(psci_ss3_count); CLEAR(psci_ss3_denied_count);
     CLEAR(g_cpus); CLEAR(psci_wakers);
@@ -197,6 +198,8 @@ static int64_t nested(uint64_t state) {
         g_cpus[g_cur_cpu].rtcPop = g_now + g_order[at].us * 1000ULL;
         psci_smp_cpu_idle();
         g_cur_cpu = saved;
+    } else {
+        g_now += g_suspend_elapsed;
     }
     return 0;
 }
@@ -428,6 +431,7 @@ int main(void) {
 
     /* 8. A system state that is refused leaves the cluster its own, and is not asked for again at once. */
     g_tick = 1000;
+    g_suspend_elapsed = 9500000ULL; /* 9.5 ms: >= 9.144 ms CL5 min-residency, < 10 ms SS3 refusal holdoff */
     GO(refuse_system, 90000, 90000, 90000, 90000);
     assert(g_asked_n == 3u + 5 + 1 && g_asked[7] == 0x0200c354u && g_asked[8] == 0x01000054u);
     assert(psci_ss3_denied_count[1] == 1 && psci_refusals[2] == 1 && psci_refusals[1] == 0);
@@ -450,6 +454,7 @@ int main(void) {
     assert(g_asked_n == 4 && g_asked[3] == 0x01000054u && psci_cl5_count[1] == count + 1);
     assert(psci_cl5_denied_count[1] == denied && psci_refusals[1] == 0);
     /* refused to the end: the core sleeps alone, and the cluster waits 10 ms, then 20 */
+    g_suspend_elapsed = 0;
     for (unsigned round = 0; round < 2; round++) {
         g_refuse = 5;
         GO(refuse, 90000, 90000);
@@ -462,6 +467,7 @@ int main(void) {
         g_now += 1000000ULL;
     }
     assert(psci_cl5_denied_count[1] == denied + 2 && psci_smp_idle_depth() == PSCI_DEPTH_SYSTEM);
+    g_suspend_elapsed = 10000000ULL;
     GO(NULL, 90000, 90000);
     assert(g_asked[1] == 0x01000054u && psci_refusals[1] == 0);
     /* work that arrived meanwhile ends the questions and is no refusal */
@@ -470,14 +476,43 @@ int main(void) {
     n = psci_smp_report(report, sizeof(report));
     assert(n > 0 && strstr(report, "psci_idle 3 ") != NULL);
 
-    /* 10. An error of a cluster state takes it and the one above out of use, the core's own stays. */
+    /* 10. Repeated short non-timer CL5 wakeups hold off CL5 on that cluster until residency recovers. */
+    reset_state();
+    g_psci_idle_arg = 3;
+    psci_smp_init();
+    g_suspend_elapsed = 3000000ULL; /* 3 ms < 9.144 ms CL5 min-residency */
+    GO(NULL, 90000, 90000);
+    assert(g_asked[1] == 0x01000054u && psci_cl5_short[1] == 1);
+    /* First short wake does not hold off CL5 yet; second consecutive short wake engages 50 ms holdoff. */
+    GO(NULL, 90000, 90000);
+    assert(g_asked[1] == 0x01000054u && psci_cl5_short[1] == 0 && psci_cl5_short_hold[1] == 1);
+    GO(NULL, 90000, 90000);
+    assert(g_asked[1] == 0x4u);
+    g_now += 40000000ULL; /* 40 ms: still inside 50 ms holdoff */
+    GO(NULL, 90000, 90000);
+    assert(g_asked[1] == 0x4u);
+    g_now += 15000000ULL; /* past 50 ms: probe CL5 again; 2 more short stays double holdoff to 100 ms */
+    GO(NULL, 90000, 90000);
+    assert(g_asked[1] == 0x01000054u);
+    GO(NULL, 90000, 90000);
+    assert(g_asked[1] == 0x01000054u && psci_cl5_short_hold[1] == 2);
+    GO(NULL, 90000, 90000);
+    assert(g_asked[1] == 0x4u);
+    g_now += 105000000ULL; /* past 100 ms: a normal >= 9.144 ms stay clears backoff */
+    g_suspend_elapsed = 10000000ULL;
+    GO(NULL, 90000, 90000);
+    assert(g_asked[1] == 0x01000054u && psci_cl5_short[1] == 0 && psci_cl5_short_hold[1] == 0);
+    GO(NULL, 90000, 90000);
+    assert(g_asked[1] == 0x01000054u);
+
+    /* 11. An error of a cluster state takes it and the one above out of use, the core's own stays. */
     GO(break_cluster, 90000, 90000);
     assert(g_asked_n == 3 && g_asked[2] == 0x4u && psci_cl5_err_count[1] == 1);
     assert(psci_smp_idle_depth() == PSCI_DEPTH_CORE);
     GO(NULL, 90000, 90000);
     assert(g_asked[1] == 0x4u);
 
-    puts("PSCI idle states (C4, CL5 of both clusters, SS3, residency, refusals, errors, report): PASS");
+    puts("PSCI idle states (C4, CL5 of both clusters, SS3, residency, refusals, short-wake holdoff, errors, report): PASS");
     return 0;
 }
 '''

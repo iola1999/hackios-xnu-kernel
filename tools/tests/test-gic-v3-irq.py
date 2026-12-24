@@ -19,9 +19,19 @@ HARNESS = r"""
 #define TRUE true
 #define ISB_SY 0
 #define __builtin_arm_isb(...) ((void)0)
-#define __builtin_arm_rsr64(reg) read_iar()
+#define __builtin_arm_rsr64(reg) (strcmp((reg), "MPIDR_EL1") == 0 ? test_mpidr : read_iar())
 #define __builtin_arm_wsr64(reg, value) write_eoir(value)
 #define os_atomic_inc(ptr, order) (++*(ptr))
+#define MAX_CPUS 8
+
+typedef struct { uint32_t cpu_phys_id; } cpu_data_t;
+static cpu_data_t route_cpus[MAX_CPUS];
+static uintptr_t gicr_cpu_base[MAX_CPUS];
+static int route_max_cpu = 5;
+static uint64_t test_mpidr = 0x80010100ull;
+
+static int ml_get_max_cpu_number(void) { return route_max_cpu; }
+static cpu_data_t *cpu_datap(int cpu) { return (cpu >= 0 && cpu <= route_max_cpu) ? &route_cpus[cpu] : NULL; }
 
 static uint64_t gic_active_iar[1], gic_unhandled_count, gic_unhandled_lpis[1];
 static uint32_t gic_last_unhandled, masked, owned_lpi;
@@ -102,6 +112,22 @@ int main(void)
     gic_irq_handler(0, 0, 0, 0);
     assert(reads == 3 && completions == 2 && eoir[0] == 8227 && eoir[1] == 27 && lpi_calls == 1);
     assert(timers == 2 && gic_unhandled_lpis[0] == 1 && gic_active_iar[0] == 0);
+
+    /* SPI routing prefers an online cluster-0 core even when called from a cluster-1 fast core. */
+    route_cpus[0].cpu_phys_id = 0x10000u; gicr_cpu_base[0] = 0x1000;
+    route_cpus[1].cpu_phys_id = 0x10100u; gicr_cpu_base[1] = 0x2000;
+    route_cpus[2].cpu_phys_id = 0x00500u; gicr_cpu_base[2] = 0;      /* cluster-0 but not online yet */
+    route_cpus[3].cpu_phys_id = 0x00400u; gicr_cpu_base[3] = 0x3000; /* online cluster-0 core */
+    route_max_cpu = 3;
+    test_mpidr = 0x80010100ull;
+    assert(gic_spi_default_route() == 0x00400ull);
+    /* K90 layout: CPU 0 is cluster-0 0x500 and is chosen immediately. */
+    route_cpus[0].cpu_phys_id = 0x00500u; gicr_cpu_base[0] = 0x1000;
+    assert(gic_spi_default_route() == 0x00500ull);
+    /* Fast-cores-only topology falls back to caller MPIDR affinity. */
+    route_cpus[0].cpu_phys_id = 0x10000u;
+    route_cpus[3].cpu_phys_id = 0x10200u;
+    assert(gic_spi_default_route() == 0x010100ull);
 }
 """
 
@@ -116,7 +142,8 @@ def function(signature):
 with tempfile.TemporaryDirectory() as directory:
     fixture = Path(directory) / "irq.c"
     binary = fixture.with_suffix("")
-    fixture.write_text(macros + "\n" + HARNESS + function("static void\ngic_irq_handler(") + CASES)
+    fixture.write_text(macros + "\n" + HARNESS + function("static uint64_t\ngic_spi_default_route(") +
+                       function("static void\ngic_irq_handler(") + CASES)
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",
                     str(fixture), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

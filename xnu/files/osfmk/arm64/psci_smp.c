@@ -74,6 +74,8 @@
 #define PSCI_LOOK_MS            3u              /* a refusal that ends by itself: the first look after it, then twice as long */
 #define PSCI_INTERRUPTED        1               /* psci_suspend_patiently(): stopped asking */
 #define PSCI_HOLDOFF_US         10000u          /* after a refusal, doubled with each one up to 1.28 s */
+#define PSCI_CL5_SHORT_STREAK   2u              /* consecutive CL5 stays under min-residency before holding off */
+#define PSCI_CL5_SHORT_HOLD_US  50000u          /* initial CL5 holdoff after short non-timer wakes (up to 400 ms) */
 #define PSCI_AFFINITY_OFF       1
 #define PSCI_WAKERS             16
 #define PSCI_LOADER_CLUSTER     0u              /* with the core the boot loader keeps, which is none of the kernel's */
@@ -115,6 +117,7 @@ static int32_t  psci_stat_count_feat = PSCI_RET_NOT_SUPPORTED;
 static uint64_t psci_c4_min_ticks[2];           /* [0]=cluster0 (560 us), [1]=cluster1 (686 us) */
 extern int      setPop(uint64_t time);          /* osfmk/arm/rtclock.c: this processor's timer */
 static uint64_t psci_cl5_min_ticks, psci_ss3_min_ticks, psci_retry_ticks, psci_holdoff_ticks, psci_look_ticks;
+static uint64_t psci_cl5_short_hold_ticks;
 
 /* Who sleeps, for the last one of a cluster and of them all to ask for more than its own sleep. */
 static uint32_t psci_sleep_lock;
@@ -124,6 +127,8 @@ static bool     psci_cluster_down[2];           /* the firmware accepted a clust
 static int      psci_asker[3];                  /* the last one to have asked for each cluster's state, and the system's */
 static uint32_t psci_looks;                     /* since the system last slept: refusals that were to end soon */
 static uint32_t psci_refusals[3];               /* in a row, of each cluster's state and of the system's */
+static uint32_t psci_cl5_short[2];              /* consecutive CL5 stays shorter than min-residency, per cluster */
+static uint32_t psci_cl5_short_hold[2];         /* backoff exponent for short-wake CL5 holdoff, per cluster */
 static uint64_t psci_ask_again[3];
 static bool     (*psci_system_may_sleep)(bool *soon);
 static void     (*psci_system_woken)(void);
@@ -214,6 +219,8 @@ psci_smp_init(void)
 			nanoseconds_to_absolutetime((uint64_t)PSCI_RETRY_US * NSEC_PER_USEC, &psci_retry_ticks);
 			nanoseconds_to_absolutetime(PSCI_LOOK_MS * NSEC_PER_MSEC, &psci_look_ticks);
 			nanoseconds_to_absolutetime((uint64_t)PSCI_HOLDOFF_US * NSEC_PER_USEC, &psci_holdoff_ticks);
+			nanoseconds_to_absolutetime((uint64_t)PSCI_CL5_SHORT_HOLD_US * NSEC_PER_USEC,
+			    &psci_cl5_short_hold_ticks);
 			psci_idle_possible = true;
 			if ((f & 1u) != 0u && (f & 2u) != 0u) {
 				int64_t mode_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_SET_SUSPEND_MODE, 0, 0);
@@ -479,9 +486,32 @@ psci_smp_cpu_idle(void)
 		status = (int32_t)psci_call(PSCI_CPU_SUSPEND, states[ask], 0, 0);
 	}
 
+	uint64_t woke = mach_absolute_time();
+
 	psci_sleep_lock_acquire();
 	psci_asleep &= ~(1u << cpu);
 	psci_cluster_down[cluster] = false;
+	if (status == 0 && ask == PSCI_DEPTH_CLUSTER) {
+		uint64_t stayed = woke > start ? woke - start : 0;
+
+		if (stayed >= psci_cl5_min_ticks) {
+			psci_cl5_short[cluster] = 0;
+			psci_cl5_short_hold[cluster] = 0;
+		} else if (stayed > 0 && ++psci_cl5_short[cluster] >= PSCI_CL5_SHORT_STREAK) {
+			uint64_t until = woke + (psci_cl5_short_hold_ticks << MIN(psci_cl5_short_hold[cluster], 3u));
+
+			if (until > psci_ask_again[cluster]) {
+				psci_ask_again[cluster] = until;
+			}
+			if (psci_cl5_short_hold[cluster] < 3u) {
+				psci_cl5_short_hold[cluster]++;
+			}
+			psci_cl5_short[cluster] = 0;
+		}
+	} else if (status == 0 && ask == PSCI_DEPTH_SYSTEM) {
+		psci_cl5_short[cluster] = 0;
+		psci_cl5_short_hold[cluster] = 0;
+	}
 	if (psci_system_down) {
 		psci_system_down = false;
 		loader_live_let_system_sleep(false);
