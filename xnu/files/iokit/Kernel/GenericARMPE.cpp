@@ -259,6 +259,32 @@ publishHapticsNode(IORegistryEntry * dtRoot)
 	OSSafeReleaseNULL(existing);
 }
 
+/*
+ * MobileGestalt's DeviceSupportsTapToWake: a "multi-touch" node anywhere below /arm-io with the property
+ * ttw-supported (the iPhone's is /arm-io/mtp/iop-mtp-nub/multi-touch). Without it SpringBoard's
+ * SBTapToWakeController turns its gesture recognizer off, and a tap on the dark screen does nothing.
+ */
+static void
+publishTouchNode(void)
+{
+	uint32_t touchscreen = 0;
+
+	if (!PE_parse_boot_argn("touchscreen", &touchscreen, sizeof(touchscreen)) || touchscreen == 0) {
+		return;         /* only the phone's touch screen (annibale_goodix.c) reports taps while dark */
+	}
+	IORegistryEntry * io = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+	IORegistryEntry * touch = io != NULL ? new IORegistryEntry : NULL;
+
+	if (touch != NULL && touch->init()) {
+		touch->setName("multi-touch", gIODTPlane);
+		touch->setName("multi-touch");
+		touch->setProperty("ttw-supported", kOSBooleanTrue);
+		touch->attachToParent(io, gIODTPlane);
+	}
+	OSSafeReleaseNULL(touch);
+	OSSafeReleaseNULL(io);
+}
+
 static void
 publishDefaultsNode(IORegistryEntry * dtRoot)
 {
@@ -372,6 +398,7 @@ GenericARMPE::start(IOService * provider)
 
 	publishWifiAddress();
 	publishHapticsNode(provider);
+	publishTouchNode();
 	publishDefaultsNode(provider);
 	/* BSD looks the platform expert up by class (IOSecureBSDRoot). */
 	registerService();

@@ -1290,13 +1290,15 @@ apfs_extentref_open(struct apfs_vol *vol, struct apfs_btree *tree)
 /*
  * Where a seek is going: (obj_id, type), and for a directory record also the word that
  * holds its name's hash and length (with_nlh) -- the records of one directory sort by
- * that word, then by name.
+ * that word, then by name.  A file extent sorts by its offset in the file (with_off).
  */
 struct seek_target {
 	uint64_t obj_id;
 	uint8_t  type;
 	bool     with_nlh;
+	bool     with_off;
 	uint32_t nlh;
+	uint64_t off;
 };
 
 /* Below 0: the key sorts before the target; 0 or more: at it or after. */
@@ -1313,6 +1315,9 @@ seek_cmp(const uint8_t *k, uint16_t kl, const struct seek_target *t)
 		return type < t->type ? -1 : 1;
 	}
 	if (t->with_nlh && kl >= 12 && le32(k + 8) < t->nlh) {
+		return -1;
+	}
+	if (t->with_off && kl >= 16 && le64(k + 8) < t->off) {
 		return -1;
 	}
 	return 0;
@@ -2167,169 +2172,7 @@ apfs_xattr_read(struct apfs_vol *vol, uint64_t obj_id, const char *name, void *b
 
 /* ------------------------------------------------------------------ contents */
 
-/*
- * The extents of one stream, in order: the file-system tree's records of it, or on a sealed
- * volume its entries in the extent tree (key: stream id and logical offset; value: length
- * with flags, and the first block).  ext_begin(..., off, ...) starts at the extent that may
- * reach `off`, or earlier.
- */
-struct ext_iter {
-	struct apfs_cursor cur;
-	uint64_t           id;
-	bool               fext;
-};
-
-static int
-fext_seek(struct apfs_btree *tree, uint64_t id, uint64_t off, struct apfs_cursor *cur)
-{
-	const uint8_t *blk;
-	struct node n;
-	uint64_t addr = tree->root;
-	int error;
-
-	memset(cur, 0, sizeof(*cur));
-	cur->tree = tree;
-	error = node_at(tree, addr, &blk, &n);
-	if (error) {
-		return error;
-	}
-	for (;;) {
-		uint32_t lo = 0, hi = n.nkeys, pick;
-
-		if (cur->depth >= APFS_MAX_LEVELS) {
-			return EIO;
-		}
-		cur->node[cur->depth] = addr;
-		if (n.nkeys == 0) {
-			cur->done = true;
-			return 0;
-		}
-		/* the last entry at or before (id, off), by halving */
-		while (lo < hi) {
-			uint32_t mid = lo + (hi - lo) / 2;
-			const uint8_t *k, *v;
-			uint16_t kl, vl;
-
-			error = node_entry(tree, &n, mid, &k, &kl, &v, &vl);
-			if (error) {
-				return error;
-			}
-			if (kl < 16) {
-				return EIO;
-			}
-			if (le64(k) < id || (le64(k) == id && le64(k + 8) <= off)) {
-				lo = mid + 1;
-			} else {
-				hi = mid;
-			}
-		}
-		pick = lo > 0 ? lo - 1 : 0;
-		cur->index[cur->depth] = pick;
-		if (n.leaf) {
-			return 0;
-		}
-		error = node_child_addr(tree, &n, pick, &addr, NULL);
-		if (error) {
-			return error;
-		}
-		if (cur->depth + 1 >= APFS_MAX_LEVELS) {
-			return EIO;
-		}
-		cur->depth++;
-		error = node_at(tree, addr, &blk, &n);
-		if (error) {
-			return error;
-		}
-	}
-}
-
-static int
-ext_begin(struct apfs_vol *vol, uint64_t id, uint64_t off, struct ext_iter *it)
-{
-	it->id = id;
-	it->fext = vol->has_fext;
-	if (it->fext) {
-		return fext_seek(&vol->fext, id, off, &it->cur);
-	}
-	return apfs_seek(&vol->tree, id, APFS_TYPE_FILE_EXTENT, &it->cur);
-}
-
-/* The next extent; ENOENT after the last. */
-static int
-ext_next(struct ext_iter *it, uint64_t *logical, uint64_t *length, uint64_t *phys)
-{
-	struct apfs_rec rec;
-	int error;
-
-	for (;;) {
-		error = apfs_cursor_next(&it->cur, &rec);
-		if (error) {
-			return error;
-		}
-		if (it->fext) {
-			uint64_t id;
-
-			if (rec.key_len < 16 || rec.val == NULL || rec.val_len < 16) {
-				return EIO;
-			}
-			id = le64(rec.key);
-			if (id < it->id) {
-				continue;       /* (the seek may land on the stream before) */
-			}
-			if (id > it->id) {
-				return ENOENT;
-			}
-		} else {
-			if (rec.obj_id != it->id || rec.type != APFS_TYPE_FILE_EXTENT) {
-				return ENOENT;
-			}
-			if (rec.key_len < 16 || rec.val == NULL || rec.val_len < 24) {
-				return EIO;
-			}
-		}
-		*logical = le64(rec.key + 8);
-		*length = le64(rec.val) & APFS_J_FILE_EXTENT_LEN_MASK;
-		*phys = le64(rec.val + 8);
-		return 0;
-	}
-}
-
-int
-apfs_extent_at(struct apfs_vol *vol, uint64_t stream_id, uint64_t off,
-    struct apfs_extent *ext)
-{
-	struct ext_iter it;
-	uint64_t logical, length, phys;
-	int error;
-
-	error = ext_begin(vol, stream_id, off, &it);
-	if (error) {
-		return error;
-	}
-	/*
-	 * The seek lands at or before the extent wanted (a tree keyed by offset cannot be
-	 * asked for "the one containing"), so step forward until one covers `off`.
-	 */
-	for (;;) {
-		error = ext_next(&it, &logical, &length, &phys);
-		if (error) {
-			return error;
-		}
-		if (length == 0 || (length % vol->nx->block_size) != 0 ||
-		    (logical % vol->nx->block_size) != 0) {
-			return EIO;     /* an extent of APFS begins and ends on a block */
-		}
-		if (off < logical) {
-			return ENOENT;          /* a gap in the records: not a hole, damage */
-		}
-		if (off < logical + length) {
-			ext->logical = logical;
-			ext->length = length;
-			ext->phys = phys;
-			return 0;
-		}
-	}
-}
+#include "apfs_lib_extent.inc"
 
 int
 apfs_file_in_place(struct apfs_vol *vol, const struct apfs_inode *ino, uint64_t *addr)

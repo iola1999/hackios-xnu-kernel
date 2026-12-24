@@ -582,6 +582,8 @@ apfs_dirstat_enable(struct apfs_mount *am, uint64_t id)
  * Recursive directory statistics for APFS_IOC_GET_DIR_STATS.  Computed on demand without setting
  * on-disk APFS_INODE_MAINTAIN_DIR_STATS (which requires matching APFS_TYPE_DIR_STATS B-tree records
  * for fsck_apfs); child ids are collected before apfs_inode_get so apfs_readdir's cursor stays valid.
+ * The volume's lock is taken for one listing or one inode at a time: a tree of thousands of files takes
+ * seconds, and everything else on the volume waits for it. One that changes meanwhile is counted as found.
  */
 static int
 apfs_dir_stats_compute(struct apfs_mount *am, struct apfs_node *an, struct apfs_dir_stats *out)
@@ -608,6 +610,7 @@ apfs_dir_stats_compute(struct apfs_mount *am, struct apfs_node *an, struct apfs_
 		kfree_data(wk, sizeof(*wk));
 		return error;
 	}
+	apfs_unlock_shared(am);
 	bs = am->am_nx.block_size != 0 ? am->am_nx.block_size : 4096;
 	gen = 1 + (uint64_t)ino.write_gen;
 	wk->dirs[qtail++] = an->an_id;
@@ -615,13 +618,18 @@ apfs_dir_stats_compute(struct apfs_mount *am, struct apfs_node *an, struct apfs_
 		uint64_t dir_id = wk->dirs[qhead++];
 
 		wk->nchild = 0;
+		apfs_lock_shared(am);
 		error = apfs_readdir(&am->am_vol, dir_id, apfs_dirstat_collect, wk);
+		apfs_unlock_shared(am);
 		if (error != 0) {
 			break;
 		}
 		for (uint32_t i = 0; i < wk->nchild && num_children < APFS_DIRSTAT_NODES_MAX; i++) {
 			num_children++;
-			if (apfs_inode_get(&am->am_vol, wk->child_ids[i], &cino) != 0) {
+			apfs_lock_shared(am);
+			int missing = apfs_inode_get(&am->am_vol, wk->child_ids[i], &cino);
+			apfs_unlock_shared(am);
+			if (missing != 0) {
 				continue;
 			}
 			gen += (uint64_t)cino.write_gen + 1;
@@ -638,7 +646,6 @@ apfs_dir_stats_compute(struct apfs_mount *am, struct apfs_node *an, struct apfs_
 			}
 		}
 	}
-	apfs_unlock_shared(am);
 	kfree_data(wk, sizeof(*wk));
 	if (error != 0) {
 		return error;
