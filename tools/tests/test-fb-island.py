@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Host tests for the resting Dynamic Island mask (MiniFramebufferIsland.h) and where the driver applies it.
 
-1. The header alone (C, ASan+UBSan): the 1206x2622 display's resting island at 415,43, 376x108,
-   radius 54 (matching iOS's 376 px sensorRegionSize width and inset 1 display px vertically inside 42..152); none on 1125x2436; a grid pixel's middle is sample_at()'s, taken from MiniFramebufferRows.inc; on the panel
+1. The header alone (C, ASan+UBSan): the 1206x2622 display's resting island at 415,44, 376x107,
+   radius 53.5 (matching iOS's 376 px sensorRegionSize width, inset 2 px top / 1 px bottom inside 42..152); none on 1125x2436; a grid pixel's middle is sample_at()'s, taken from MiniFramebufferRows.inc; on the panel
    (1156x2510) and on the fb_dpu_scale copy (1206x2622) every pixel's cover is within 8/255 (half a
    step of 16 samples a side) of a floating-point reference sampled 64x64, and the box, symmetry, area, top and side edges hold; BGRA
    and l10r arithmetic; a hole rectangle given at build time (synthetic values, test only) joins the
@@ -60,7 +60,7 @@ static double ref_cover(uint32_t gw, uint32_t gh, int gx, int gy) {
         double y = (gy + (v + 0.5) / 64) * H / gh;
         for (int u = 0; u < 64; u++) {
             double x = (gx + (u + 0.5) / 64) * W / gw;
-            n += ref_in(415, 43, 791, 151, x, y) || ref_in(hl, ht, hr, hb, x, y);
+            n += ref_in(415, 44, 791, 151, x, y) || ref_in(hl, ht, hr, hb, x, y);
         }
     }
     return n * 255.0 / 4096;
@@ -113,9 +113,9 @@ static void check_against_reference(const struct fb_island_mask *m, const char *
 static void test_geometry(void) {
     struct fb_island_shape s;
     assert(fb_island_shape_for_display(1206, 2622, &s));
-    assert(s.island.l == 415 * Q && s.island.t == 43 * Q && s.island.r == 791 * Q && s.island.b == 151 * Q);
-    assert(s.island.radius == 54 * Q);
-    assert(s.island.t == (42 + FB_ISLAND_V_INSET) * Q && s.island.b == (152 - FB_ISLAND_V_INSET) * Q);
+    assert(s.island.l == 415 * Q && s.island.t == 44 * Q && s.island.r == 791 * Q && s.island.b == 151 * Q);
+    assert(s.island.radius == 107 * Q / 2);
+    assert(s.island.t == (42 + FB_ISLAND_TOP_INSET) * Q && s.island.b == (152 - FB_ISLAND_BOTTOM_INSET) * Q);
     assert(!fb_island_shape_for_display(1125, 2436, &s));
     assert(!fb_island_shape_for_display(1156, 2510, &s));
     /* the samples of a grid pixel sit evenly about the middle the scaling gives it: sample_at() + 128 in
@@ -132,18 +132,18 @@ static void test_geometry(void) {
             }
         }
     }
-    printf("  [PASS] geometry 415,43 376x108 r54 (376 wide, inset 1px vertically inside 415,42 376x110) on 1206x2622 only; samples centred on sample_at() + 128\n");
+    printf("  [PASS] geometry 415,44 376x107 r53.5 (376 wide, inset 2px top / 1px bottom inside 415,42 376x110) on 1206x2622 only; samples centred on sample_at() + 128\n");
 }
 
 #ifndef HOLE_TEST
 static void test_panel(void) {
     struct fb_island_mask m = build(1156, 2510);
-    assert(m.x0 == 397 && m.y0 == 41 && m.w == 362 && m.h == 104);
+    assert(m.x0 == 397 && m.y0 == 42 && m.w == 362 && m.h == 103);
     check_against_reference(&m, "panel");
-    assert(cov(&m, 578, 93) == 255 && cov(&m, 397, 41) == 0);
-    /* top edge at display row 43 = panel 41.16: row 41 mostly covered, row 42 wholly */
-    assert(cov(&m, 578, 41) > 195 && cov(&m, 578, 41) < 235 && cov(&m, 578, 42) == 255);
-    /* side edge at display column 415 = panel 397.79, cap middle display row 97 = panel 92.9 */
+    assert(cov(&m, 578, 93) == 255 && cov(&m, 397, 42) == 0);
+    /* top edge at display row 44 = panel 42.12: row 42 mostly covered, row 43 wholly */
+    assert(cov(&m, 578, 42) > 205 && cov(&m, 578, 42) < 245 && cov(&m, 578, 43) == 255);
+    /* side edge at display column 415 = panel 397.79, cap middle display row 97.5 = panel 93.3 */
     assert(cov(&m, 397, 93) > 30 && cov(&m, 397, 93) < 80 && cov(&m, 398, 93) == 255);
     /* mirrored about the panel's middle (column 578 = display 603) */
     for (int y = m.y0; y < m.y0 + m.h; y++)
@@ -151,7 +151,7 @@ static void test_panel(void) {
     /* outward from the middle the cover never grows */
     for (int x = 578; x > m.x0; x--) assert(cov(&m, x - 1, 93) <= cov(&m, x, 93));
     for (int y = 93; y > m.y0; y--) assert(cov(&m, 578, y - 1) <= cov(&m, 578, y));
-    double sum = 0, area = (376.0 - 108) * 108 + 3.14159265358979323846 * 54 * 54;
+    double sum = 0, area = (376.0 - 107) * 107 + 3.14159265358979323846 * 53.5 * 53.5;
     long full = 0, part = 0;
     for (int i = 0; i < m.w * m.h; i++) {
         sum += m.cover[i] / 255.0;
@@ -200,9 +200,9 @@ static void test_panel(void) {
 
 static void test_copy(void) {
     struct fb_island_mask m = build(1206, 2622);
-    assert(m.x0 == 415 && m.y0 == 43 && m.w == 376 && m.h == 108);
+    assert(m.x0 == 415 && m.y0 == 44 && m.w == 376 && m.h == 107);
     check_against_reference(&m, "dpu-scale copy");
-    assert(cov(&m, 603, 43) == 255 && cov(&m, 603, 150) == 255 && cov(&m, 415, 97) >= 250);
+    assert(cov(&m, 603, 44) == 255 && cov(&m, 603, 150) == 255 && cov(&m, 415, 97) >= 250);
     for (int y = m.y0; y < m.y0 + m.h; y++)
         for (int x = m.x0; x < m.x0 + m.w; x++) assert(cov(&m, x, y) == cov(&m, 1205 - x, y));
     printf("  [PASS] copy grid exact on the display's pixels and mirrored\n");
@@ -211,7 +211,7 @@ static void test_copy(void) {
 static void test_hole(void) {
     struct fb_island_mask m = build(1156, 2510);
     check_against_reference(&m, "panel with a hole");
-    assert(m.y0 >= FB_ISLAND_HOLE_TOP - 1 && m.y0 <= FB_ISLAND_HOLE_TOP && m.x0 == 397 && m.h > 104);
+    assert(m.y0 >= FB_ISLAND_HOLE_TOP - 1 && m.y0 <= FB_ISLAND_HOLE_TOP && m.x0 == 397 && m.h > 103);
     assert(cov(&m, 578, 20) == 255 && cov(&m, 578, 46) == 255 && cov(&m, 540, 13) == 0);
     long sum = 0;
     for (int i = 0; i < m.w * m.h; i++) sum += m.cover[i];
@@ -270,7 +270,7 @@ int main(void) {
     ref.fColumnWeight = IONew(uint16_t, PW);
     fb.islandMask(&fb.fIsland, PW, PH);
     ref.islandMask(&ref.fIsland, PW, PH);
-    assert(fb.fIsland.x0 == 397 && fb.fIsland.y0 == 41 && fb.fIsland.w == 362 && fb.fIsland.h == 104);
+    assert(fb.fIsland.x0 == 397 && fb.fIsland.y0 == 42 && fb.fIsland.w == 362 && fb.fIsland.h == 103);
 
     uint8_t *bufA = (uint8_t *)calloc(PH, fb.fRowBytes);
     uint8_t *bufB = (uint8_t *)calloc(PH, fb.fRowBytes);
@@ -389,7 +389,7 @@ int main(void) {
         fb.fBase = slot;
         fb.drawLayer(&surf, full, full);
         assert(gMockDpuActive && surface_hash(&surf) == before);
-        assert(fb.fIslandCopy.x0 == 415 && fb.fIslandCopy.y0 == 43 && fb.fIslandCopy.w == 376 && fb.fIslandCopy.h == 108);
+        assert(fb.fIslandCopy.x0 == 415 && fb.fIslandCopy.y0 == 44 && fb.fIslandCopy.w == 376 && fb.fIslandCopy.h == 107);
         for (uint32_t y = 0; y < H; y++) {
             for (uint32_t x = 0; x < W; x++) {
                 uint32_t s = ((const uint32_t *)surf.buf)[(size_t)y * W + x], d = ((const uint32_t *)slot)[(size_t)y * W + x];

@@ -22,13 +22,12 @@
  *     size centred across the screen (UIRectCenteredXInRectScale) at that inset;
  *   the inert container is a capsule, its corner radius half its height.
  * At 3 pixels a point on the 1206 x 2622 display, iOS's sensorRegionSize is 415, 42, 376 x 110.
- * Active compact Dynamic Island pills render at ~108 px height (y=43..151) with leading/trailing
- * content starting outside the 376 px sensor region, while the collapsed capsule keeps the full
- * 376 px width. Keeping the standard 376 px width and insetting vertically by 1 display pixel per
- * side (415, 43, 376 x 108, radius 54) aligns with active pills, avoids clipping waveform/artwork,
- * keeps the top edge high enough to cover K90's camera hole, and avoids horizontal shrink when iOS
- * hides its substitute view. Other displays (the 1125 x 2436 default has a notch, not an island)
- * get no mask.
+ * Active compact Dynamic Island pills render at ~108 px height (y=42.7..151.0) with leading and
+ * trailing content starting outside the 376 px sensor region. Keeping the standard 376 px width
+ * while insetting top by 2 display px (y=44, panel 42.12, so panel row 41 is not darkened twice
+ * over the active pill's top antialiased edge) and bottom by 1 display px (y=151, panel 144.55)
+ * yields 415, 44, 376 x 107, radius 53.5. Other displays (the 1125 x 2436 default has a notch,
+ * not an island) get no mask.
  *
  * Coordinates: a mask is made for a grid of gw x gh pixels laid over the whole display (the panel, or
  * the copy the display controller scales). Each grid pixel is sampled 16 x 16 times about its middle,
@@ -47,10 +46,11 @@
 
 #define FB_ISLAND_DISPLAY_WIDTH         1206u   /* ArtworkDeviceSubType 2622, 3 pixels a point */
 #define FB_ISLAND_DISPLAY_HEIGHT        2622u
-#define FB_ISLAND_V_INSET               1       /* 1 display px vertically inside 376x110 at y=42 */
+#define FB_ISLAND_TOP_INSET             2       /* 2 display px below y=42 to clear active top AA row */
+#define FB_ISLAND_BOTTOM_INSET          1       /* 1 display px above y=152 to match active bottom */
 #define FB_ISLAND_WIDTH                 376     /* 125.333 pt (sensorRegionSize width) */
-#define FB_ISLAND_HEIGHT                (110 - 2 * FB_ISLAND_V_INSET)   /* 108 px (36.000 pt) */
-#define FB_ISLAND_TOP                   (42 + FB_ISLAND_V_INSET)        /* 43 px (14.333 pt) */
+#define FB_ISLAND_HEIGHT                (110 - FB_ISLAND_TOP_INSET - FB_ISLAND_BOTTOM_INSET) /* 107 px */
+#define FB_ISLAND_TOP                   (42 + FB_ISLAND_TOP_INSET)                           /* 44 px */
 
 /*
  * The K90's camera hole: its bounding rectangle in panel pixels (1156 x 2510), as Android's
