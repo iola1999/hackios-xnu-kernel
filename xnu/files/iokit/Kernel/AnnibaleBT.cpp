@@ -30,6 +30,13 @@ class AnnibaleBT : public IOService
 
 OSDefineMetaClassAndStructors(AnnibaleBT, IOService);
 
+class IOBlockStorageDevice : public IOService
+{
+	OSDeclareDefaultStructors(IOBlockStorageDevice);
+};
+
+OSDefineMetaClassAndStructors(IOBlockStorageDevice, IOService);
+
 class IOMedia : public IOService
 {
 	OSDeclareDefaultStructors(IOMedia);
@@ -256,7 +263,6 @@ publish_volume(AppleAPFSContainer * container, const char * bsdname, const char 
 	}
 	if ((s = OSString::withCString(role)) != NULL) {
 		vol->setProperty("Role Description", s);
-		vol->setProperty("Role", s);
 		s->release();
 	}
 	if ((arr = OSArray::withCapacity(1)) != NULL) {
@@ -264,6 +270,7 @@ publish_volume(AppleAPFSContainer * container, const char * bsdname, const char 
 			arr->setObject(s);
 			s->release();
 		}
+		vol->setProperty("Role", arr);
 		vol->setProperty("Roles", arr);
 		arr->release();
 	}
@@ -278,6 +285,10 @@ publish_volume(AppleAPFSContainer * container, const char * bsdname, const char 
 	}
 	if ((n = OSNumber::withNumber((uint64_t)roleMask, 32)) != NULL) {
 		vol->setProperty("APFSRole", n);
+		n->release();
+	}
+	if ((n = OSNumber::withNumber((uint64_t)roleMask, 16)) != NULL) {
+		vol->setProperty("RoleValue", n);
 		n->release();
 	}
 	if ((s = OSString::withCString("apfs-2236.101.1")) != NULL) {
@@ -302,6 +313,7 @@ void
 AnnibaleDiskStart(uint64_t size_bytes)
 {
 	IOService * platform = IOService::getPlatform();
+	IOBlockStorageDevice * blkdev;
 	AnnibaleDisk * disk0;
 	AnnibaleDisk * disk0s1;
 	AppleAPFSContainer * container;
@@ -317,9 +329,21 @@ AnnibaleDiskStart(uint64_t size_bytes)
 		return;
 	}
 
+	/* 0. IOBlockStorageDevice parent (queried by SpaceAttribution getDiskCapacity) */
+	blkdev = OSTypeAlloc(IOBlockStorageDevice);
+	if (platform == NULL || blkdev == NULL || !blkdev->init()) {
+		OSSafeReleaseNULL(blkdev);
+		return;
+	}
+	blkdev->setProperty("Internal", true);
+	blkdev->setProperty("IOBuiltin", true);
+	if (bt_publish(blkdev, platform, "IOBlockStorageDevice") == NULL) {
+		return;
+	}
+
 	/* 1. disk0: physical storage device */
 	disk0 = OSTypeAlloc(AnnibaleDisk);
-	if (platform == NULL || disk0 == NULL || !disk0->init()) {
+	if (disk0 == NULL || !disk0->init()) {
 		OSSafeReleaseNULL(disk0);
 		return;
 	}
@@ -346,7 +370,7 @@ AnnibaleDiskStart(uint64_t size_bytes)
 	disk0->setProperty("Internal", true);
 	disk0->setProperty("IOBuiltin", true);
 	disk0->setProperty("Leaf", false);
-	if (bt_publish(disk0, platform, "disk0") == NULL) {
+	if (bt_publish(disk0, blkdev, "disk0") == NULL) {
 		return;
 	}
 	IOLog("AnnibaleDisk: published IOKit service 'disk0' (Size %llu bytes)\n", sz);

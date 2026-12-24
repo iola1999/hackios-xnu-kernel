@@ -84,7 +84,7 @@ struct vfsstatfs {
 struct vfs_attr {
     uint64_t f_supported;
     uint64_t f_active;
-    uint64_t f_objcount, f_bsize, f_iosize, f_blocks, f_bfree, f_bavail, f_bused, f_files, f_ffree;
+    uint64_t f_objcount, f_bsize, f_iosize, f_blocks, f_bfree, f_bavail, f_bused, f_files, f_ffree, f_quota, f_reserved;
     vol_capabilities_attr_t f_capabilities;
     char f_vol_name[MAXPATHLEN];
     uint8_t f_uuid[16];
@@ -93,7 +93,7 @@ struct vfs_attr {
 #define VFSATTR_SET_SUPPORTED(a, f) ((a)->f_supported |= (1ULL << (f)))
 #define VFSATTR_RETURN(a, f, v) do { if (VFSATTR_IS_ACTIVE(a, f)) { (a)->f = (v); VFSATTR_SET_SUPPORTED(a, f); } } while (0)
 enum {
-    f_objcount = 0, f_bsize, f_iosize, f_blocks, f_bfree, f_bavail, f_bused, f_files, f_ffree,
+    f_objcount = 0, f_bsize, f_iosize, f_blocks, f_bfree, f_bavail, f_bused, f_files, f_ffree, f_quota, f_reserved,
     f_capabilities, f_vol_name, f_uuid
 };
 

@@ -39,6 +39,9 @@ HARNESS = r"""
 #define APFS_S_IFDIR 0040000
 #define APFS_INODE_MAINTAIN_DIR_STATS 0x00000002ULL
 #define APFS_INODE_IS_SYNC_ROOT 0x00200000ULL
+#define APFS_VOL_ROLE_NONE 0x0000
+#define APFS_VOL_ROLE_SYSTEM 0x0001
+#define APFS_VOL_ROLE_DATA 0x0040
 #define APFS_WA_FLAGS 0x08u
 #define APFS_WA_IFLAGS 0x200u
 #define UF_COMPRESSED 0x00000020u
@@ -55,7 +58,7 @@ typedef void *vfs_context_t;
 typedef int (*apfs_dir_cb)(void *ctx, const char *name, size_t name_len, uint64_t file_id, uint8_t d_type);
 
 struct apfs_nx { uint32_t block_size; };
-struct apfs_vol { int dummy; };
+struct apfs_vol { uint16_t role; };
 struct apfs_wtx { int dummy; };
 struct apfs_wattr { uint32_t set, flags; uint64_t iflags_on, iflags_off; };
 struct apfs_inode {
@@ -203,6 +206,68 @@ int main(void) {
     dir_vp.node.an_ino.internal_flags |= APFS_INODE_MAINTAIN_DIR_STATS;
     assert(apfs_vnop_ioctl(&ap) == 0);
     assert(ds.num_children == 3);
+
+    /* 8. APFS_IOC_GET_VOLUME_ROLE returns on-disk role, or DATA for writable NONE mount. */
+    uint16_t role = 0;
+    ap = (struct vnop_ioctl_args){ .a_vp = &dir_vp, .a_command = APFS_IOC_GET_VOLUME_ROLE, .a_data = (caddr_t)&role };
+    assert(apfs_vnop_ioctl(&ap) == 0 && role == APFS_VOL_ROLE_DATA);
+    am.am_vol.role = APFS_VOL_ROLE_SYSTEM;
+    assert(apfs_vnop_ioctl(&ap) == 0 && role == APFS_VOL_ROLE_SYSTEM);
+    am.am_vol.role = APFS_VOL_ROLE_NONE;
+
+    /* 9. APFS_IOC_DIR_STATS_OP (SpaceAttribution SAF contract). */
+    dir_vp.node.an_ino.internal_flags &= ~APFS_INODE_MAINTAIN_DIR_STATS;
+    struct apfs_dir_stats_op op = { .version = 3, .op = APFS_DIR_STATS_OP_GET, .flags = 1 };
+    ap = (struct vnop_ioctl_args){ .a_vp = &dir_vp, .a_command = APFS_IOC_DIR_STATS_OP, .a_data = (caddr_t)&op };
+    assert(apfs_vnop_ioctl(&ap) == ENOTSUP);
+
+    memset(&op, 0, sizeof(op));
+    op.version = 3;
+    op.op = APFS_DIR_STATS_OP_SET;
+    op.flags = 0x1c;
+    assert(apfs_vnop_ioctl(&ap) == 0);
+    assert((op.flags & APFS_DIR_STATS_FLAG_SAF) != 0);
+
+    memset(&op, 0, sizeof(op));
+    op.version = 3;
+    op.op = APFS_DIR_STATS_OP_GET;
+    op.flags = 1;
+    assert(apfs_vnop_ioctl(&ap) == 0);
+    assert((op.flags & APFS_DIR_STATS_FLAG_SAF) != 0);
+    assert((op.flags & 0x10ULL) == 0);
+    assert((op.valid_fields & APFS_DIR_STATS_VALID_SAF) == APFS_DIR_STATS_VALID_SAF);
+    assert(op.origin_id == 10 && op.dir_stats_key == 10 && op.parent_dir_stats_key == 0);
+    assert(op.num_children == 3 && op.total_size == 4096 + 8192);
+    assert(op.clone_size == 0 && op.purgeable_size == 0);
+
+    /* Lookup by origin_id and by dir_stats_key on volume root. */
+    memset(&op, 0, sizeof(op));
+    op.version = 1;
+    op.op = APFS_DIR_STATS_OP_GET;
+    op.flags = 1 | APFS_DIR_STATS_FLAG_BY_INO;
+    op.origin_id = 10;
+    assert(apfs_vnop_ioctl(&ap) == 0 && op.dir_stats_key == 10);
+
+    memset(&op, 0, sizeof(op));
+    op.version = 1;
+    op.op = APFS_DIR_STATS_OP_GET;
+    op.flags = 1 | APFS_DIR_STATS_FLAG_BY_KEY;
+    op.dir_stats_key = 10;
+    assert(apfs_vnop_ioctl(&ap) == 0 && op.origin_id == 10 && op.parent_dir_stats_key == 0);
+
+    /* 10. Clone info, FS purgeable, and clonegroup iterate contracts. */
+    struct apfs_clone_info ci = { .flags = 0xFF, .dstream_id = 0 };
+    ap = (struct vnop_ioctl_args){ .a_vp = &reg_vp, .a_command = APFS_IOC_GET_CLONE_INFO, .a_data = (caddr_t)&ci };
+    assert(apfs_vnop_ioctl(&ap) == 0 && ci.flags == 0 && ci.dstream_id == 11);
+
+    struct apfs_fs_purgeable fsp;
+    memset(&fsp, 0x55, sizeof(fsp));
+    ap = (struct vnop_ioctl_args){ .a_vp = &dir_vp, .a_command = APFS_IOC_GET_FS_PURGEABLE, .a_data = (caddr_t)&fsp };
+    assert(apfs_vnop_ioctl(&ap) == 0 && fsp.words[0] == 0 && fsp.words[28] == 0);
+
+    struct apfs_clonegroup_iterate cgi = {0};
+    ap = (struct vnop_ioctl_args){ .a_vp = &dir_vp, .a_command = APFS_IOC_CLONEGROUP_ITERATE, .a_data = (caddr_t)&cgi };
+    assert(apfs_vnop_ioctl(&ap) == ENOTSUP);
 
     kfree_data(am.am_dirstats, APFS_DIRSTAT_MAX * sizeof(*am.am_dirstats));
     puts("PASS: APFS vnop_ioctl dir-stats and purgeable contract tests passed");
