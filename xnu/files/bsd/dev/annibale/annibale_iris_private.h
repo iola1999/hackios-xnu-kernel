@@ -159,13 +159,16 @@ extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t ar
 #define IRIS_IOVA_SFR_BASE              0x25c00000u
 #define IRIS_IOVA_SFR_SIZE              0x00001000u
 #define IRIS_IOVA_BITSTREAM_BASE        0x26000000u
-#define IRIS_IOVA_BITSTREAM_STRIDE      0x01000000u
+#define IRIS_IOVA_BITSTREAM_STRIDE      0x00800000u
 #define IRIS_IOVA_INTERNAL_BASE         0x30000000u
 #define IRIS_IOVA_SESSION_STRIDE        0x06000000u
-/* Keep the opening COMV mapped until firmware returns it after input PSC. */
-#define IRIS_IOVA_PSC_COMV_BASE         (IRIS_IOVA_INTERNAL_BASE + IRIS_MAX_SESSIONS * IRIS_IOVA_SESSION_STRIDE)
 #define IRIS_IOVA_RAW_BASE              0x60000000u
 #define IRIS_IOVA_RAW_SESSION_STRIDE    0x03000000u
+#define IRIS_IOVA_INTERNAL_HI_BASE      0x90000000u
+/* Keep the opening COMV mapped until firmware returns it after input PSC. */
+#define IRIS_IOVA_PSC_COMV_BASE         0xc0000000u
+#define IRIS_IOVA_PSC_COMV_STRIDE       0x02000000u
+#define IRIS_IOVA_LIMIT                 0xe0000000u
 #define IRIS_IOVA_DEV_QTIMER            0xffade000u
 #define IRIS_PHYS_DEV_QTIMER            0x17421000ULL
 #define IRIS_IOVA_DEV_QDSS              0xffadf000u
@@ -215,6 +218,7 @@ extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t ar
 #define HFI_PROP_COLOR_FORMAT           0x03000101u
 #define HFI_PROP_BITSTREAM_RESOLUTION   0x03000103u
 #define HFI_PROP_STAGE                  0x0300010au
+#define HFI_PROP_PIPE                   0x0300010bu
 #define HFI_PROP_LINEAR_STRIDE_SCANLINE 0x03000104u
 #define HFI_PROP_CROP_OFFSETS           0x03000105u
 #define HFI_PROP_PROFILE                0x03000107u
@@ -223,12 +227,14 @@ extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t ar
 #define HFI_PROP_LUMA_CHROMA_BIT_DEPTH   0x0300010fu
 #define HFI_PROP_CODED_FRAMES            0x03000120u
 #define HFI_PROP_CABAC_SESSION           0x03000121u
+#define HFI_PROP_BUFFER_HOST_MAX_COUNT   0x03000123u
 #define HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT 0x03000124u
 #define HFI_PROP_PIC_ORDER_CNT_TYPE      0x03000128u
 #define HFI_PROP_SIGNAL_COLOR_INFO       0x03000155u
 #define HFI_PROP_DECODE_ORDER_OUTPUT     0x0300015bu
 #define HFI_PROP_PICTURE_TYPE            0x03000162u
 #define HFI_PROP_DEC_DEFAULT_HEADER      0x03000168u
+#define HFI_PROP_DEC_START_FROM_RAP_FRAME 0x03000169u
 #define HFI_PROP_NO_OUTPUT               0x0300016au
 #define HFI_PROP_OPB_ENABLE              0x03000184u
 #define HFI_PROP_COMV_BUFFER_COUNT      0x03000193u
@@ -240,8 +246,18 @@ extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t ar
 #define HFI_PROP_MAX_GOP_FRAMES         0x03000146u
 #define HFI_PROP_MAX_B_FRAMES           0x03000147u
 #define HFI_PROP_SEQ_HEADER_MODE        0x03000149u
+#define HFI_PROP_WORST_COMPRESSION_RATIO 0x03000174u
+#define HFI_PROP_WORST_COMPLEXITY_FACTOR 0x03000175u
+#define HFI_PROP_AV1_FILM_GRAIN_PRESENT 0x03000180u
+#define HFI_PROP_AV1_SUPER_BLOCK_ENABLED 0x03000181u
+#define HFI_PROP_AV1_OP_POINT           0x03000182u
+#define HFI_PROP_AV1_DRAP_CONFIG        0x03000189u
+#define HFI_PICTURE_NOSHOW              0x00000040u
 #define HFI_PAYLOAD_Q16                 8u
 #define HFI_CODEC_ENCODE_AVC            2u
+#define HFI_CODEC_DECODE_VP9            5u
+#define HFI_CODEC_DECODE_AV1            7u
+#define HFI_BUFFER_PARTIAL              5u
 #define HFI_BUFFER_ARP                  9u
 
 #define HFI_PAYLOAD_NONE                0u
@@ -288,7 +304,7 @@ extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t ar
 #define IRIS_RAW_RETURNED                2u
 #define IRIS_RAW_RETURNED_CORRUPT        3u
 
-#define IRIS_MAX_SESSIONS               4u
+#define IRIS_MAX_SESSIONS               16u
 #define IRIS_RAW_POOL_COUNT             4u
 #define IRIS_DPB_POOL_COUNT             6u
 #define IRIS_DEC_COMV_COUNT             8u
@@ -296,7 +312,30 @@ extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t ar
 #define IRIS_RAW_POOL_MAX               16u
 #define IRIS_MAX_WIDTH                  4096u
 #define IRIS_MAX_HEIGHT                 4096u
-#define IRIS_SMMU_MAX_TABLES            256u
+#define IRIS_SMMU_MAX_TABLES            1024u
+
+/* SM8750 Iris core macroblock budget and OPP table constants (Linux iris_platform_vpu3x.c / sm8550). */
+#define IRIS_MAX_CORE_MBPF              ((8192u * 4352u / 256u) * 2u)
+#define IRIS_MAX_CORE_MBPS              ((7680u * 4320u / 256u) * 60u)
+#define IRIS_DEFAULT_FPS                30u
+#define IRIS_MAX_FPS                    480u
+#define IRIS_VP9_MAX_MBPF               36864u
+#define IRIS_VP9_MAX_SESSIONS           6u
+#define IRIS_OPP_COUNT                  7u
+
+static inline uint32_t
+iris_session_internal_iova(uint32_t session_id)
+{
+	uint32_t slot = session_id - 1u;
+	return slot < 8u ? (IRIS_IOVA_INTERNAL_BASE + slot * IRIS_IOVA_SESSION_STRIDE)
+	                 : (IRIS_IOVA_INTERNAL_HI_BASE + (slot - 8u) * IRIS_IOVA_SESSION_STRIDE);
+}
+
+static inline uint32_t
+iris_session_psc_comv_iova(uint32_t session_id)
+{
+	return IRIS_IOVA_PSC_COMV_BASE + (session_id - 1u) * IRIS_IOVA_PSC_COMV_STRIDE;
+}
 
 struct hfi_queue_table_header {
 	uint32_t version;
@@ -422,7 +461,18 @@ struct iris_session {
 	uint32_t            dpb_count;
 	uint32_t            raw_count;
 	uint32_t            psc_seen;
-	uint32_t            psc_values[11];
+	uint32_t            psc_values[13];
+	uint32_t            mbpf;
+	uint32_t            demand_fps;
+	uint32_t            max_input_bytes;
+	uint32_t            fps_counted;
+	uint64_t            fps_window_us;
+	bool                fps_measured;
+	bool                input_no_output;
+	uint8_t             noshow_head;
+	uint64_t            noshow_tags[8];
+	uint64_t            no_output_tag;
+	uint32_t            last_picture_type;
 	struct iris_dma_buf bitstream;
 	struct iris_dma_buf intern_bin;
 	struct iris_dma_buf intern_comv;
@@ -431,6 +481,7 @@ struct iris_session {
 	struct iris_dma_buf intern_line;
 	struct iris_dma_buf intern_persist;
 	struct iris_dma_buf intern_dpb;
+	struct iris_dma_buf intern_partial;
 	struct iris_dma_buf raw[IRIS_RAW_POOL_MAX];
 	uint8_t             raw_state[IRIS_RAW_POOL_MAX];
 	struct hfi_buffer   raw_done[IRIS_RAW_POOL_MAX];
@@ -470,6 +521,9 @@ struct iris_controller {
 	uint32_t                next_header_id;
 	uint32_t                next_packet_id;
 	uint32_t                next_wire_session_id;
+	uint32_t                opp_index;
+	uint32_t                rail_opp_index;
+	bool                    pll_dirty;
 
 	struct iris_session     sessions[IRIS_MAX_SESSIONS];
 };
@@ -477,6 +531,7 @@ struct iris_controller {
 extern struct iris_controller g_iris;
 
 void iris_sleep_us(uint32_t us);
+uint64_t iris_now_us(void);
 void iris_cache_clean_inval(const void *addr, size_t len);
 /* A failed allocation may retain pages (kva != 0); cleanup must succeed before reuse. */
 bool iris_dma_alloc_map(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, bool cached);
@@ -484,6 +539,7 @@ bool iris_dma_alloc_map(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, 
 bool iris_dma_free_unmap(struct iris_dma_buf *buf);
 bool iris_hw_probe_firmware(void);
 bool iris_hw_ensure_ready(void);
+bool iris_hw_set_opp(uint32_t target_opp);
 void iris_hw_rest(void);
 
 bool iris_hfi_sys_init(void);

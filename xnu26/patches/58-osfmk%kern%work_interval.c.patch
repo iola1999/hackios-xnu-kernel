@@ -1,5 +1,5 @@
 diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
-index 3829f5fb5ebc..4f85924d146d 100644
+index 3829f5fb5ebc..a2b3c4d5e6f7 100644
 --- a/osfmk/kern/work_interval.c
 +++ b/osfmk/kern/work_interval.c
 @@ -758,6 +758,34 @@ kern_work_interval_get_thread_group(struct work_interval *work_interval,
@@ -37,3 +37,100 @@ index 3829f5fb5ebc..4f85924d146d 100644
  /*
   * Switch to a policy driven by the work interval (if applicable).
   */
+@@ -1093,9 +1121,67 @@ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_a
+ 	return KERN_SUCCESS;
+ }
+ 
++kern_return_t
++kern_work_interval_instance_ctl(thread_t thread, uint32_t operation,
++    struct kern_work_interval_instance_args *kwii_args, uint32_t *out_type)
++{
++	assert(thread == current_thread());
++	if (kwii_args == NULL || kwii_args->work_interval_id == 0) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	struct work_interval *work_interval = thread->th_work_interval;
++	if (work_interval == NULL ||
++	    work_interval->wi_id != kwii_args->work_interval_id) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	task_t task = current_task();
++	if (work_interval->wi_creator_uniqueid != get_task_uniqueid(task) ||
++	    work_interval->wi_creator_pidversion != get_task_version(task)) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	if (out_type != NULL) {
++		*out_type = work_interval->wi_create_flags & WORK_INTERVAL_TYPE_MASK;
++	}
++	if (operation == WORK_INTERVAL_OPERATION_START) {
++		kwii_args->instance_id = 0;
++	}
++
++	machine_work_interval_ctl(thread, operation, kwii_args);
++
++	return KERN_SUCCESS;
++}
++
+ /* Start at 1, 0 is not a valid work interval ID */
+ static _Atomic uint64_t unique_work_interval_id = 1;
+ 
++#if CONFIG_THREAD_GROUPS
++static bool
++work_interval_composites(uint32_t create_flags)
++{
++	const uint32_t type = create_flags & WORK_INTERVAL_TYPE_MASK;
++	return type == WORK_INTERVAL_TYPE_CA_RENDER_SERVER || type == WORK_INTERVAL_TYPE_FRAME_COMPOSITOR;
++}
++
++/*
++ * Flags for a group created for an interval with no loaded workload config:
++ * critical with strict timers for the compositor's privileged intervals,
++ * otherwise inherit those two flags from the creator's home group.
++ */
++static uint32_t
++work_interval_group_flags(uint32_t create_flags, thread_t creator)
++{
++	if (work_interval_composites(create_flags)) {
++		return THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS;
++	}
++	struct thread_group *home = thread_group_get_home_group(creator);
++	return home ? thread_group_get_flags(home) & (THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS) :
++	       THREAD_GROUP_FLAGS_DEFAULT;
++}
++#endif /* CONFIG_THREAD_GROUPS */
++
+ kern_return_t
+ kern_work_interval_create(thread_t thread,
+     struct kern_work_interval_create_args *create_params)
+@@ -1185,6 +1271,10 @@ kern_work_interval_create(thread_t thread,
+ 
+ 	__kdebug_only uint64_t tg_id = 0;
+ #if CONFIG_THREAD_GROUPS
++	/* Creating these types takes PRIV_WORK_INTERVAL (work_interval_ctl), so the creator is the compositor. */
++	if (work_interval_composites(create_flags)) {
++		thread_group_mark_ui_critical(thread_group_get_home_group(thread));
++	}
+ 	struct thread_group *tg;
+ 	if ((create_flags &
+ 	    (WORK_INTERVAL_FLAG_GROUP | WORK_INTERVAL_FLAG_HAS_WORKLOAD_ID)) ==
+@@ -1199,7 +1289,7 @@ kern_work_interval_create(thread_t thread,
+ 		snprintf(name, sizeof(name), "WI%lld (pid %d)", work_interval_id,
+ 		    work_interval->wi_creator_pid);
+ 
+-		tg = thread_group_create_and_retain(THREAD_GROUP_FLAGS_DEFAULT);
++		tg = thread_group_create_and_retain(work_interval_group_flags(create_flags, thread));
+ 
+ 		thread_group_set_name(tg, name);
+ 
+@@ -1422,7 +1512,7 @@ kern_work_interval_set_workload_id(mach_port_name_t port_name,
+ 		 */
+ #if CONFIG_THREAD_GROUPS
+ 		if (!wc_avail) {
+-			tg_flags = THREAD_GROUP_FLAGS_DEFAULT;
++			tg_flags = work_interval_group_flags(work_interval->wi_create_flags, current_thread());
+ 		} else {
+ 			struct thread_group *home_group =
+ 			    thread_group_get_home_group(current_thread());

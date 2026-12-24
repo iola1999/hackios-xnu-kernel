@@ -96,6 +96,9 @@ void annibale_gpu_speed_idle(void);
 void annibale_gpu_report(const char * why);
 bool annibale_gpu_recover(void);
 void annibale_gpu_stop(void);
+extern bool adreno8_gpu8_preempt;      /* adreno8_preempt=1: submissions of different slots run in no set order */
+bool adreno8_context_pid_disabled(int pid);
+void adreno8_context_forget_pid(int pid);
 
 /* osfmk: the kernel's physical aperture, how it reaches a buffer it keeps no mapping of (gpuPagesToMemory()) */
 vm_map_address_t phystokv_range(uint64_t pa, vm_size_t * max_len);
@@ -239,6 +242,8 @@ struct annibale_worked {
 #define MSM_BO_GPU_READONLY     0x00000002
 #define MSM_PREP_NOSYNC         0x04
 #define MSM_SUBMIT_CMD_BUF      1
+#define MSM_SUBMIT_BO_READ      0x0001u
+#define MSM_SUBMIT_BO_WRITE     0x0002u
 #define MSM_PIPE_3D0            0x10
 #define MSM_SUBMIT_NO_IMPLICIT  0x80000000u
 #define MSM_SUBMIT_FENCE_FD_OUT 0x20000000
@@ -248,10 +253,10 @@ struct annibale_worked {
 #define GPU_BUFFER_MAX          (256u << 20)
 #define GPU_SUBMIT_CMDS         128
 #define GPU_A830_SUBMIT_CMDS    82
-#define GPU_ADDRESS_END         0x400000000ull  /* ADRENO8_GPU_BO_END (bsd/dev/adreno8): no buffer reaches it */
+#define GPU_ADDRESS_END         0x1000000000ull /* ADRENO8_GPU_BO_END (bsd/dev/adreno8): no buffer reaches it */
 #define GPU_SUBMIT_BOS          8192
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
-#define GPU_STALL_MS            30000           /* no submission retired for this long with one waited for: the core has stopped */
+#define GPU_STALL_MS            10000           /* no submission retired or CP progress for this long: the core has stopped */
 #define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
 #define GPU_ASK_LONGEST_US      2000            /* ... and with its completion interrupt (gpu_irq): the longest sleep between two */
 #define GPU_PUSH_AGAIN_MS       4               /* a surface is pushed out of the cache again for a submission this long after the last */
@@ -777,11 +782,12 @@ struct gpu_buffer {
  * this one: waiting there, for all the GPU had been given, cost it some five milliseconds a
  * frame.)
  */
+#define GPU_LEFT_FENCES         4       /* slots whose submissions a buffer given back waits for in fLeft */
 struct gpu_left {
 	IOMemoryDescriptor *            memory;
 	MiniIOSurface *                 surface;
 	uint64_t                        address, size;
-	uint32_t                        fence, flags;
+	uint32_t                        fences[GPU_LEFT_FENCES], flags;    /* fences: 0 for none; all done, it goes */
 	bool                            pooled;
 };
 #define GPU_LEFT                256     /* given back while the GPU is busy: about a frame of an animation's worth */
@@ -849,6 +855,7 @@ class AnnibaleGPUUserClient : public IOUserClient
 	uint64_t reclaimSpace(uint64_t size, uint32_t * refusal, struct gpu_garbage * garbage);
 	void enlist(bool in);
 	void freeBuffer(struct gpu_buffer * b, struct gpu_garbage * garbage = NULL);
+	uint32_t busyFences(struct gpu_buffer * b, uint32_t fences[GPU_CLIENT_QUEUES + 3]);
 	bool keep(IOMemoryDescriptor * memory, uint64_t address, uint64_t size, uint32_t flags, struct gpu_garbage * garbage = NULL);
 	bool dropKept(struct gpu_kept * k, struct gpu_garbage * garbage = NULL);
 	void reap(struct gpu_garbage * garbage = NULL, uint32_t budget = 0);

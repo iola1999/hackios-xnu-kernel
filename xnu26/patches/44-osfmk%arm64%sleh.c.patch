@@ -2,7 +2,15 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 index 0554aa8021cb..000000000000 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -141,6 +141,9 @@
+@@ -29,6 +29,7 @@
+ #include <arm/caches_internal.h>
+ #include <arm/cpu_data.h>
+ #include <arm/cpu_data_internal.h>
++#include <arm64/annibale_stuck_cpu.h>
+ #include <arm/misc_protos.h>
+ #include <arm/thread.h>
+ #include <arm/rtclock.h>
+@@ -141,6 +142,9 @@
  _Static_assert(ARM64_KDBG_CODE_GUEST <= UINT16_MAX, "arm64 KDBG trace codes out of range");
  
  void panic_with_thread_kernel_state(const char *msg, arm_saved_state_t *ss) __abortlike;
@@ -107,3 +115,24 @@ index 0554aa8021cb..000000000000 100644
  			handle_kernel_abort_recover(state, esr, fault_addr, thread, recover);
  			return;
  		}
+@@ -3008,6 +3065,9 @@ sleh_irq(arm_saved_state_t *state)
+ #endif
+ 
+ 
++#if defined(GENERIC_PSCI_SMP)
++	annibale_irq_crumb_in(cdp->cpu_number);
++#endif
+ 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+ 
+ #if USE_APPLEARMSMP
+@@ -3019,6 +3079,9 @@ sleh_irq(arm_saved_state_t *state)
+ 	    cdp->interrupt_nub,
+ 	    cdp->interrupt_source);
+ #endif
++#if defined(GENERIC_PSCI_SMP)
++	annibale_irq_crumb_out(cdp->cpu_number);
++#endif
+ 
+ 	entropy_collect();
+ 
+

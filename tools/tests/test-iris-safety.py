@@ -70,6 +70,8 @@ static void *devfs_make_node(dev_t dev, int type, int uid, int gid, int mode, co
 
 #include "annibale_iris_private.h"
 
+uint64_t iris_now_us(void) { return 0; }
+bool iris_hw_set_opp(uint32_t target_opp) { g_iris.opp_index = target_opp; return true; }
 bool iris_hw_probe_firmware(void) {
 	hardware_accesses++;
 	if (sim_fw_present) {
@@ -183,7 +185,8 @@ int main(void) {
 	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_GET_INFO, (caddr_t)&info, 0, &p1) == 0);
 	assert((info.flags & (IRIS_INFO_DEV_PRESENT | IRIS_INFO_FW_PRESENT | IRIS_INFO_HW_READY)) ==
 	    (IRIS_INFO_DEV_PRESENT | IRIS_INFO_FW_PRESENT));
-	assert(info.codecs_mask == (IRIS_CODEC_MASK_H264 | IRIS_CODEC_MASK_HEVC));
+	assert(info.codecs_mask == (IRIS_CODEC_MASK_H264 | IRIS_CODEC_MASK_HEVC |
+	    IRIS_CODEC_MASK_VP9 | IRIS_CODEC_MASK_AV1));
 	assert(!g_iris.hw_ready);
 
 	const unsigned half = IRIS_MAX_SESSIONS / 2u;
@@ -371,7 +374,8 @@ static const void *CFDictionaryGetValue(CFDictionaryRef d, const void *key) {
 		(void)s;
 	}
 	const struct fake_fmt *f = (const struct fake_fmt *)d;
-	if (strcmp((const char *)key, "avcC") == 0 || strcmp((const char *)key, "hvcC") == 0) {
+	if (strcmp((const char *)key, "avcC") == 0 || strcmp((const char *)key, "hvcC") == 0 ||
+	    strcmp((const char *)key, "vpcC") == 0 || strcmp((const char *)key, "av1C") == 0) {
 		return f->cfg.bytes ? &f->cfg : NULL;
 	}
 	if (strcmp((const char *)key, "NotSync") == 0) {
@@ -393,7 +397,8 @@ static FourCharCode CMFormatDescriptionGetMediaSubType(CMFormatDescriptionRef f)
 	return ((const struct fake_fmt *)f)->sub;
 }
 static CFTypeRef CMFormatDescriptionGetExtension(CMFormatDescriptionRef f, CFStringRef k) {
-	(void)k; return f;
+	if (k != NULL && strcmp(k, "FullRangeVideo") == 0) return NULL;
+	return f;
 }
 static CMBlockBufferRef CMSampleBufferGetDataBuffer(CMSampleBufferRef s) { return s; }
 static size_t CMBlockBufferGetDataLength(CMBlockBufferRef b) { return ((const struct fake_sample *)b)->len; }
@@ -508,7 +513,7 @@ static int iris_sys_ioctl(int fd, unsigned long cmd, void *arg) {
 		info->version = IRIS_ABI_VERSION;
 		info->flags = sim_info_flags;
 		info->codecs_mask = (sim_info_flags & IRIS_INFO_FW_PRESENT) ?
-		    (IRIS_CODEC_MASK_H264 | IRIS_CODEC_MASK_HEVC) : 0;
+		    (IRIS_CODEC_MASK_H264 | IRIS_CODEC_MASK_HEVC | IRIS_CODEC_MASK_VP9 | IRIS_CODEC_MASK_AV1) : 0;
 		return 0;
 	}
 	if (cmd == IRIS_IOC_OPEN_SESSION) {
@@ -800,10 +805,10 @@ int main(int argc, char **argv) {
 	register_iris_videotoolbox_decoders();
 	assert(vt_register_calls == 0);
 
-	/* 2. Present device + firmware registers avc1, hvc1, hev1 even before HW_READY */
+	/* 2. Present device + firmware registers avc1, hvc1, hev1, vp09, av01 even before HW_READY */
 	sim_info_flags = IRIS_INFO_DEV_PRESENT | IRIS_INFO_FW_PRESENT;
 	register_iris_videotoolbox_decoders();
-	assert(vt_register_calls == 3 && vt_create_cb != NULL);
+	assert(vt_register_calls == 5 && vt_create_cb != NULL);
 	if (argc == 2 && strcmp(argv[1], "hevc-format") == 0) {
 		test_hevc_format(sess);
 		return 0;
@@ -1004,6 +1009,7 @@ def run_vt(directory: Path, vt_code=None, args=(), label='vt_test') -> subproces
     binary = directory / label
     subprocess.run([
         'cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-four-char-constants',
+        '-I' + str(VT_SRC.parent),
         str(src), '-lpthread', '-o', str(binary),
     ], check=True)
     return subprocess.run([str(binary), *args], capture_output=True, text=True)
@@ -1136,7 +1142,7 @@ with tempfile.TemporaryDirectory(prefix='iris-safety-') as tmp:
 
     vt_code = VT_SRC.read_text()
     public_code = (ROOT / 'xnu/files/bsd/sys/annibale_iris.h').read_text()
-    for name in ('DECODED', 'CORRUPT', 'NEED_MORE', 'DRAIN', 'POLL'):
+    for name in ('DECODED', 'CORRUPT', 'NEED_MORE', 'DRAIN', 'POLL', 'NO_OUTPUT'):
         definition = rf'^#define IRIS_FRAME_{name}\s+(0x[0-9a-f]+u)'
         assert re.search(definition, vt_code, re.M).group(1) == re.search(definition, public_code, re.M).group(1)
     corrupt_res = run_vt(directory, args=('corrupt',), label='vt_corrupt')

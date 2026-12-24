@@ -1,0 +1,37 @@
+diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
+index 5ff055f..669f8f5 100644
+--- a/osfmk/kern/thread_group.c
++++ b/osfmk/kern/thread_group.c
+@@ -341,6 +341,32 @@ thread_group_set_name(__unused struct thread_group *tg, __unused const char *nam
+ 	thread_group_release(tg);
+ }
+ 
++/*
++ * Critical and strict timers for the group of a process that composites the screen. Exclusive flags are otherwise fixed at
++ * creation (thread_group_set_flags_locked); a default group may still become critical, as it may become an application.
++ */
++void
++thread_group_mark_ui_critical(struct thread_group *tg)
++{
++	if (tg == NULL || tg == tg_system) {
++		return;
++	}
++	thread_group_flags_update_lock();
++	uint32_t add = THREAD_GROUP_FLAGS_STRICT_TIMERS;
++	if ((tg->tg_flags & THREAD_GROUP_EXCLUSIVE_FLAGS_MASK) == THREAD_GROUP_FLAGS_DEFAULT) {
++		add |= THREAD_GROUP_FLAGS_CRITICAL;
++	}
++	if ((tg->tg_flags & add) != add) {
++		__kdebug_only uint64_t old_flags = tg->tg_flags;
++		tg->tg_flags |= add;
++		assert(thread_group_valid_flags(tg->tg_flags));
++		machine_thread_group_flags_update(tg, tg->tg_flags);
++		KDBG(MACHDBG_CODE(DBG_MACH_THREAD_GROUP, MACH_THREAD_GROUP_FLAGS),
++		    tg->tg_id, tg->tg_flags, old_flags);
++	}
++	thread_group_flags_update_unlock();
++}
++
+ void
+ thread_group_set_flags(struct thread_group *tg, uint32_t flags)
+ {

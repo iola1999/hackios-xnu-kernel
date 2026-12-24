@@ -98,6 +98,7 @@ static bool PE_parse_boot_argn(const char *k, void *out, int sz) { (void)k; (voi
 static bool annibale_platform_is_annibale(void) { return g_annibale; }
 static void proc_selfname(char *buf, int size) { snprintf(buf, (size_t)size, "%s", g_proc_name); }
 static int proc_selfpid(void) { return strcmp(g_proc_name, "backboardd") == 0 ? 10 : 42; }
+static void proc_name(int pid, char *buf, int size) { snprintf(buf, (size_t)size, "%s", pid == 10 ? "backboardd" : "app"); }
 static void adreno8_to_memory(vm_offset_t s, uint64_t n) { (void)s; (void)n; }
 
 static uint32_t adreno8_rd(vm_offset_t addr) {

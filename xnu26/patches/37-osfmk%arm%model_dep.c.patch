@@ -67,7 +67,7 @@ index be2252c..b72a43f 100644
  			if (processor_array[cpu]->state <= PROCESSOR_PENDING_OFFLINE) {
  				int dbg_sync_count;
  
-@@ -1252,6 +1289,35 @@ DebuggerXCallEnter(
+@@ -1252,6 +1289,36 @@ DebuggerXCallEnter(
  		if (immediate_halt) {
  			__builtin_arm_dmb(DMB_ISH);
  		}
@@ -85,6 +85,7 @@ index be2252c..b72a43f 100644
 +					target_cpu_datap->halt_status = CPU_HALTED_WITH_STATE;
 +				} else {
 +					paniclog_append_noflush("cpu %d did not respond to SIGPdebug IPI (interrupts masked)\n", cpu);
++					annibale_stuck_cpu_dump("DebuggerXCallEnter", 1u << cpu, false);
 +					debug_ack_timeout_count++;
 +				}
 +				continue;

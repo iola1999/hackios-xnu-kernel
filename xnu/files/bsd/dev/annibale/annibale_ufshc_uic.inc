@@ -23,6 +23,7 @@ hc_uic_command(uint32_t opcode, uint32_t *result, uint32_t *value, bool hand_bac
 		return EBUSY;
 	}
 	hc_link_held = true;
+	ufshc_intr_set_ah8_watch(false);
 	uint64_t started = mach_absolute_time();
 	uint32_t timeout = hand_back ? H8_HAND_BACK_US : UIC_TIMEOUT_US;
 	while (!(hc_read(UFSHC_HCS) & HCS_UCRDY)) {
@@ -76,6 +77,7 @@ hc_end_auto_hibern8(void)
 	if (!hc_uic_list_ready(true)) {
 		return false;
 	}
+	ufshc_intr_set_ah8_watch(false);
 	hc_write(UFSHC_AHIT, 0);
 	if (hc_read(UFSHC_AHIT) != 0 || hc_uic_command(UIC_DME_GET, &result, &state, true) != 0) {
 		return false;

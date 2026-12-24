@@ -2,6 +2,8 @@
 static uint32_t
 iris_comv_size(const struct iris_session *s, uint32_t w, uint32_t h, uint32_t count)
 {
+	if (s->codec_type == IRIS_CODEC_VP9) return 0u;
+	if (s->codec_type == IRIS_CODEC_AV1) return iris_av1_comv_size(w, h, count);
 	uint32_t mw = (w + 15u) / 16u;
 	uint32_t mh = (h + 15u) / 16u;
 	uint32_t frame;
@@ -19,12 +21,14 @@ iris_comv_size(const struct iris_session *s, uint32_t w, uint32_t h, uint32_t co
 static int
 iris_negotiate_comv(struct iris_session *s, uint32_t count)
 {
-	if (count <= IRIS_DEC_COMV_COUNT) return 0;
+	if (s->intern_comv.size == 0) return 0;
+	uint32_t open_comv_count = s->codec_type == IRIS_CODEC_AV1 ? 11u : IRIS_DEC_COMV_COUNT;
+	if (count <= open_comv_count) return 0;
 
 	uint32_t w = s->psc_values[PSC_RES] >> 16, h = s->psc_values[PSC_RES] & 0xffffu;
 	uint32_t size = iris_comv_size(s, w, h, count);
-	uint32_t iova = IRIS_IOVA_PSC_COMV_BASE + (s->session_id - 1u) * IRIS_IOVA_SESSION_STRIDE;
-	if (size == 0 || size > IRIS_IOVA_SESSION_STRIDE || (uint64_t)iova + size > IRIS_IOVA_RAW_BASE) {
+	uint32_t iova = iris_session_psc_comv_iova(s->session_id);
+	if (size == 0 || size > IRIS_IOVA_PSC_COMV_STRIDE || (uint64_t)iova + size > IRIS_IOVA_LIMIT) {
 		s->psc_rejected = true;
 		return EOPNOTSUPP;
 	}
@@ -46,6 +50,27 @@ iris_negotiate_comv(struct iris_session *s, uint32_t count)
 	iris_say("COMV negotiated sid=%u count=%u bytes=%u replaced=%u\n",
 	    s->wire_session_id, count, replace ? new->size : old->size, (unsigned)replace);
 	return 0;
+}
+
+static void
+iris_record_noshow_tag(struct iris_session *s, uint64_t tag)
+{
+	if (tag == 0) return;
+	s->noshow_tags[s->noshow_head & 7u] = tag;
+	s->noshow_head = (uint8_t)((s->noshow_head + 1u) & 7u);
+}
+
+static bool
+iris_consume_noshow_tag(struct iris_session *s, uint64_t tag)
+{
+	if (tag == 0) return false;
+	for (uint32_t i = 0; i < 8u; i++) {
+		if (s->noshow_tags[i] == tag) {
+			s->noshow_tags[i] = 0;
+			return true;
+		}
+	}
+	return false;
 }
 
 static int
@@ -79,6 +104,11 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 		    hb->index != s->next_input_idx - 1u || hb->base_address != s->bitstream.iova ||
 		    hb->data_offset != 0 || hb->buffer_size != s->bitstream.size) return EIO;
 		s->input_queued = false;
+		if (s->input_no_output && !s->closing) {
+			(void)iris_consume_noshow_tag(s, hb->timestamp);
+			s->no_output_tag = hb->timestamp;
+			s->input_no_output = false;
+		}
 		return 0;
 	}
 	if (hb->type == HFI_BUFFER_RAW) {
@@ -109,6 +139,22 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 		uint32_t needed = s->y_stride * s->y_scanlines +
 		    s->uv_stride * (s->height / 2u - 1u) + row_bytes;
 		/* Damaged frames can be empty or short; their bytes are never copied to userland. */
+		bool noshow = (s->codec_type == IRIS_CODEC_VP9 || s->codec_type == IRIS_CODEC_AV1) &&
+		    (s->last_picture_type & HFI_PICTURE_NOSHOW) != 0;
+		s->last_picture_type = 0;
+		bool empty_raw = !data_corrupt && !noshow && returned.data_size == 0 &&
+		    (returned.flags & HFI_BUF_FW_FLAG_LAST) == 0 &&
+		    (s->codec_type == IRIS_CODEC_VP9 || s->codec_type == IRIS_CODEC_AV1);
+		if (noshow || empty_raw) {
+			returned.data_size = 0;
+			/* Only retire the caller token if the AU was explicitly marked invisible;
+			 * hidden reference sub-frames inside VP9 superframes or AV1 multi-frame TUs
+			 * recycle their RAW buffer silently while waiting for the visible sub-frame. */
+			if (!s->closing && returned.timestamp != 0 &&
+			    iris_consume_noshow_tag(s, returned.timestamp)) {
+				s->no_output_tag = returned.timestamp;
+			}
+		}
 		if (!data_corrupt && returned.data_size != 0 && returned.data_size < needed) return EIO;
 		s->raw_done[hb->index] = returned;
 		s->raw_state[hb->index] = data_corrupt ? IRIS_RAW_RETURNED_CORRUPT : IRIS_RAW_RETURNED;
@@ -132,6 +178,7 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 		return 0;
 	case HFI_BUFFER_NON_COMV: buf = &s->intern_non_comv; break;
 	case HFI_BUFFER_LINE: buf = &s->intern_line; break;
+	case HFI_BUFFER_PARTIAL: buf = &s->intern_partial; break;
 	case HFI_BUFFER_ARP:
 	case HFI_BUFFER_PERSIST:
 		if (hb->type != (s->bitrate ? HFI_BUFFER_ARP : HFI_BUFFER_PERSIST)) return EIO;
@@ -201,7 +248,7 @@ iris_reallocate_dpb(struct iris_session *s, uint32_t dpb_count)
 {
 	uint64_t dpb_bytes = (uint64_t)s->dpb_frame_size * dpb_count;
 	uint32_t dpb_iova = s->intern_dpb.iova;
-	uint32_t intern_base = IRIS_IOVA_INTERNAL_BASE + (s->session_id - 1u) * IRIS_IOVA_SESSION_STRIDE;
+	uint32_t intern_base = iris_session_internal_iova(s->session_id);
 	if (s->dpb_frame_size == 0 || dpb_count == 0 || dpb_bytes > IRIS_IOVA_SESSION_STRIDE ||
 	    dpb_iova < intern_base) {
 		s->psc_rejected = true;
@@ -229,7 +276,7 @@ iris_reconfigure_p010(struct iris_session *s, uint32_t raw_target)
 	uint32_t dpb_count = raw_target > IRIS_DPB_POOL_COUNT ? raw_target : IRIS_DPB_POOL_COUNT;
 	uint64_t dpb_bytes = (uint64_t)dpb_frame * dpb_count;
 	uint32_t dpb_iova = s->intern_dpb.iova;
-	uint32_t intern_base = IRIS_IOVA_INTERNAL_BASE + (s->session_id - 1u) * IRIS_IOVA_SESSION_STRIDE;
+	uint32_t intern_base = iris_session_internal_iova(s->session_id);
 	if (raw_size == 0 || dpb_frame == 0 || dpb_bytes > IRIS_IOVA_SESSION_STRIDE ||
 	    (uint64_t)raw_size * raw_target > IRIS_IOVA_RAW_SESSION_STRIDE ||
 	    dpb_iova < intern_base) {
@@ -253,4 +300,20 @@ iris_reconfigure_p010(struct iris_session *s, uint32_t raw_target)
 	s->dpb_frame_size = dpb_frame;
 	s->is_10bit = true;
 	return iris_dma_alloc_map(&s->intern_dpb, dpb_iova, dpb_size, false) ? 0 : ENOMEM;
+}
+
+static int
+iris_copy_plane_out(const uint8_t *src, uint32_t src_stride, uint64_t dst,
+    uint32_t dst_stride, uint32_t copy_w, uint32_t rows)
+{
+	if (dst == 0 || rows == 0) return 0;
+	if (dst_stride == src_stride) {
+		return copyout(src, (user_addr_t)dst, (size_t)(rows - 1u) * src_stride + copy_w);
+	}
+	for (uint32_t row = 0; row < rows; row++) {
+		int err = copyout(src + (size_t)row * src_stride,
+		    (user_addr_t)(dst + (uint64_t)row * dst_stride), copy_w);
+		if (err != 0) return err;
+	}
+	return 0;
 }

@@ -74,6 +74,7 @@ public:
 	mach_vm_address_t               clientAddress;  /* ... and where it is there */
 	uint8_t *                       kpixels;        /* where the pixel memory starts in the kernel, either way */
 	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; AnnibaleGPU.cpp) */
+	uint64_t                        drawnSince;     /* mach_absolute_time when the GPU burst for `drawn` began (B4 governor) */
 	uint32_t                        cpuSyncedFence; /* last GPU fence synced back to CPU PoC cache (AnnibaleGPU.cpp) */
 	struct minisurf_result          info;           /* addresses not filled in */
 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
@@ -91,6 +92,7 @@ public:
 		sharedABI = MINISURF_UNCLAIMED;
 		backing = NULL;
 		backingOffset = backingLength = 0;
+		drawnSince = 0;
 		probeCount[0] = probeCount[1] = probeCount[2] = probeCount[3] = 0;
 		return OSObject::init();
 	}

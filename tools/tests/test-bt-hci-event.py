@@ -319,8 +319,12 @@ static void annibale_bt_uart_take(uint32_t n) {
 }
 static const uint8_t *during_write;
 static unsigned during_count;
+static uint8_t last_write[300];
+static uint32_t last_write_len;
 static bool annibale_bt_uart_write(const uint8_t *d, uint32_t n) {
     mock_uart_writes++;
+    last_write_len = n < sizeof(last_write) ? n : (uint32_t)sizeof(last_write);
+    memcpy(last_write, d, last_write_len);
     if (n == 5 && d[0] == 1 && d[1] == 0x48 && d[2] == 0xfc && during_count) {
         assert(mock_uart_rx_len + during_count <= sizeof(mock_uart_rx));
         memcpy(mock_uart_rx + mock_uart_rx_len, during_write, during_count);
@@ -578,6 +582,29 @@ int main(void) {
 
     check_baud_ownership();
 
+    /* 4. Host commands reach the UART through bt_hci_adapt: bluetoothd's own LE event mask loses bit 40, and a
+     * voice link command becomes the enhanced one once the controller lists it; its status comes back renamed. */
+    const uint8_t le_mask[] = {1, 0x01, 0x20, 8, 0x7f, 0xfa, 0x86, 0x3f, 0xff, 0xf3, 0x0b, 0x00};
+    assert(bt_ios_put(le_mask, sizeof(le_mask)) == 0 && last_write_len == sizeof(le_mask));
+    assert(last_write[9] == 0xf2 && last_write[5] == 0xfa && bt_hci_adapt.le_mask_edits == 1);
+    uint8_t commands[3 + 0x44] = {4, 0x0e, 0x44, 1, 0x02, 0x10, 0};
+    commands[7 + 29] = 0x18;
+    bt_ring_in = bt_ring_staged = bt_ring_out = 0;
+    memcpy(mock_uart_rx, commands, sizeof(commands));
+    mock_uart_rx_len = sizeof(commands);
+    bt_ring_fill();
+    assert(bt_hci_adapt.enhanced_sco && bt_ring[25] == 0x0c);
+    const uint8_t setup[] = {1, 0x28, 0x04, 17, 0x01, 0x00, 0x40, 0x1f, 0, 0, 0x40, 0x1f, 0, 0, 0x0c, 0x00, 0x60, 0x00,
+        0x02, 0x3f, 0x03};
+    assert(bt_ios_put(setup, sizeof(setup)) == 0 && last_write_len == 4 + 59 && last_write[1] == 0x3d);
+    const uint8_t status[] = {4, 0x0f, 4, 0, 1, 0x3d, 0x04};
+    bt_ring_in = bt_ring_staged = bt_ring_out = 0;
+    memcpy(mock_uart_rx, status, sizeof(status));
+    mock_uart_rx_len = sizeof(status);
+    bt_ring_fill();
+    assert(bt_ring_used() == 7 && bt_ring[5] == 0x28 && bt_ring[6] == 0x04 && !bt_hci_adapt.pending_setup);
+    bt_ring_in = bt_ring_staged = bt_ring_out = 0;
+
     /* 5. nvm_edits patches tag 2 with AnnibaleBTGetAddress() in little-endian wire order. */
     uint8_t nvm_blob[4 + 12 + 2 + 12 + 6] = {
         0x02, 32, 0, 0,
@@ -592,7 +619,8 @@ int main(void) {
         assert(edits[2 + b].value == mock_bd_addr[5 - b]);
     }
 
-    puts("PASS: Skywalk sessions, fragmented/max ACL, ring backpressure, local completions, 0xFC48 & BD_ADDR (ASan+UBSan)");
+    puts("PASS: Skywalk sessions, fragmented/max ACL, ring backpressure, local completions, 0xFC48, HCI adaptations "
+         "& BD_ADDR (ASan+UBSan)");
     return 0;
 }
 """
@@ -621,7 +649,8 @@ def main() -> int:
     ring_define = re.search(r"^#define BT_RING\s+.*$", ios_text, re.M).group(0)
     ios_funcs = "\n".join(
         fn if fn.startswith("#") else cut_function(ios_text, fn) for fn in (
-            "bt_ring_used", "bt_finish_wire_frame", "bt_insert_reply", "bt_ring_drop_session_locked",
+            "bt_ring_used", '#include "annibale_bt_hci_adapt.inc"', "bt_finish_wire_frame", "bt_insert_reply",
+            "bt_ring_drop_session_locked",
             '#include "annibale_bt_sleep.inc"', "bt_ring_fill", "bt_uart_send_locked", "btsk_pre_connect", "btsk_connected",
             "btsk_pre_disconnect", "btsk_disconnected", "bt_change_baud", "bt_answer_vendor", "bt_ios_put",
             "bt_ring_peek")) + "\n" + "\n".join(

@@ -725,7 +725,8 @@ iris_power_and_clocks(void)
 	uint32_t pll_mode = mmio_r32(g_iris.vidcc, VIDCC_PLL0_MODE);
 	uint32_t pll_opmode = mmio_r32(g_iris.vidcc, VIDCC_PLL0_OPMODE);
 	if ((pll_mode & 1u) == 0 || (pll_opmode & 1u) == 0) {
-		if ((mmio_r32(g_iris.vidcc, VIDCC_PLL0_L_VAL) & 0xffffu) == 0) {
+		uint32_t cur_l = mmio_r32(g_iris.vidcc, VIDCC_PLL0_L_VAL) & 0xffffu;
+		if (cur_l == 0) {
 			mmio_w32(g_iris.vidcc, VIDCC_PLL0_MODE, pll_mode & ~4u);
 			mmio_w32(g_iris.vidcc, VIDCC_PLL0_L_VAL, 0x44440025u);
 			mmio_w32(g_iris.vidcc, VIDCC_PLL0_ALPHA_VAL, 0x8000u);
@@ -738,6 +739,9 @@ iris_power_and_clocks(void)
 			mmio_w32(g_iris.vidcc, VIDCC_PLL0_TEST_CTL_U, 0u);
 			mmio_w32(g_iris.vidcc, VIDCC_PLL0_MODE,
 			    mmio_r32(g_iris.vidcc, VIDCC_PLL0_MODE) & ~1u);
+		} else if (cur_l != 0x25u || g_iris.pll_dirty) {
+			mmio_w32(g_iris.vidcc, VIDCC_PLL0_L_VAL, 0x44440025u);
+			mmio_w32(g_iris.vidcc, VIDCC_PLL0_ALPHA_VAL, 0x8000u);
 		}
 		mmio_w32(g_iris.vidcc, VIDCC_PLL0_MODE,
 		    mmio_r32(g_iris.vidcc, VIDCC_PLL0_MODE) | 4u);
@@ -801,6 +805,9 @@ iris_power_and_clocks(void)
 	    !iris_enable_cbcr(g_iris.gcc, GCC_VIDEO_AXI1_CBCR, true)) {
 		return false;
 	}
+	g_iris.opp_index = 0u;
+	g_iris.rail_opp_index = 4u; /* annibale_rpmh_multimedia votes NOM on both rails */
+	g_iris.pll_dirty = false;
 	return true;
 }
 
@@ -991,6 +998,7 @@ iris_smmu_return_quiesce(void)
 }
 
 #include "annibale_iris_poweroff.inc"
+#include "annibale_iris_opp.inc"
 
 bool annibale_iris_return_quiesce(void);
 
@@ -1035,8 +1043,10 @@ void
 iris_hw_rest(void)
 {
 	if (g_iris.hw_ready && annibale_iris_return_quiesce()) {
+		iris_pll0_reset_to_base();
 		iris_clocks_down();
 		(void)annibale_rpmh_multimedia(ANNIBALE_RPMH_CLIENT_VIDEO, 0, false);
+		g_iris.rail_opp_index = 0u;
 		g_iris.hw_attempted = false;
 		annibale_busy(ANNIBALE_BUSY_VIDEO, false);
 		iris_say("no session: off\n");

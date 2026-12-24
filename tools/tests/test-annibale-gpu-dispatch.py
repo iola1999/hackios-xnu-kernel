@@ -59,6 +59,7 @@ static void adreno8_to_memory(vm_offset_t address, uint64_t size) {
 static void delay_for_interval(uint32_t interval, uint64_t unit) { (void)interval; (void)unit; }
 static void proc_selfname(char *buf, int size) { snprintf(buf, (size_t)size, "testapp"); }
 static int proc_selfpid(void) { return 42; }
+static void proc_name(int pid, char *buf, int size) { snprintf(buf, (size_t)size, "%s", pid == 10 ? "backboardd" : "app"); }
 static void adreno8_sleep_us(uint32_t us) { (void)us; }
 #endif
 '''
@@ -416,7 +417,7 @@ def main():
         worked=source[source.index('\tcase kAnnibaleGPUWorked:'):source.index('\tcase kAnnibaleSurface:')]
         set_param=source[source.index('\tcase kMsmSetParam:'):source.index('\tcase kMsmGemCpuFini:')]
         queue_unit='''#include <cassert>\n#include <cstdint>\n#include <cstring>\nstatic bool a830, gpu_ready=true, gpu_preempt; static bool annibale_platform_is_annibale(){return a830;}
-        enum { kMsmSubmitQueueNew, kMsmSubmitQueueClose, kMsmSubmitQueueQuery, kAnnibaleGPUWorked, kMsmSetParam, kIOReturnSuccess, kIOReturnBadArgument, kIOReturnUnsupported, kIOReturnNotReady, kIOReturnNoMemory };
+        enum { kMsmSubmitQueueNew, kMsmSubmitQueueClose, kMsmSubmitQueueQuery, kAnnibaleGPUWorked, kMsmSetParam, kIOReturnSuccess, kIOReturnBadArgument, kIOReturnUnsupported, kIOReturnNotReady, kIOReturnNoMemory, kIOReturnNotPermitted };
         #define MSM_PARAM_COMM 0x0c
         #define MSM_PARAM_CMDLINE 0x0d
         #define GPU_CLIENT_QUEUES 16
@@ -435,7 +436,9 @@ def main():
         static bool gpuWait(uint32_t, uint64_t){return true;}
         static int copyout(const void *src, user_addr_t dst, size_t len){memcpy(reinterpret_cast<void*>(dst), src, len); return 0;}
         static bool annibale_gpu_parameter(uint32_t w,uint64_t *v){assert(depth==1);if(w==0x07&&gpu_ready){*v=gpu_preempt?2:1;return true;}return false;}
+        static bool mock_pid_disabled; static bool adreno8_context_pid_disabled(int){return mock_pid_disabled;}
         struct AnnibaleGPUUserClient {
+            int fPid = 42;
             uint32_t fNextQueue = 0; struct gpu_queue fQueues[GPU_CLIENT_QUEUES]{};
             int32_t submitQueueSlot(uint32_t queueId);
             IOReturn submitQueueNew(struct msm_submitqueue *request);
@@ -464,6 +467,8 @@ def main():
         for(unsigned param=0;param<0x18;param++)
         assert(c.call(kMsmSetParam,param,0)==((param==0x0c||param==0x0d)?kIOReturnSuccess:kIOReturnBadArgument));}
         a830=true; gpu_preempt=true; gpu_ready=true; AnnibaleGPUUserClient c;
+        mock_pid_disabled=true; struct msm_submitqueue qd{0,1,0};
+        assert(c.submitQueueNew(&qd)==kIOReturnNotPermitted && !depth); mock_pid_disabled=false;
         struct msm_submitqueue q{0,1,0}; assert(c.submitQueueNew(&q)==kIOReturnSuccess && q.id==1 && c.submitQueueSlot(1)==2);
         mock_faults[2]=3; uint64_t faults=0;
         assert(c.call(kMsmSubmitQueueQuery,0,0,1,reinterpret_cast<uint64_t>(&faults),0)==kIOReturnSuccess && faults==3);

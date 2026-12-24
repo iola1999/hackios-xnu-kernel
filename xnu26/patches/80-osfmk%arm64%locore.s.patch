@@ -1,62 +1,145 @@
 diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
-index 3f42af80fee0..3d6d1bf2435c 100644
+index 3f42af80fee0..b8c9d0e1f2a3 100644
 --- a/osfmk/arm64/locore.s
 +++ b/osfmk/arm64/locore.s
-@@ -980,6 +980,57 @@ el1_sp1_serror_vector_long:
+@@ -32,6 +32,7 @@
+ #include <arm64/machine_machdep.h>
+ #include <arm64/machine_routines_asm.h>
+ #include <arm64/proc_reg.h>
++#include <arm64/arm64_timebase_fasttrap_policy.h>
+ #include <pexpert/arm64/board_config.h>
+ #include <mach/exception_types.h>
+ #include <mach_kdp.h>
+@@ -980,6 +981,17 @@ el1_sp1_serror_vector_long:
  .endmacro
  
  el0_synchronous_vector_64_long:
-+#if defined(ANNIBALE_ARM64E_USERLAND) && !__ARM_KERNEL_PROTECT__ && !CONFIG_SPTM && !HAS_CONTINUOUS_HWCLOCK
-+	stp		x1, x2, [sp, #-32]!
-+	stp		x3, x4, [sp, #16]
-+	mrs		x1, ESR_EL1
-+	movz	w2, #0x5600, lsl #16
-+	movk	w2, #0x0080
-+	cmp		x1, x2
-+	b.ne	Lel0_sync_slowpath
-+	cmn		w16, #3
-+	b.eq	Lel0_timebase_fast_ok
-+	cmn		w16, #4
-+	b.ne	Lel0_sync_slowpath
-+Lel0_timebase_fast_ok:
-+	mrs		x1, TPIDR_EL1
-+	ldr		x1, [x1, ACT_CPUDATAP]
-+	ldr		w2, [x1, CPU_PENDING_AST]
-+	cbnz	w2, Lel0_sync_slowpath
-+1:
-+	adrp	x3, EXT(mach_absolutetime_asleep)@page
-+	add		x3, x3, EXT(mach_absolutetime_asleep)@pageoff
-+	ldr		x4, [x3]
-+	ldr		x2, [x1, CPU_BASE_TIMEBASE]
-+	isb
-+	mrs		x0, CNTVCT_EL0
-+	ldr		x3, [x1, CPU_BASE_TIMEBASE]
-+	cmp		x2, x3
-+	b.ne	1b
-+	adrp	x3, EXT(annibale_timebase_scale_125)@page
-+	add		x3, x3, EXT(annibale_timebase_scale_125)@pageoff
-+	ldr		w3, [x3]
-+	cbz		w3, 2f
-+	add		x0, x0, x0, lsr #2
-+2:
-+	add		x0, x0, x2
-+	cmn		w16, #4
-+	b.ne	3f
-+	dmb		ish
-+	adrp	x3, EXT(mach_absolutetime_asleep)@page
-+	add		x3, x3, EXT(mach_absolutetime_asleep)@pageoff
-+	ldr		x3, [x3]
-+	cmp		x4, x3
-+	b.ne	1b
-+	add		x0, x0, x4
-+3:
-+	ldp		x3, x4, [sp, #16]
-+	ldp		x1, x2, [sp], #32
-+	ERET_NO_STRAIGHT_LINE_SPECULATION
-+Lel0_sync_slowpath:
-+	ldp		x3, x4, [sp, #16]
-+	ldp		x1, x2, [sp], #32
++#if defined(ANNIBALE_ARM64E_USERLAND) && !__ARM_KERNEL_PROTECT__ && !CONFIG_SPTM && !HAS_MTE && !HAS_ARM_FEAT_SME && !SOP_DEBUG && !HAS_APPLE_GENERIC_TIMER && !HAS_CONTINUOUS_HWCLOCK
++	/*
++	 * Fast-trap EL0 SVC #0x80 for MACH_ARM_TRAP_ABSTIME (-3) and
++	 * MACH_ARM_TRAP_CONTTIME (-4) before EL0_64_VECTOR spills 512B NEON
++	 * and 30 GPRs. Non-matching traps fall straight through with only NZCV touched.
++	 */
++	cmn		w16, #ARM64_FASTTRAP_MACH_ABSTIME_NEG
++	ccmn	w16, #ARM64_FASTTRAP_MACH_CONTTIME_NEG, #4, ne
++	b.eq	Lel0_fast_timebase_trap
++Lel0_synchronous_vector_64_slow:
 +#endif
  	EL0_64_VECTOR	sync
  	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
  	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
+@@ -1011,6 +1023,114 @@ el0_serror_vector_64_long:
+ 	mov		x2, #(FLEH_DISPATCH64_OPTION_NONE)
+ 	b		fleh_dispatch64
+ 
++#if defined(ANNIBALE_ARM64E_USERLAND) && !__ARM_KERNEL_PROTECT__ && !CONFIG_SPTM && !HAS_MTE && !HAS_ARM_FEAT_SME && !SOP_DEBUG && !HAS_APPLE_GENERIC_TIMER && !HAS_CONTINUOUS_HWCLOCK
++	/*
++	 * Out-of-line EL0 timebase fast-trap handler.
++	 * Preserves x1..x30, SP_EL0, NEON, SPSR_EL1, ELR_EL1, and SCTLR_EL1;
++	 * uses safe ISB + CNTVCT_EL0 (CNTVCTSS_EL0 traps under Gunyah EL2) and
++	 * exact 5/4 shift-add scaling when annibale_timebase_scale_125 != 0.
++	 */
++	.align 2
++Lel0_fast_timebase_trap:
++	stp		x1, x2, [sp, #-32]!
++	stp		x3, x4, [sp, #16]
++
++	/* Verify exact AArch64 SVC #0x80 syndrome (EC=0x15, IL=1, ISS=0x80). */
++	mrs		x1, ESR_EL1
++	movz	w2, #ARM64_FASTTRAP_ESR_SVC64_SWI80_HI, lsl #16
++	movk	w2, #ARM64_FASTTRAP_ESR_SVC64_SWI80_LO
++	cmp		x1, x2
++	b.ne	Lel0_fast_timebase_fallback
++
++	/*
++	 * Fall back when kdebug is actively tracing DBG_MACH_EXCP_SYNC_ARM (0x0103).
++	 * Preserves full ktrace fidelity while staying active when typefilter masks 0x0103.
++	 */
++	adrp	x1, EXT(kdebug_enable)@page
++	ldr		w1, [x1, EXT(kdebug_enable)@pageoff]
++	tbz		w1, #ARM64_FASTTRAP_KDEBUG_TRACE_BIT, Lel0_fast_timebase_kdebug_ok
++	adrp	x1, EXT(kdbg_trace_emit_ptr)@page
++	ldr		x1, [x1, EXT(kdbg_trace_emit_ptr)@pageoff]
++	ldr		w1, [x1]
++	cbz		w1, Lel0_fast_timebase_kdebug_ok
++	cmp		w1, #ARM64_FASTTRAP_KDEMIT_TYPEFILTER
++	b.ne	Lel0_fast_timebase_fallback
++	adrp	x1, EXT(kdbg_typefilter)@page
++	ldr		x1, [x1, EXT(kdbg_typefilter)@pageoff]
++	cbz		x1, Lel0_fast_timebase_fallback
++	ldrb	w1, [x1, #ARM64_FASTTRAP_KDBG_SYNC_ARM_BYTE]
++	tbnz	w1, #ARM64_FASTTRAP_KDBG_SYNC_ARM_BIT, Lel0_fast_timebase_fallback
++Lel0_fast_timebase_kdebug_ok:
++
++#if DEVELOPMENT || DEBUG
++	/* Fall back when monotonicity timebase validation is enabled. */
++	adrp	x1, EXT(timebase_validation)@page
++	ldr		w1, [x1, EXT(timebase_validation)@pageoff]
++	cbnz	w1, Lel0_fast_timebase_fallback
++#endif
++
++	/* Fall back if any per-CPU AST is pending. */
++	mrs		x2, TPIDR_EL1
++	ldr		x2, [x2, ACT_CPUDATAP]
++	ldr		w1, [x2, CPU_PENDING_AST]
++	cbnz	w1, Lel0_fast_timebase_fallback
++
++	adrp	x1, EXT(annibale_timebase_scale_125)@page
++	ldr		w3, [x1, EXT(annibale_timebase_scale_125)@pageoff]
++
++	cmn		w16, #ARM64_FASTTRAP_MACH_CONTTIME_NEG
++	b.eq	Lel0_fast_conttime_read
++
++	/* MACH_ARM_TRAP_ABSTIME (-3): mirror ml_get_timebase() retry loop. */
++1:
++	ldr		x1, [x2, CPU_BASE_TIMEBASE]
++	isb		sy
++	mrs		x0, CNTVCT_EL0
++	ldr		x4, [x2, CPU_BASE_TIMEBASE]
++	cmp		x1, x4
++	b.ne	1b
++	cbz		w3, 2f
++	add		x0, x0, x0, lsr #2
++2:
++	add		x0, x0, x1
++	ldp		x3, x4, [sp, #16]
++	ldp		x1, x2, [sp], #32
++	ERET_NO_STRAIGHT_LINE_SPECULATION
++
++Lel0_fast_conttime_read:
++	/* MACH_ARM_TRAP_CONTTIME (-4): mirror mach_continuous_time() retry loop. */
++	stp		x5, x6, [sp, #-16]!
++	adrp	x5, EXT(mach_absolutetime_asleep)@page
++	add		x5, x5, EXT(mach_absolutetime_asleep)@pageoff
++1:
++	ldr		x6, [x5]							// read1 = mach_absolutetime_asleep
++	dmb		ishld
++2:
++	ldr		x1, [x2, CPU_BASE_TIMEBASE]
++	isb		sy
++	mrs		x0, CNTVCT_EL0
++	ldr		x4, [x2, CPU_BASE_TIMEBASE]
++	cmp		x1, x4
++	b.ne	2b
++	dmb		ish									// OSMemoryBarrier() before read2
++	ldr		x4, [x5]							// read2 = mach_absolutetime_asleep
++	cmp		x6, x4
++	b.ne	1b
++	cbz		w3, 3f
++	add		x0, x0, x0, lsr #2
++3:
++	add		x0, x0, x1
++	add		x0, x0, x6
++	ldp		x5, x6, [sp], #16
++	ldp		x3, x4, [sp, #16]
++	ldp		x1, x2, [sp], #32
++	ERET_NO_STRAIGHT_LINE_SPECULATION
++
++Lel0_fast_timebase_fallback:
++	ldp		x3, x4, [sp, #16]
++	ldp		x1, x2, [sp], #32
++	b		Lel0_synchronous_vector_64_slow
++#endif
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR)
+ 	.text

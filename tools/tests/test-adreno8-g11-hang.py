@@ -27,6 +27,7 @@ SYS_STUBS = {
     "sys/stat.h": "",
     "sys/systm.h": "",
     "sys/proc.h": "static inline int proc_selfpid(void) { return 77; }\n"
+    "static inline void proc_name(int pid, char *buf, int size) { snprintf(buf, (size_t)size, \"%s\", pid == 10 ? \"backboardd\" : \"app\"); }\n"
     "static inline void proc_selfname(char *buf, int sz) { snprintf(buf, (size_t)sz, \"backboardd\"); }\n",
     "sys/annibale_input.h": "bool annibale_platform_is_annibale(void);\n",
     "vm/vm_kern.h": "#define KMA_KOBJECT 1\n#define KMA_ZERO 2\n#define KMA_DATA 4\n#define VM_KERN_MEMORY_IOKIT 0\n",

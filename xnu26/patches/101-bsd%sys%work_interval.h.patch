@@ -1,0 +1,32 @@
+diff --git a/bsd/sys/work_interval.h b/bsd/sys/work_interval.h
+index 3d5e78c..883844d 100644
+--- a/bsd/sys/work_interval.h
++++ b/bsd/sys/work_interval.h
+@@ -296,6 +296,9 @@ int     work_interval_leave(void);
+ #define WORK_INTERVAL_OPERATION_NOTIFY  0x00000003      /* arg is a work_interval_notification_t */
+ #define WORK_INTERVAL_OPERATION_CREATE2 0x00000004      /* arg is a work_interval_create_params */
+ #define WORK_INTERVAL_OPERATION_JOIN    0x00000005      /* arg is a port_name */
++#define WORK_INTERVAL_OPERATION_START   0x00000006      /* arg is a work_interval_instance_params */
++#define WORK_INTERVAL_OPERATION_UPDATE  0x00000007      /* arg is a work_interval_instance_params */
++#define WORK_INTERVAL_OPERATION_FINISH  0x00000008      /* arg is a work_interval_instance_params */
+ #define WORK_INTERVAL_OPERATION_GET_FLAGS 0x00000009    /* arg is a port name */
+ #define WORK_INTERVAL_OPERATION_SET_NAME  0x0000000a    /* arg is name string (char[WORK_INTERVAL_NAME_MAX])*/
+ #define WORK_INTERVAL_OPERATION_SET_WORKLOAD_ID  0x0000000b    /* arg is a work_interval_workload_id_params */
+@@ -334,6 +337,17 @@ struct work_interval_create_params {
+ 	uint32_t        wicp_create_flags;
+ };
+ 
++/* Head of the instance struct passed by libsystem_kernel work_interval_instance_{start,update,finish}. */
++struct work_interval_instance_params {
++	uint64_t        wiip_work_interval_id;
++	uint64_t        wiip_instance_id;       /* out param for START, in param for UPDATE and FINISH */
++	uint64_t        wiip_start;
++	uint64_t        wiip_finish;
++	uint64_t        wiip_deadline;
++	uint64_t        wiip_complexity;
++	uint32_t        wiip_create_flags;
++};
++
+ struct work_interval_workload_id_params {
+ 	uint32_t        wlidp_flags;            /* in/out param */
+ 	uint32_t        wlidp_wicreate_flags;   /* in/out param */

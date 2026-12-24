@@ -46,7 +46,8 @@ using IOReturn = int;
 struct IOExternalMethodArguments;
 enum { kIOReturnSuccess, kIOReturnBadArgument, kIOReturnNoMemory,
        kIOReturnNotReady, kIOReturnNotFound, kIOReturnUnsupported,
-       kIOReturnVMError, kIOReturnTimeout, kIOReturnNoResources, kIOReturnNoSpace };
+       kIOReturnVMError, kIOReturnTimeout, kIOReturnNoResources, kIOReturnNoSpace,
+       kIOReturnNotPermitted };
 enum { GPU_REFUSE_NOT_READY = 1, GPU_REFUSE_NO_RANGE = 2, GPU_REFUSE_NO_TABLE = 3 };
 #define GPU_KEEP_FROM (256u << 10)
 #define GPU_CLIENT_QUEUES 16
@@ -196,6 +197,7 @@ struct MiniIOSurface {
     uint8_t *kpixels = nullptr;
     unsigned held = 1;
     uint32_t drawn = 0;
+    uint64_t drawnSince = 0;
     uint32_t cpuSyncedFence = 0;
     void *client = nullptr;
     struct { uint64_t allocSize; uint32_t offset, bytesPerRow, width, height, pixelFormat, planeCount; } info{};
@@ -308,6 +310,12 @@ static void annibale_gpu_to_memory(void *start, uint64_t size) {
 }
 static void annibale_gpu_report(const char *) {}
 static bool annibale_gpu_recover() { return recover_ok; }
+static bool adreno8_gpu8_preempt;
+static int disabled_pid;
+static unsigned forget_pid_calls;
+static int last_forgot_pid;
+static bool adreno8_context_pid_disabled(int pid) { return disabled_pid != 0 && pid == disabled_pid; }
+static void adreno8_context_forget_pid(int pid) { ++forget_pid_calls; last_forgot_pid = pid; if (disabled_pid == pid) disabled_pid = 0; }
 static void annibale_gpu_worked(uint64_t *time, uint32_t *count, uint32_t by[7]) {
     *time = *count = 0; memset(by, 0, 7 * sizeof(*by));
 }
@@ -324,7 +332,7 @@ static void reset() {
     for (auto *m : IOMemoryDescriptor::allocated) delete m;
     IOMemoryDescriptor::allocated.clear();
     a830 = false; ready = mapped_ok = unmap_ok = fence_done = true;
-    recover_ok = false;
+    recover_ok = false; adreno8_gpu8_preempt = false; disabled_pid = 0; forget_pid_calls = 0; last_forgot_pid = 0;
     map_calls = unmap_calls = freed_addresses = done_calls = submit_calls = map_fail_at = 0;
     releases_in_lock = drops_in_lock = 0;
     wrong_pages = busy_for = 0; context_depth = 4; done_hook = nullptr;
@@ -766,11 +774,11 @@ static void g11_long_submission_progress() {
     /* Single 35 s wait (> GPU_STALL_MS) with advancing IB1/IB2 rem must NOT report a stall. */
     assert(!gpuWait(205u, 35000));
     assert(!gGPUReported);
-    /* Once CP freezes at a fixed signature, GPU_STALL_MS reports "no answer" after 30 s frozen. */
+    /* Once CP freezes at a fixed signature, GPU_STALL_MS reports "no answer" after 10 s frozen. */
     cp_progress_hook = nullptr; cp_progress_ok = true; cp_progress_sig = 0xdeadbeefULL;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 6; i++) {
         (void)gpuWait(205u, 5000);
-        if (gGPUReported) { assert(i == 6); break; }
+        if (gGPUReported) { assert(i == 2); break; }
     }
     assert(gGPUReported);
     IOLockUnlock(gGPULock);
@@ -876,7 +884,7 @@ static void reclaim_space() {
     assert(c.gemNew(&request, nullptr, &io) == kIOReturnNoSpace);
     assert(now >= GPU_RECLAIM_WAIT_MS * NSEC_PER_MSEC && !gGPUReported && d.fLeftCount == 1 && !pm->freed);
     assert(c.fBufferCount == 0 && freed_addresses == 0);
-    assert(final_no_range_size == GPU_KEEP_FROM && final_pending_fence == d.fLeft[0].fence);
+    assert(final_no_range_size == GPU_KEEP_FROM && final_pending_fence == d.fLeft[0].fences[0]);
     fence_done = true; c.clientClose(); c.free(); d.clientClose(); d.free();
 
     /* A long fence is first in the client list; the earlier fence becomes reclaimable
@@ -889,7 +897,7 @@ static void reclaim_space() {
     fence_done = false;
     fast.freeBuffer(fast_b); slow.freeBuffer(slow_b);
     assert(slow.fLeftCount == 1 && fast.fLeftCount == 1);
-    slow.fLeft[0].fence = 9;  /* later submission on the same queue */
+    slow.fLeft[0].fences[0] = 9;  /* later submission on the same queue */
     done_hook = [](uint32_t fence) { return fence == 7 && now >= 2 * NSEC_PER_MSEC; };
     space_limit = space_used; request = {large, 0, 0};
     assert(requester.gemNew(&request, nullptr, &io) == kIOReturnSuccess && "retry after waiting must reap a retired fence");
@@ -1123,7 +1131,7 @@ def main():
         execute(unit(source, memory), folder, "lifecycle_16k")
         if args.mutations:
             changes = [
-                ("release_stopped", memory, "busy = gGPUReported || !annibale_gpu_ready() || (last", "busy = gGPUReported || (last", False),
+                ("release_stopped", memory, "busy = gGPUReported || !annibale_gpu_ready() || busyCount != 0;", "busy = gGPUReported || busyCount != 0;", False),
                 ("ignore_unmap", memory, "!annibale_gpu_unmap(address, size)", "(annibale_gpu_unmap(address, size), false)", False),
                 ("partial_release", memory, "\n\t\t\tmemory->retain();", "\n\t\t\t/* removed retain */", False),
                 ("reuse_failed_kept", memory, "if (!gpuReleaseMapping(k->address, k->size))", "if ((gpuReleaseMapping(k->address, k->size), false))", False),

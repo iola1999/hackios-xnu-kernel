@@ -1,5 +1,5 @@
 diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
-index f4d148bd1b44..d3bb7ea584c3 100644
+index f4d148bd1b44..a1b2c3d4e5f6 100644
 --- a/osfmk/arm64/proc_reg.h
 +++ b/osfmk/arm64/proc_reg.h
 @@ -243,6 +243,14 @@
@@ -17,3 +17,36 @@ index f4d148bd1b44..d3bb7ea584c3 100644
  #elif defined (VMAPPLE)
  
  /* I-Cache. */
+@@ -1145,18 +1153,18 @@
+ #endif /* HAS_16BIT_ASID */
+ 
+ #define TCR_EL1_BASE \
+-	(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |         \
++	(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |         \
+ 	 TCR_IRGN0_WRITEBACK | (T0SZ_BOOT << TCR_T0SZ_SHIFT) |          \
+-	 TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK | \
++	 TCR_SH1_INNER | TCR_ORGN1_WRITEBACK | \
+ 	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
+ 	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
+ 	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
+ 
+ #if __ARM64_PMAP_SUBPAGE_L1__ && CONFIG_SPTM
+ #define TCR_EL1_BASE_BOOT \
+-	(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |         \
++	(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |         \
+ 	 TCR_IRGN0_WRITEBACK | (T0SZ_EARLY_BOOT << TCR_T0SZ_SHIFT) |          \
+-	 TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK | \
++	 TCR_SH1_INNER | TCR_ORGN1_WRITEBACK | \
+ 	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
+ 	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
+ 	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
+@@ -1835,7 +1843,8 @@
+ #define SH_NONE         0x0 /* Non shareable  */
+ #define SH_NONE         0x0 /* Device shareable */
+ #define SH_DEVICE       0x2 /* Normal memory Inner non shareable - Outer non shareable */
+-#define SH_OUTER_MEMORY 0x2 /* Normal memory Inner shareable - Outer shareable */
++/* XNU maps normal memory with SH_OUTER_MEMORY; use Inner Shareable as Linux arm64 does on SM8750. */
++#define SH_OUTER_MEMORY 0x3
+ #define SH_INNER_MEMORY 0x3 /* Normal memory Inner shareable - Outer non shareable */
+ 
+ #if HAS_MTE

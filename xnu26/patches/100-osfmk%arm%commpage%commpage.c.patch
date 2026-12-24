@@ -1,0 +1,20 @@
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index 1f672e9..802a6bf 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -454,6 +454,15 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
+ 	gARM_FEAT_AES = 1;
+ 	gARM_FEAT_SHA256 = 1;
+ 	bits |= kHasARMv8Crypto;
++#else
++	gARM_FEAT_AES = (isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_EN;
++	gARM_FEAT_PMULL = (isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_PMULL_EN;
++	gARM_FEAT_SHA1 = (isar0 & ID_AA64ISAR0_EL1_SHA1_MASK) >= ID_AA64ISAR0_EL1_SHA1_EN;
++	gARM_FEAT_SHA256 = (isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_EN;
++	/* kHasARMv8Crypto is also kHasFeatAES, kHasFeatPMULL, kHasFeatSHA1 and kHasFeatSHA256, so it needs all four. */
++	if (gARM_FEAT_AES && gARM_FEAT_PMULL && gARM_FEAT_SHA1 && gARM_FEAT_SHA256) {
++		bits |= kHasARMv8Crypto;
++	}
+ #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
+ 
+ 	*commpage_bits |= bits;

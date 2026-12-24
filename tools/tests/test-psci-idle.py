@@ -97,8 +97,10 @@ static void gic_v3_signal_kinds(int cpu, uint32_t kinds[GIC_SIGNAL_KINDS]) {
 
 #define __builtin_arm_wfi() do { g_wfi_calls++; } while (0)
 static uint64_t g_waits;        /* the interrupt that waits for the first processor back */
-#define __builtin_arm_rsr64(name) (assert(strcmp(name, "ICC_HPPIR1_EL1") == 0), g_waits)
+#define __builtin_arm_rsr64(name) (strcmp(name, "CNTVCT_EL0") == 0 ? g_now : (assert(strcmp(name, "ICC_HPPIR1_EL1") == 0), g_waits))
 #define scnprintf snprintf
+
+__STUCK_HEADER__
 
 /* The chip's sleep: what the drivers say to it, and the boot loader's core that is told. */
 static bool g_may = true, g_loader_may;
@@ -525,7 +527,9 @@ def extract(src: str, begin: str, end: str) -> str:
 
 def main() -> None:
     text = PSCI_C.read_text()
+    stuck_h = (ROOT / "xnu/files/osfmk/arm64/annibale_stuck_cpu.h").read_text()
     code = (HARNESS
+        .replace("__STUCK_HEADER__", stuck_h)
         .replace("__PSCI_DEFINES__", extract(text, "#define PSCI_VERSION", "extern void loader_return"))
         .replace("__PSCI_STATE__", extract(text, "static bool     psci_idle_possible;", "static int64_t\npsci_call("))
         .replace("__PSCI_FUNCS__", extract(text, "static const char *\npsci_error(", "\n/* A processor other than the boot processor says")

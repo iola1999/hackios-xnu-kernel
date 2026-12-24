@@ -98,3 +98,15 @@
 96-pexpert%arm%pe_bootargs.c.patch
 97-osfmk%arm64%sptm%arm_init_sptm.c.patch
 98-bsd%kern%kern_sysctl.c.patch
+99-osfmk%arm64%status.c.patch
+100-osfmk%arm%commpage%commpage.c.patch
+101-bsd%sys%work_interval.h.patch
+102-osfmk%arm%machine_routines_common.c.patch
+103-osfmk%kern%machine.h.patch
+104-bsd%kern%sys_persona.c.patch
+105-bsd%sys%persona.h.patch
+106-osfmk%kern%sched_clutch.c.patch
+107-osfmk%kern%thread_group.c.patch
+108-osfmk%kern%thread_group.h.patch
+109-bsd%kern%kdebug.c.patch
+110-bsd%sys%kdebug_common.h.patch

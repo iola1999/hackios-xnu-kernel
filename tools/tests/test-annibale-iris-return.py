@@ -224,7 +224,13 @@ void iris_sleep_us(uint32_t us)
 }
 
 static void iris_rcgr_enable_xo(vm_offset_t base, uint32_t cmd_off, uint32_t cfg_off);
+bool annibale_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level)
+{
+    (void)client; (void)name; (void)min_level;
+    return true;
+}
 #include "annibale_iris_poweroff.inc"
+#include "annibale_iris_opp.inc"
 
 __HW_FUNCTIONS__
 

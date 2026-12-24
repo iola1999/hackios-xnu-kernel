@@ -29,6 +29,34 @@
 #define UFSHC_IE_UTRCE      (1u << 0)  /* UTP Transfer Request Completion Enable */
 #define UFSHC_IE_UE         (1u << 2)  /* UIC Error Enable */
 #define UFSHC_IE_UTPMS      (1u << 4)  /* UIC Power Mode Status Enable */
+#define UFSHC_IE_UHXS       (1u << 5)  /* UIC Hibernate Exit Status Enable */
+#define UFSHC_IE_UHES       (1u << 6)  /* UIC Hibernate Enter Status Enable */
+#define UFSHC_IE_BASE       (UFSHC_IE_UTRCE | UFSHC_IE_UE | UFSHC_IE_UTPMS)
+#define UFSHC_IS_AH8_ERR    (UFSHC_IS_UHES | UFSHC_IS_UHXS)
+
+static uint64_t hc_ah8_errors;
+
+/*
+ * Per JESD223 / Linux ufshcd_is_auto_hibern8_error(): successful hardware Auto-Hibern8
+ * transitions do not raise IS.UHES/IS.UHXS. Those bits with Auto-Hibern8 active and no
+ * manual DME_HIBERNATE_ENTER/EXIT UIC command in flight indicate an Auto-Hibern8 error.
+ */
+static inline bool
+ufshc_is_auto_h8_error(uint32_t is, bool auto_h8, bool link_held)
+{
+	return auto_h8 && !link_held && (is & UFSHC_IS_AH8_ERR) != 0;
+}
+
+static void
+ufshc_intr_set_ah8_watch(bool on)
+{
+	if (on) {
+		hc_write(UFSHC_IS, UFSHC_IS_AH8_ERR);
+		hc_write(UFSHC_IE, UFSHC_IE_BASE | UFSHC_IE_UHES | UFSHC_IE_UHXS);
+	} else {
+		hc_write(UFSHC_IE, UFSHC_IE_BASE);
+	}
+}
 
 /* UFSHC_UTRIACR bit masks */
 #define UTRIACR_IAEN        (1u << 31) /* Interrupt Aggregation Enable */
@@ -198,15 +226,25 @@ ufshc_intr(__unused void *context, __unused uint32_t intid)
 		return;
 	}
 	uint32_t is = hc_read(UFSHC_IS);
-	if (hc_link_probe >= 2 && hc_link_probe <= 5) {
-		is &= ~(UFSHC_IS_UHES | UFSHC_IS_UHXS);
-	}
-	if (hc_link_probe != 0) {
-		/* UIC and Hibern8 completion bits are polled, with their interrupts disabled. */
-		is &= ~UFSHC_IS_UCCS;
+	bool link_held = hc_link_held;
+	if (link_held) {
+		/* Manual UIC and Hibern8 probe bits are polled while hc_link_held is set. */
+		is &= ~(UFSHC_IS_AH8_ERR | UFSHC_IS_UCCS);
 	}
 	if (is == 0) {
 		return;
+	}
+
+	if (ufshc_is_auto_h8_error(is, hc_auto_h8_active, link_held)) {
+		/*
+		 * Runtime Auto-Hibern8 failure: disarm AHIT and fall back to active-link
+		 * mode (do not reset HCE, since UEFI owns link bring-up) so transfers and
+		 * loader hand-back continue cleanly instead of wedging clock gating.
+		 */
+		os_atomic_inc(&hc_ah8_errors, relaxed);
+		hc_auto_h8_active = false;
+		hc_write(UFSHC_AHIT, 0);
+		hc_write(UFSHC_IE, UFSHC_IE_BASE);
 	}
 
 	/* Clear handled interrupt status bits (W1C) */
@@ -272,8 +310,8 @@ ufshc_intr_init(void)
 	 */
 	hc_write(UFSHC_UTRIACR, 0);
 
-	/* Enable interrupts: UTRCE | UE | UTPMS */
-	uint32_t ie = UFSHC_IE_UTRCE | UFSHC_IE_UE | UFSHC_IE_UTPMS;
+	/* Enable interrupts: UTRCE | UE | UTPMS (UHES/UHXS added once runtime AH8 starts) */
+	uint32_t ie = UFSHC_IE_BASE;
 	hc_write(UFSHC_IE, ie);
 
 	/* Attach GICv3 SPI interrupt (level-sensitive) */

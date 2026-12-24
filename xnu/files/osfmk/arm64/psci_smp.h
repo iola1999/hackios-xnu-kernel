@@ -26,6 +26,7 @@ extern bool             psci_smp_others_stopped(void);
 extern void             psci_smp_stop_here(void);
 extern void             psci_smp_cpu_idle(void);
 extern int              psci_smp_report(char *buf, size_t size);
+extern void             annibale_stuck_cpu_dump(const char *who, uint32_t mask, bool poke);
 /* How far an idle processor goes: it waits, it sleeps on its own, with its cluster, with all of them. */
 enum { PSCI_DEPTH_WFI, PSCI_DEPTH_CORE, PSCI_DEPTH_CLUSTER, PSCI_DEPTH_SYSTEM };
 extern int              psci_smp_idle_depth(void);

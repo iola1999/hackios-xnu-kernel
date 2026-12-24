@@ -1,8 +1,8 @@
 diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
-index b544bf307dfe..9d9533df643e 100644
+index b544bf307dfe..f0c918e19001 100644
 --- a/bsd/kern/sys_work_interval.c
 +++ b/bsd/kern/sys_work_interval.c
-@@ -37,6 +37,24 @@
+@@ -37,6 +37,17 @@
  #include <kern/work_interval.h>
  
  #include <libkern/libkern.h>
@@ -12,14 +12,7 @@ index b544bf307dfe..9d9533df643e 100644
 +    uint64_t start, uint64_t finish, uint64_t deadline);
 +
 +struct annibale_wi_instance {
-+	uint64_t wi_id;
-+	uint64_t instance_id;
-+	uint64_t start;
-+	uint64_t finish;
-+	uint64_t deadline;
-+	uint64_t complexity;
-+	uint32_t create_flags;
-+	uint32_t _pad;
++	struct work_interval_instance_params params;
 +	uint8_t  telemetry[0x28];
 +};
 +
@@ -27,33 +20,46 @@ index b544bf307dfe..9d9533df643e 100644
  
  int
  work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
-@@ -265,6 +283,32 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+@@ -265,6 +276,45 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
  
  		break;
  
-+	case 6:
-+	case 7:
-+	case 8: {
++	case WORK_INTERVAL_OPERATION_START:
++	case WORK_INTERVAL_OPERATION_UPDATE:
++	case WORK_INTERVAL_OPERATION_FINISH: {
 +		struct annibale_wi_instance inst;
 +		uint32_t wi_type = WORK_INTERVAL_TYPE_LAST;
 +
-+		if (uap->arg == USER_ADDR_NULL || uap->len < 0x38 || uap->len > sizeof(inst)) {
++		if (uap->arg == USER_ADDR_NULL || uap->work_interval_id == 0 ||
++		    uap->len < sizeof(inst.params) || uap->len > sizeof(inst)) {
 +			return EINVAL;
 +		}
 +		bzero(&inst, sizeof(inst));
 +		if ((error = copyin(uap->arg, &inst, uap->len)) != 0) {
 +			return error;
 +		}
-+		if (kern_work_interval_lookup_type(current_thread(), uap->work_interval_id, &wi_type) != KERN_SUCCESS) {
++		struct kern_work_interval_instance_args kwii_args = {
++			.work_interval_id = uap->work_interval_id,
++			.instance_id      = inst.params.wiip_instance_id,
++			.start            = inst.params.wiip_start,
++			.finish           = inst.params.wiip_finish,
++			.deadline         = inst.params.wiip_deadline,
++			.complexity       = inst.params.wiip_complexity,
++			.create_flags     = inst.params.wiip_create_flags,
++		};
++		if (kern_work_interval_instance_ctl(current_thread(), operation, &kwii_args, &wi_type) != KERN_SUCCESS) {
 +			return EINVAL;
 +		}
-+		if (operation == 6) {
-+			uint64_t id = os_atomic_inc(&wi_next_instance_id, relaxed);
-+			if ((error = copyout(&id, uap->arg + offsetof(struct annibale_wi_instance, instance_id), sizeof(id))) != 0) {
++		if (operation == WORK_INTERVAL_OPERATION_START) {
++			uint64_t id = kwii_args.instance_id != 0 ? kwii_args.instance_id :
++			    os_atomic_inc(&wi_next_instance_id, relaxed);
++			if ((error = copyout(&id, uap->arg + offsetof(struct work_interval_instance_params, wiip_instance_id),
++			    sizeof(id))) != 0) {
 +				return error;
 +			}
 +		}
-+		annibale_perfctl_work_interval(operation, wi_type, inst.start, inst.finish, inst.deadline);
++		annibale_perfctl_work_interval(operation, wi_type, inst.params.wiip_start,
++		    inst.params.wiip_finish, inst.params.wiip_deadline);
 +		return 0;
 +	}
 +

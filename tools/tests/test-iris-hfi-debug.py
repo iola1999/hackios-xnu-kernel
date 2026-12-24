@@ -27,6 +27,7 @@ def compile_harness(directory, source):
     (directory / 'annibale_iris_private.h').write_text((ROOT / HFI.with_name('annibale_iris_private.h')).read_text())
     (directory / 'annibale_iris_buffers.inc').write_text((ROOT / HFI.with_name('annibale_iris_buffers.inc')).read_text())
     (directory / 'annibale_iris_encode.inc').write_text((ROOT / HFI.with_name('annibale_iris_encode.inc')).read_text())
+    (directory / 'annibale_iris_codecs.inc').write_text((ROOT / HFI.with_name('annibale_iris_codecs.inc')).read_text())
     body = re.sub(r'__asm__ volatile\("dsb (?:ld|sy)" ::: "memory"\);', '(void)0;', source)
     path = directory / 'test.c'
     path.write_text(FIXTURE.read_text().replace('__HFI_SOURCE__', body))

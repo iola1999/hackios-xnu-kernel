@@ -97,6 +97,7 @@ static bool PE_parse_boot_argn(const char *name, void *out, int size) { (void)na
 bool adreno8_gpu_faulted(void) { return hardware_fault; }
 void adreno8_gpu_hang_dump(void) {}
 static int proc_selfpid(void) { return 1; }
+static void proc_name(int pid, char *buf, int size) { snprintf(buf, (size_t)size, "%s", pid == 10 ? "backboardd" : "app"); }
 static void adreno8_gmu_post_mortem(void) { snapshots++; }
 void adreno8_hwsched_memory_failed(void) { failures++; closed = true; }
 bool adreno8_hwsched_ready(void) { return !closed; }
@@ -364,7 +365,7 @@ int main(void) {
     reset(NORMAL);
     assert(adreno8_context_submit(addresses, lengths, 83) == 0 && allocation_count == 0 && command_count == 0);
 
-    reset(RETIRE_ONLY); assert(!adreno8_context_test() && dispatches == 1 && clock_ns == 30000000000ULL);
+    reset(RETIRE_ONLY); assert(!adreno8_context_test() && dispatches == 1 && clock_ns == CONTEXT_STALL_NS);
     assert(allocation_count == 4 && closed && context_slots[0].last == 1 && !adreno8_context_done(1));
     assert(!adreno8_context_prepare() && !adreno8_context_close() && command_count == 2);
     reset(BAD_ACK); assert(!adreno8_context_test() && command_count == 1 && clock_ns == 1000000000ULL);

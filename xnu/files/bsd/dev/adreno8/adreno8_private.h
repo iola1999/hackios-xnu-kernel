@@ -84,10 +84,11 @@ struct adreno8_space_table {
 struct adreno8_gpu_space {
 	const char *name;
 	uint32_t context;
-	/* Up to ADRENO8_GPU_BO_END (16 GiB) at 4 KiB granule: at most 1 L0 + 16 L1 + 8192 L2 = 8209 tables. */
+	/* Up to ADRENO8_GPU_BO_END (64 GiB) at 4 KiB granule: 1 L0 + up to 64 L1 + up to 8159 active L2
+	 * (~16 GiB simultaneously touched 2 MiB leaves, exceeding 12 GiB RAM); leaf_slot indexes all 32768 leaves. */
 	struct adreno8_space_table tables[8224];
 	unsigned table_count;
-	uint16_t leaf_slot[8192];                 /* each 2 MB's level-2 table, as its index in tables[] + 1; 0: none */
+	uint16_t leaf_slot[32768];                /* each 2 MB's level-2 table, as its index in tables[] + 1; 0: none */
 	unsigned secure_tables;           /* pages already assigned to {HLOS read/write, CP_PIXEL read} */
 	bool is_on;
 };
@@ -252,7 +253,9 @@ extern uint32_t adreno8_pause_ms;
 extern uint32_t adreno8_speed_asked;
 extern uint32_t adreno8_speed_floor, adreno8_touch_ms;  /* adreno8_speed_tick's floor and touch hold */
 extern uint32_t adreno8_hurry_speed, adreno8_hurries;   /* ... its speed while frames just miss, and how often that was asked */
+extern uint32_t adreno8_governor;                       /* adreno8_governor=1: cycle-normalized busy/frame governor */
 void adreno8_speed_hurry(void);
+void adreno8_speed_frame(uint64_t since, uint64_t done, uint64_t due, uint64_t period);
 extern uint32_t adreno8_touch_speed, adreno8_target;    /* ... its speed on touch and load aimed at, in thousandths */
 extern uint32_t adreno8_inflight;
 extern uint32_t adreno8_gmu_from_pll;

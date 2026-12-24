@@ -19,6 +19,8 @@
 
 struct iris_controller g_iris;
 
+#include "annibale_iris_budget.inc"
+
 #ifndef ANNIBALE_IRIS_HOST_TEST
 static LCK_GRP_DECLARE(iris_lck_grp, "annibale-iris");
 static LCK_MTX_DECLARE(iris_lock, &iris_lck_grp);
@@ -69,6 +71,7 @@ iris_rest(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		if (s->active && iris_session_orphaned(s) && iris_hfi_session_close(s) == 0) {
 			iris_say("slot %u: its process is gone\n", s->session_id);
 			memset(s, 0, sizeof(*s));
+			iris_budget_retune();
 		}
 		used = used || s->active;
 	}
@@ -137,7 +140,8 @@ iris_ioctl_get_info(struct iris_device_info *info)
 	if (iris_hw_probe_firmware()) {
 		out.flags |= IRIS_INFO_FW_PRESENT;
 		out.fw_size = g_iris.fw_size;
-		out.codecs_mask = IRIS_CODEC_MASK_H264 | IRIS_CODEC_MASK_HEVC;
+		out.codecs_mask = IRIS_CODEC_MASK_H264 | IRIS_CODEC_MASK_HEVC |
+		    IRIS_CODEC_MASK_VP9 | IRIS_CODEC_MASK_AV1;
 	}
 	/* Probing stays free of side effects: mediaserverd issues GET_INFO when the
 	 * inject dylib loads, and powering the VPU here kept PAS 9 and its DMA up for
@@ -153,18 +157,16 @@ iris_ioctl_get_info(struct iris_device_info *info)
 static int
 iris_ioctl_open_session(struct iris_session_params *params, int pid, const struct iris_encoder_params *enc)
 {
-	if (enc != NULL && (params->codec_type != IRIS_CODEC_H264 ||
-	    params->width > 1920 || params->height > 1920 || ((params->width | params->height) & 1u) ||
-	    params->width * params->height > IRIS_AVC_MAX_PIXELS ||
-	    enc->fps == 0 || enc->fps > 60 || enc->bitrate < IRIS_AVC_MIN_BITRATE || enc->bitrate > 50000000 ||
-	    enc->key_interval == 0 || enc->key_interval > IRIS_AVC_MAX_INTERVAL)) return EINVAL;
-	if ((params->codec_type != IRIS_CODEC_H264 && params->codec_type != IRIS_CODEC_HEVC) ||
-	    params->width < IRIS_MIN_DIM || params->width > IRIS_MAX_WIDTH ||
-	    params->height < IRIS_MIN_DIM || params->height > IRIS_MAX_HEIGHT) {
-		return EINVAL;
+	const struct iris_codec_caps *caps = NULL;
+	int cap_err = iris_validate_open_caps(params, enc, &caps);
+	if (cap_err != 0) {
+		return cap_err;
 	}
 	if (!iris_hw_ensure_ready()) {
 		return EOPNOTSUPP;
+	}
+	if (iris_budget_admit(caps, params->width, params->height, enc != NULL ? enc->fps : 0u) != 0) {
+		return EBUSY;
 	}
 
 	struct iris_session *slot = NULL;
@@ -186,10 +188,16 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid, const struc
 	slot->width = params->width;
 	slot->height = params->height;
 	slot->owner_pid = pid;
+	slot->mbpf = iris_calc_mbpf(params->width, params->height);
 	if (enc != NULL) {
 		slot->bitrate = enc->bitrate;
 		slot->fps = enc->fps;
 		slot->key_interval = enc->key_interval;
+		slot->demand_fps = enc->fps;
+		slot->fps_measured = true;
+	} else {
+		slot->demand_fps = IRIS_MAX_FPS;
+		slot->fps_measured = false;
 	}
 	/* Reserve the slot before OPEN publishes any session or DMA addresses. */
 	slot->active = true;
@@ -201,8 +209,10 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid, const struc
 		iris_rest_later();
 		if (cleanup == 0) memset(slot, 0, sizeof(*slot));
 		else iris_say("open cleanup retained slot=%u open_error=%d close_error=%d\n", sid, err, cleanup);
+		iris_budget_retune();
 		return cleanup != 0 ? cleanup : err;
 	}
+	iris_budget_retune();
 	iris_rest_later();
 	params->session_id = sid;
 	return 0;
@@ -255,12 +265,20 @@ iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused,
 		struct iris_session *s = iris_find_session(req->session_id);
 		err = s != NULL && s->bitrate && s->owner_pid == iris_caller_pid(p) ?
 		    iris_hfi_encode_frame(s, req) : EINVAL;
+		if (err == 0 && s != NULL && req->bytes != 0) {
+			iris_budget_record_input(s, req->bytes);
+		}
 		break;
 	}
 	case IRIS_IOC_DECODE_FRAME: {
 		struct iris_decode_frame *req = (struct iris_decode_frame *)data;
 		struct iris_session *s = iris_find_session(req->session_id);
+		bool submitted = (req->flags & (IRIS_FRAME_DRAIN | IRIS_FRAME_POLL)) == 0 && req->input_len != 0;
+		uint32_t in_len = req->input_len;
 		err = (s != NULL && !s->bitrate) ? iris_hfi_decode_frame(s, req) : EINVAL;
+		if (err == 0 && s != NULL && submitted) {
+			iris_budget_record_input(s, in_len);
+		}
 		break;
 	}
 	case IRIS_IOC_FLUSH_SESSION: {
@@ -279,6 +297,7 @@ iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused,
 			iris_rest_later();
 			if (err == 0) memset(s, 0, sizeof(*s));
 			else iris_say("ioctl close retained slot=%u error=%d\n", sid, err);
+			iris_budget_retune();
 		}
 		break;
 	}

@@ -53,7 +53,7 @@ enum { NORMAL, BAD_SIZE_0, BAD_SIZE_1, BAD_SIZE_4095, BAD_SIZE_MAX, BAD_SIZE_4G,
        TWO_LEAVES, PA_ZERO, PA_UNALIGNED, PA_LIMIT, PA_MAX, UNMAP_FOREIGN, RELEASE_FOREIGN, DOUBLE_MAP,
        COMMIT_SYNC, RELEASE_MAPPED, HEALTH, UNMAP_SYNC, CORRUPT_PTE, GMU_TAG, SECURE_TAG,
        REVERSE_MAP, CHECK_WINDOW, GUARD_ALLOC, GUARD_CHANGED, COHERENT, CURSOR, FIRST_FIT, CENSUS, FRAGMENTED_40M,
-       HIGH_WINDOW, MODES };
+       HIGH_WINDOW, LINE_CROSS, WIDE_60G, MODES };
 static uint32_t fit_seed = 12345;
 static uint32_t fit_next(void) { fit_seed = fit_seed * 1103515245u + 12345u; return fit_seed >> 8; }
 static vm_offset_t startup_memory;
@@ -301,6 +301,51 @@ int main(int argc, char **argv) {
         assert(adreno8_bo_ready() && !closed);
         release_all(); return 0;
     }
+    if (mode == LINE_CROSS) {
+        /* Buffers fill the first block up to 1 MB before the 8 GiB line; the cursor went back to the start
+         * of the window. A 2 MB buffer does not fit in the 1 MB left below the line and starts on it
+         * instead of across it; a 512 KB one still takes the room below. A span of more than 4 GiB fits
+         * no block. */
+        const uint64_t line = ADRENO8_GPU_BO_START + (1ULL << 32), mb = 1ULL << 20, gib = 1ULL << 30;
+        for (unsigned i = 0; i < 4; i++) {
+            uint64_t size = (i < 3 ? gib : gib - mb) - SMMU_GRANULE;
+            assert(bo_reserve(size) == ADRENO8_GPU_BO_START + i * gib && bo_free_from == ADRENO8_GPU_BO_START);
+            clean_count = 0;
+        }
+        uint64_t b = bo_reserve(2 * mb);
+        assert(b == line && b + 2 * mb + SMMU_GRANULE <= line + (1ULL << 32));
+        uint64_t c = bo_reserve(512u << 10);
+        assert(c == line - mb && c + (512u << 10) + SMMU_GRANULE <= line);
+        clean_count = 0;
+        assert(!bo_reserve(1ULL << 32) && last_refusal == ADRENO8_BO_REFUSE_NO_RANGE);
+        assert(adreno8_bo_ready() && !closed);
+        release_all(); return 0;
+    }
+    if (mode == WIDE_60G) {
+        /* Pin a 4 KiB island every 32 MiB across the old 12 GiB window [4 GiB, 16 GiB) so no
+         * 40 MiB contiguous span fits below 16 GiB; verify a 40 MiB BO lands above 16 GiB in the
+         * widened 60 GiB window [4 GiB, 64 GiB) and is indexed in O(1) by leaf_slot[]. */
+        const uint64_t old_end = 0x400000000ULL, stride = 32ULL << 20, req = 40ULL << 20;
+        _Static_assert(ADRENO8_GPU_BO_END == 0x1000000000ULL, "64 GiB BO end (60 GiB window)");
+        for (uint64_t at = ADRENO8_GPU_BO_START; at < old_end; at += stride) {
+            assert(adreno8_space_prepare_page(&adreno8_gpu_space, at));
+            *adreno8_space_entry(&adreno8_gpu_space, at) = ADRENO8_PTE_EXTERNAL;
+            clean_count = 0;
+        }
+        uint64_t got = 0;
+        assert(!adreno8_space_find_range(&adreno8_gpu_space, ADRENO8_GPU_BO_START, old_end,
+            req + SMMU_GRANULE, SMMU_GRANULE, &got));
+        uint64_t big = bo_reserve(req);
+        assert(big >= old_end && big + req + SMMU_GRANULE <= ADRENO8_GPU_BO_END);
+        assert((big >> 32) == ((big + req + SMMU_GRANULE - 1) >> 32)); /* stays within one 4 GiB block */
+        assert(adreno8_gpu_space.leaf_slot[big >> 21] != 0);
+        assert(*adreno8_space_entry(&adreno8_gpu_space, big) == ADRENO8_PTE_EXTERNAL);
+        assert(*adreno8_space_entry(&adreno8_gpu_space, big + req) == guard_pte());
+        assert(adreno8_bo_release(big, req) && adreno8_bo_ready() && !closed);
+        for (uint64_t at = ADRENO8_GPU_BO_START; at < old_end; at += stride)
+            *adreno8_space_entry(&adreno8_gpu_space, at) = 0;
+        release_all(); return 0;
+    }
     if (mode == FIRST_FIT) {
         /* 160 reservations with every third given back: the search that passes a run in use in one
          * walk answers what a page-by-page first fit answers, for each size, alignment and start */
@@ -499,6 +544,8 @@ MUTATIONS = (
     ("a run goes on past an entry in use", "\t\t\t\trun = 0;\n\t\t\t\tcontinue;", "\t\t\t\tcontinue;"),
     ("a leaf without a table counted in use", "free_bytes += 512u * SMMU_GRANULE;", "free_bytes += 0;"),
     ("a release keeps its bytes", "bo_held_bytes -= size + SMMU_GRANULE;", "bo_held_bytes -= size;"),
+    ("a span crosses a 4 GiB line", "\t\tuint64_t end = (at | (BO_BLOCK - 1)) + 1;\n",
+     "\t\tuint64_t end = ADRENO8_GPU_BO_END;\n"),
 )
 # adreno8_smmu.c's search and invalidation, which the fixture compiles from the production source
 SMMU_MUTATIONS = (

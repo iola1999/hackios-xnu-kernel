@@ -1,0 +1,12 @@
+diff --git a/bsd/sys/persona.h b/bsd/sys/persona.h
+index 62c96a9..c2ca5d5 100644
+--- a/bsd/sys/persona.h
++++ b/bsd/sys/persona.h
+@@ -87,6 +87,7 @@ _Static_assert(sizeof(struct kpersona_info) == 348, "sizeof(kpersona_info) == 34
+ #define PERSONA_OP_FIND     7
+ #define PERSONA_OP_GETPATH  8
+ #define PERSONA_OP_FIND_BY_TYPE  9
++#define PERSONA_OP_PIDINFO_AUDIT_TOKEN 10
+ 
+ #define PERSONA_MGMT_ENTITLEMENT "com.apple.private.persona-mgmt"
+ 

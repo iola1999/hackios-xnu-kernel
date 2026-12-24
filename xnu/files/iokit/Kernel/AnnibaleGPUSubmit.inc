@@ -30,6 +30,10 @@ AnnibaleGPUUserClient::submitQueueNew(struct msm_submitqueue * request)
 		return kIOReturnNoMemory;
 	}
 	if (annibale_platform_is_annibale()) {
+		if (adreno8_context_pid_disabled(fPid)) {
+			IOLockUnlock(gGPULock);
+			return kIOReturnNotPermitted;
+		}
 		uint64_t prios = 1;
 		ret = !annibale_gpu_parameter(0x07, &prios) ? kIOReturnNotReady
 		    : (request->flags != 0 || request->prio >= prios) ? kIOReturnBadArgument : kIOReturnSuccess;
@@ -131,6 +135,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 	IOReturn ret = kIOReturnBadArgument;
 	const bool a830 = annibale_platform_is_annibale();
 	int32_t slot = -1;
+	uint32_t busyIdx = 0;
 	bool slotIsolated = false;
 
 	if (a830 && ((request->flags & ~MSM_SUBMIT_NO_IMPLICIT) != MSM_PIPE_3D0 ||
@@ -154,6 +159,11 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 		goto out;
 	}
 	acq = ioLock(io, kMsmGemSubmit);
+	if (a830 && adreno8_context_pid_disabled(fPid)) {
+		ioUnlock(io, acq);
+		ret = kIOReturnNotPermitted;
+		goto out;
+	}
 	roomed = mach_absolute_time();
 	/*
 	 * The A830's queue holds adreno8_context_depth() submissions ahead of the GPU. With that many
@@ -192,6 +202,23 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 		}
 	}
 	gGPUStat.rooming += mach_absolute_time() - roomed;
+	/*
+	 * Under adreno8_preempt=1, different slots run in independent rings (RB0 preempts RB1).
+	 * Before submitting work that names a shared IOSurface, wait for any cross-slot last writer
+	 * on that surface so a higher-priority reader (such as backboardd) never reads ahead of an
+	 * app's pending write. Done before command validation because gpuWait drops gGPULock.
+	 */
+	if (a830 && adreno8_gpu8_preempt && !(request->flags & MSM_SUBMIT_NO_IMPLICIT)) {
+		for (uint32_t i = 0; i < request->nr_bos && !gGPUReported && annibale_gpu_context_healthy(slot); i++) {
+			struct gpu_buffer * b = buffer(bos[i].handle);
+			uint32_t drawn = (b != NULL && b->surface != NULL) ? b->surface->drawn : 0;
+
+			if (drawn != 0 && (slot < 0 || ((drawn >> 27) & 0x1fu) != (uint32_t) slot) &&
+			    !annibale_gpu_done(drawn)) {
+				(void)gpuWait(drawn, GPU_PATIENCE_MS);
+			}
+		}
+	}
 	seg_room = mach_absolute_time();
 	if (gGPUReported || !annibale_gpu_context_healthy(slot)) {
 		ioUnlock(io, acq);
@@ -264,6 +291,14 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 	gGPUStat.flushing += mach_absolute_time() - began;
 	seg_flush = mach_absolute_time();
 	gGPUStat.buffers += request->nr_bos;
+	static uint64_t gGPUBusySince[16];
+	busyIdx = (slot >= 0 && slot < 16) ? (uint32_t) slot : 0u;
+	{
+		uint32_t prevTail = a830 ? annibale_gpu_last_for(slot) : 0;
+		if (gGPUBusySince[busyIdx] == 0 || prevTail == 0 || annibale_gpu_retired_for(prevTail) == prevTail) {
+			gGPUBusySince[busyIdx] = mach_absolute_time();
+		}
+	}
 	request->fence = annibale_gpu_submit_slot(slot, addresses, words, count);
 	if (request->fence != 0) {
 		gpuNoteSubmit(fPid);
@@ -318,17 +353,19 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 	}
 	/*
 	 * The surfaces named are being drawn into, or read, until this submission is done: the
-	 * display's driver waits for that before it puts one on the panel (MiniIOSurfaceDrawn()).
-	 * (freedreno names every buffer for reading and writing alike, so which it is cannot be
-	 * told; the last submission of a frame names the surface the frame is drawn into.)
+	 * display's driver waits for that before it puts one on the panel (MiniIOSurfaceDrawn()),
+	 * and cross-slot readers wait for it above. Callers that tag a surface READ-only without
+	 * MSM_SUBMIT_BO_WRITE do not advance surface->drawn; zero-flag legacy callers still do.
 	 */
 	for (uint32_t i = 0; request->fence != 0 && i < request->nr_bos; i++) {
 		struct gpu_buffer * b = buffer(bos[i].handle);
 
 		if (b != NULL) {
 			b->fence = request->fence;
-			if (b->surface != NULL) {
+			if (b->surface != NULL &&
+			    (bos[i].flags == 0 || (bos[i].flags & MSM_SUBMIT_BO_WRITE) != 0)) {
 				b->surface->drawn = request->fence;
+				b->surface->drawnSince = gGPUBusySince[busyIdx];
 			}
 		}
 	}

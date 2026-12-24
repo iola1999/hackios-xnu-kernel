@@ -1,0 +1,62 @@
+diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
+index c226f02..b0b845e 100644
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -54,6 +54,7 @@
+ #include <pexpert/arm64/apple_arm64_cpu.h>
+ 
+ #include <mach/machine.h>
++#include <sys/work_interval.h>
+ #include <mach/machine/sdt.h>
+ 
+ #if !HAS_CONTINUOUS_HWCLOCK
+@@ -791,6 +792,49 @@ machine_work_interval_notify(thread_t thread,
+ 	sched_perfcontrol_work_interval_notify(state, &work_interval);
+ }
+ 
++void
++machine_work_interval_ctl(thread_t thread, uint32_t operation,
++    struct kern_work_interval_instance_args *kwii_args)
++{
++	if (sched_perfcontrol_work_interval_ctl == sched_perfcontrol_work_interval_ctl_default) {
++		return;
++	}
++	work_interval_ctl_t ctl;
++	switch (operation) {
++	case WORK_INTERVAL_OPERATION_START:
++		ctl = WORK_INTERVAL_START;
++		break;
++	case WORK_INTERVAL_OPERATION_UPDATE:
++		ctl = WORK_INTERVAL_UPDATE;
++		break;
++	case WORK_INTERVAL_OPERATION_FINISH:
++		ctl = WORK_INTERVAL_FINISH;
++		break;
++	default:
++		return;
++	}
++	perfcontrol_state_t state = FIND_PERFCONTROL_STATE(thread);
++	struct perfcontrol_work_interval_instance instance = {
++		.ctl              = ctl,
++		.create_flags     = kwii_args->create_flags,
++		.complexity       = kwii_args->complexity,
++		.thread_id        = thread->thread_id,
++		.work_interval_id = kwii_args->work_interval_id,
++		.instance_id      = kwii_args->instance_id,
++		.start            = kwii_args->start,
++		.finish           = kwii_args->finish,
++		.deadline         = kwii_args->deadline,
++	};
++#if CONFIG_THREAD_GROUPS
++	struct thread_group *tg;
++	tg = thread_group_get(thread);
++	instance.thread_group_id = thread_group_get_id(tg);
++	instance.thread_group_data = thread_group_get_machine_data(tg);
++#endif
++	sched_perfcontrol_work_interval_ctl(state, &instance);
++	kwii_args->instance_id = instance.instance_id;
++}
++
+ 
+ void
+ machine_perfcontrol_deadline_passed(uint64_t deadline)

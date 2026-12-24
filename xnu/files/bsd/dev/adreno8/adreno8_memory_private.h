@@ -12,10 +12,11 @@
 #define ADRENO8_GPU_IOVA_START 0x10000000u
 #define ADRENO8_GPU_IOVA_END   0xe0000000u
 
-/* External BOs (adreno8_bo_reserve) are placed only here: 12 GiB above the 32-bit range, inside
- * the 39-bit TTBR0 range. struct adreno8_gpu_space has a table slot for every 2 MB below the end. */
+/* External BOs (adreno8_bo_reserve) are placed only here: 60 GiB above the 32-bit range, inside
+ * the 39-bit TTBR0 range (SMMU_VA_LIMIT = 512 GiB). struct adreno8_gpu_space indexes every 2 MiB
+ * leaf below ADRENO8_GPU_BO_END in O(1) via leaf_slot[]. */
 #define ADRENO8_GPU_BO_START   0x100000000ULL
-#define ADRENO8_GPU_BO_END     0x400000000ULL
+#define ADRENO8_GPU_BO_END     0x1000000000ULL
 
 /* kgsl_iommu.h at d50b305f7da9: KGSL_IOMMU_SECURE_BASE32 starts the 32-bit secure
  * subset of the SECVID trusted range. The allocator's uint32_t exclusive

@@ -90,12 +90,15 @@ bt_ring_used(void)
 	return bt_ring_in - bt_ring_out;
 }
 
+#include "annibale_bt_hci_adapt.inc"
+
 static void
 bt_finish_wire_frame(void)
 {
 	uint32_t start = bt_ring_in, n = bt_ring_staged - start;
 	static const uint8_t supported[] = { 0x04, 0x0e, 0x44, 0x01, 0x02, 0x10, 0x00 };
 
+	bt_hci_adapt_rx(start, n);
 	/* The local responder supplies Read/Write Default Erroneous Data Reporting.
 	 * Advertise them in the controller's supported-command event only. */
 	if (n == 3 + 0x44) {
@@ -339,7 +342,7 @@ sysctl_btstat SYSCTL_HANDLER_ARGS
 	uint64_t cmd_tx, acl_tx, sco_tx, event_rx, acl_rx, sco_rx, acl_completed;
 	uint32_t session = 0, last_opcode = 0, last_status = 0, asleep = 0;
 	uint32_t spec[3] = { 0, 0, 0 };
-	uint64_t actual0, actual1, actual2;
+	uint64_t actual0, actual1, actual2, le_mask_edits, sco_rewrites;
 
 	lck_mtx_lock(bt_ring_lock);
 	host_tx_bytes = bt_stat_host_tx_bytes;
@@ -368,6 +371,8 @@ sysctl_btstat SYSCTL_HANDLER_ARGS
 	actual0 = btsk_bufsz;
 	actual1 = btsk_tx_slots;
 	actual2 = btsk_rx_slots;
+	le_mask_edits = bt_hci_adapt.le_mask_edits;
+	sco_rewrites = bt_hci_adapt.sco_rewrites;
 	lck_mtx_unlock(bt_ring_lock);
 	snprintf(text, sizeof(text),
 	    "ready=%d ended=%d session=%u baud_host=%u host_tx_bytes=%llu host_tx_frames=%llu "
@@ -376,7 +381,8 @@ sysctl_btstat SYSCTL_HANDLER_ARGS
 	    "cmd_tx=%llu acl_tx=%llu sco_tx=%llu event_rx=%llu acl_rx=%llu sco_rx=%llu acl_completed=%llu "
 	    "irq_events=%llu pumps=%llu last_opcode=%#x last_status=%#x "
 	    "spec_requested=%u/%u/%u spec_actual=%llu/%llu/%llu "
-	    "asleep=%u chip_wakes=%u/%u host_wakes=%u/%u calls=%u/%u unanswered=%u slowest_us=%u",
+	    "asleep=%u chip_wakes=%u/%u host_wakes=%u/%u calls=%u/%u unanswered=%u slowest_us=%u "
+	    "le_mask_edits=%llu sco_rewrites=%llu",
 	    __atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE), __atomic_load_n(&bt_ended, __ATOMIC_ACQUIRE), session,
 	    annibale_bt_uart_get_baud(), (unsigned long long)host_tx_bytes, (unsigned long long)host_tx_frames,
 	    (unsigned long long)wire_tx_bytes, (unsigned long long)wire_rx_bytes, (unsigned long long)rx_frames,
@@ -389,7 +395,8 @@ sysctl_btstat SYSCTL_HANDLER_ARGS
 	    (unsigned long long)__atomic_load_n(&bt_stat_pumps, __ATOMIC_RELAXED), last_opcode, last_status, spec[0],
 	    spec[1], spec[2], (unsigned long long)actual0, (unsigned long long)actual1, (unsigned long long)actual2,
 	    asleep, ibs_said.chip_wakes, ibs_said.chip_sleeps, ibs_said.host_wakes, ibs_said.host_sleeps, ibs_said.calls,
-	    ibs_said.false_calls, ibs_said.unanswered, ibs_said.slowest_us);
+	    ibs_said.false_calls, ibs_said.unanswered, ibs_said.slowest_us, (unsigned long long)le_mask_edits,
+	    (unsigned long long)sco_rewrites);
 	return sysctl_handle_string(oidp, text, sizeof(text), req);
 }
 
@@ -697,7 +704,9 @@ bt_ios_put(const uint8_t *p, uint32_t n)
 		}
 		return handled < 0 ? -handled : 0;
 	}
-	errno_t error = bt_uart_send_locked(p, n);
+	uint8_t edited[4 + 255];
+	uint32_t edited_n = bt_hci_adapt_tx(p, n, edited);
+	errno_t error = edited_n != 0 ? bt_uart_send_locked(edited, edited_n) : bt_uart_send_locked(p, n);
 	if (error == 0) {
 		bool ready;
 

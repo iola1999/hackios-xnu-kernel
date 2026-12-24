@@ -21,7 +21,8 @@ def routine(text, name, result, storage="static "):
 uic_constants = "\n".join(line for line in (kernel + intr).splitlines()
                           if line.startswith(("#define UFSHC_UIC", "#define UIC_", "#define HCS_UCRDY",
                                               "#define HCS_UPMCRS", "#define MPHY_TX_FSM_", "#define IS_FATAL",
-                                              "#define UFSHC_IS_UCCS", "#define UFSHC_IS_UH", "#define CAP_AH8",
+                                              "#define UFSHC_IS_UCCS", "#define UFSHC_IS_UH", "#define UFSHC_IS_AH8",
+                                              "#define UFSHC_IE_", "#define CAP_AH8",
                                               "#define UFSHC_CAP ", "#define UFSHC_AHIT ", "#define BLOCK ",
                                               "#define UFSHC_QCOM_", "#define UFSHC_HCS ", "#define AHIT_",
                                               "#define H8_HAND_BACK_US")))
@@ -48,6 +49,7 @@ HARNESS = r"""
 #define UFSHC_UTRLCNR CNR
 #define UFSHC_UTMRLDBR TASK_DB
 #define UFSHC_IS 0x20
+#define UFSHC_IE 0x24
 #define HC_UTRLBA BASE
 #define HC_UTRLBAU BASE_HI
 #define HC_UTRLDBR DB
@@ -208,6 +210,8 @@ static void hc_write(uint32_t off, uint32_t value)
     routine(rw, "hc_list_is_ours", "bool") + "\n" +
     routine(rw, "hc_owns_list", "bool") + "\n" +
     routine(rw, "hc_can_ring", "bool") + "\n" +
+    routine(intr, "ufshc_is_auto_h8_error", "bool", storage="static inline ") + "\n" +
+    routine(intr, "ufshc_intr_set_ah8_watch", "void") + "\n" +
     uic + "\n" +
     routine(kernel, "hc_probe_auto_hibern8", "int") + "\n" +
     routine(kernel, "ufshc_check_link", "bool", storage="") + "\n" +
@@ -385,6 +389,11 @@ int main(void)
         regs[UFSHC_QCOM_HW_H8_ENTER / 4] = regs[UFSHC_QCOM_HW_H8_EXIT / 4] = 0;
         assert(ufshc_check_link(0, expected, readback) && hc_auto_h8_active && !hc_link_held);
         assert(ahit_writes == 3 && hc_read(UFSHC_AHIT) == hc_runtime_ahit);
+        assert((hc_read(UFSHC_IE) & (UFSHC_IE_UHES | UFSHC_IE_UHXS)) == (UFSHC_IE_UHES | UFSHC_IE_UHXS));
+        assert(ufshc_is_auto_h8_error(UFSHC_IS_UHES, hc_auto_h8_active, hc_link_held));
+        assert(ufshc_is_auto_h8_error(UFSHC_IS_UHXS, hc_auto_h8_active, hc_link_held));
+        assert(!ufshc_is_auto_h8_error(UFSHC_IS_UHES, hc_auto_h8_active, true));
+        assert(!ufshc_is_auto_h8_error(UFSHC_IS_UHES, false, false));
         hc_in = false;
         hc_closed = true;
         uic_asleep = outcome != 0;
@@ -396,6 +405,9 @@ int main(void)
         assert(ahit_writes == (outcome == 3 ? 3u : 4u));
         assert(base_writes == (r.ok ? 2u : 0u) && stop_writes == (unsigned)r.ok && clear_writes == 0);
         assert(hc_auto_h8_active != r.ok);
+        if (outcome != 3) {
+            assert((hc_read(UFSHC_IE) & (UFSHC_IE_UHES | UFSHC_IE_UHXS)) == 0);
+        }
     }
     return 0;
 }

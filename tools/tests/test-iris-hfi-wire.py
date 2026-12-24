@@ -13,6 +13,8 @@ import tempfile
 HFI = Path('xnu/files/bsd/dev/annibale/annibale_iris_hfi.c')
 BUFFERS = HFI.with_name('annibale_iris_buffers.inc')
 ENCODE = HFI.with_name('annibale_iris_encode.inc')
+CODECS = HFI.with_name('annibale_iris_codecs.inc')
+BUDGET = HFI.with_name('annibale_iris_budget.inc')
 PRIVATE = HFI.with_name('annibale_iris_private.h')
 SESSION = HFI.with_name('annibale_iris.c')
 PUBLIC = Path('xnu/files/bsd/sys/annibale_iris.h')
@@ -328,11 +330,13 @@ def write_fixtures(directory):
 
 def compile_variant(root, directory, sources=None, legacy=False, buffer_diagnostics=False):
     directory.mkdir(parents=True, exist_ok=True)
-    sources = sources or {path: (root / path).read_text() for path in (HFI, BUFFERS, ENCODE, PRIVATE, SESSION, PUBLIC)
+    sources = sources or {path: (root / path).read_text() for path in (HFI, BUFFERS, ENCODE, CODECS, BUDGET, PRIVATE, SESSION, PUBLIC)
                           if (root / path).exists()}
     (directory / 'annibale_iris_private.h').write_text(sources[PRIVATE])
     (directory / BUFFERS.name).write_text(sources.get(BUFFERS, ''))
     (directory / ENCODE.name).write_text(sources.get(ENCODE, ''))
+    (directory / CODECS.name).write_text(sources.get(CODECS, ''))
+    (directory / BUDGET.name).write_text(sources.get(BUDGET, ''))
     (directory / 'sys').mkdir(exist_ok=True)
     (directory / 'sys/annibale_iris.h').write_text(sources[PUBLIC])
     (directory / 'sys/ioccom.h').write_text(
@@ -416,7 +420,7 @@ def mutations():
         '\t/* Native AVC/HEVC input subscription publishes the initial output minimum. */\n'
         '\tif (port == HFI_PORT_BITSTREAM &&\n'
         '\t    !pkt_add_u32(b, HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_HOST_FLAGS_NONE,\n'
-        '\t    HFI_PAYLOAD_U32, port, 4u)) return false;\n')
+        '\t    HFI_PAYLOAD_U32, port, iris_codec_min_output(s->codec_type))) return false;\n')
     psc_subscription = (
         '\tif (!pkt_add(b, HFI_CMD_SUBSCRIBE_MODE, flags, HFI_PAYLOAD_U32_ARRAY,\n'
         '\t    port, payload, (count + 1u) * sizeof(uint32_t))) return false;\n')
@@ -483,7 +487,7 @@ def mutations():
                                 initial_min, initial_min.replace('HFI_PAYLOAD_U32,', 'HFI_PAYLOAD_U32_ENUM,'),
                                 ['wire-h264', 'wire-hevc']),
         'initial_min_count': (HFI, 'static bool\niris_subscribe_port', 'static bool\niris_send_command',
-                              initial_min, initial_min.replace('port, 4u', 'port, 8u'),
+                              initial_min, initial_min.replace('port, iris_codec_min_output(s->codec_type)', 'port, 8u'),
                               ['wire-h264', 'wire-hevc']),
         'initial_min_order': (HFI, 'static bool\niris_subscribe_port', 'static bool\niris_send_command',
                               psc_subscription + initial_min, initial_min + psc_subscription,
@@ -637,7 +641,7 @@ def mutations():
 
 def verify(args, directory):
     cases = write_fixtures(directory / 'fixtures')
-    source = {path: (args.source_root / path).read_text() for path in (HFI, BUFFERS, ENCODE, PRIVATE, SESSION, PUBLIC)}
+    source = {path: (args.source_root / path).read_text() for path in (HFI, BUFFERS, ENCODE, CODECS, BUDGET, PRIVATE, SESSION, PUBLIC)}
     report = {'source_manifest': {str(p): hashlib.sha256(v.encode()).hexdigest() for p, v in source.items()},
               'native_commit': json.loads(NATIVE_SIZES.read_text())['commit'], 'variants': {}}
     binary = compile_variant(args.source_root, directory / 'candidate', source)

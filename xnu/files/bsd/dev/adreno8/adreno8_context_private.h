@@ -29,6 +29,11 @@ void adreno8_context_release(uint32_t slot);
 bool adreno8_context_healthy(uint32_t slot);
 uint32_t adreno8_context_faults(uint32_t slot);
 bool adreno8_context_record_fault(uint32_t context_id, uint32_t timestamp, uint32_t error);
+/* A process the GPU stood in 3 times within 60 s (a recovery's given-up submission or a GMU
+ * report of its context) is refused from then on, the compositor (backboardd) excepted, until
+ * forget_pid at the close of its GPU connection. */
+bool adreno8_context_pid_disabled(int pid);
+void adreno8_context_forget_pid(int pid);
 uint32_t adreno8_context_depth_target(uint32_t slot, uint32_t depth);
 /* Addresses use the current 32-bit GPU VA space; lengths are dwords. Zero reports
  * failure and is never a fence. */

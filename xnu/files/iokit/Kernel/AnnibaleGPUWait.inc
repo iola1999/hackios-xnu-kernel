@@ -37,7 +37,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	bool wasSlotHealthy = wasReady && annibale_gpu_context_healthy((int32_t)stallSlot);
 
 	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
-	nanoseconds_to_absolutetime(5000ULL * NSEC_PER_MSEC, &step);
+	nanoseconds_to_absolutetime(2500ULL * NSEC_PER_MSEC, &step);
 	nextSample = began + step;
 	for (bool waited = false;; waited = true) {
 		uint32_t seen = annibale_gpu_irqs();

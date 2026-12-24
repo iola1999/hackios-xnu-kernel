@@ -106,10 +106,11 @@ bo_range(uint64_t address, uint64_t size)
 	    size <= ADRENO8_GPU_BO_END - address;
 }
 
-/* The space has a slot for every table below ADRENO8_GPU_BO_END: no BO is refused for want of one. */
+/* leaf_slot indexes every 2 MiB leaf below ADRENO8_GPU_BO_END in O(1), and tables[] holds L0, all
+ * L1 tables below ADRENO8_GPU_BO_END, and at least 8128 active L2 leaves (~16 GiB). */
 _Static_assert(sizeof(adreno8_gpu_space.leaf_slot) / sizeof(adreno8_gpu_space.leaf_slot[0]) >=
     (ADRENO8_GPU_BO_END >> 21) && sizeof(adreno8_gpu_space.tables) / sizeof(adreno8_gpu_space.tables[0]) >=
-    1 + (ADRENO8_GPU_BO_END >> 30) + (ADRENO8_GPU_BO_END >> 21), "table slots below ADRENO8_GPU_BO_END");
+    1 + (ADRENO8_GPU_BO_END >> 30) + 8128, "table slots below ADRENO8_GPU_BO_END");
 
 /*
  * Where the search for room starts: just past the last reservation, wrapping to the start of the
@@ -126,6 +127,31 @@ _Static_assert(sizeof(adreno8_gpu_space.leaf_slot) / sizeof(adreno8_gpu_space.le
  */
 #define BO_WINDOW       (512u << 20)
 static uint64_t bo_free_from = ADRENO8_GPU_BO_START;
+
+/*
+ * No reservation crosses a multiple of 4 GiB. Adreno firmware fetches the wrong words of an IB1
+ * that crosses such a line once the IB is resumed after a preemption (adreno8_preempt=1); Turnip
+ * keeps IB1 BOs inside one 4 GiB block for that reason (onepluspad-2pro-macos 30a2e338, citing
+ * TU_BO_ALLOC_NO_32B_ROLLOVER in upstream Mesa). The kernel chooses every address of this
+ * interface and cannot tell an IB from data, so the rule holds for every BO. The window starts on
+ * such a line, so each block is searched as a range of its own.
+ */
+#define BO_BLOCK        (1ULL << 32)
+_Static_assert((ADRENO8_GPU_BO_START & (BO_BLOCK - 1)) == 0, "the BO window starts on a 4 GiB line");
+
+static bool
+bo_find_range(uint64_t from, uint64_t span, uint64_t *address)
+{
+	for (uint64_t at = from; at < ADRENO8_GPU_BO_END; at = (at | (BO_BLOCK - 1)) + 1) {
+		uint64_t end = (at | (BO_BLOCK - 1)) + 1;
+
+		if (end > ADRENO8_GPU_BO_END) end = ADRENO8_GPU_BO_END;
+		if (span <= end - at &&
+		    adreno8_space_find_range(&adreno8_gpu_space, at, end, span, SMMU_GRANULE, address))
+			return true;
+	}
+	return false;
+}
 
 /* What the live reservations hold, guard pages included. */
 static uint64_t bo_held_bytes;
@@ -326,9 +352,8 @@ adreno8_bo_reserve(uint64_t size, uint32_t *refusal)
 	}
 	/* size 0 has to be refused here: its span is the guard page alone, which bo_range accepts */
 	if (!size || !bo_range(ADRENO8_GPU_BO_START, span) ||
-	    (!adreno8_space_find_range(&adreno8_gpu_space, from, ADRENO8_GPU_BO_END, span, SMMU_GRANULE, &address) &&
-	    (from == ADRENO8_GPU_BO_START || !adreno8_space_find_range(&adreno8_gpu_space, ADRENO8_GPU_BO_START,
-	    ADRENO8_GPU_BO_END, span, SMMU_GRANULE, &address)))) {
+	    (!bo_find_range(from, span, &address) &&
+	    (from == ADRENO8_GPU_BO_START || !bo_find_range(ADRENO8_GPU_BO_START, span, &address)))) {
 		bo_say_no_range(size, false, 0);
 		*refusal = ADRENO8_BO_REFUSE_NO_RANGE;
 		return 0;

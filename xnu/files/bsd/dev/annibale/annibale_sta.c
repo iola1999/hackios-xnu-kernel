@@ -58,10 +58,19 @@ static int pending_loss;
 static unsigned asked_awdl;
 
 /* Coalesce a burst of IPv6 output into one request. Scans, a join and
- * power changes still take priority over this use of the scan engine. */
+ * power changes still take priority over this use of the scan engine.
+ * awdl_start() calls this for every packet queued on awdl0. With no
+ * service registered AWDL is off here (the nodes are cleared and the
+ * scheduled dwells stop), and lx_awdl_listen() ends after one round: a
+ * wake would cost a 56 ms off-channel dwell. Those packets stay queued;
+ * the next lx_os_awdl_dequeue() drops the ones older than 2 s. */
 void
 annibale_sta_awdl_wake(void)
 {
+	/* net_tx_lock is taken and released before sta_lock; the two never nest. */
+	if (!AnnibaleAWDLRequested()) {
+		return;
+	}
 	lck_mtx_lock(&sta_lock);
 	if (sta_on && sta_ops && sta_ops->awdl_listen && !asked_awdl &&
 	    !pending_loss && !asked_power && !asked_join && !asked_leave) {

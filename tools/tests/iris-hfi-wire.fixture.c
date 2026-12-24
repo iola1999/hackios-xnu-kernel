@@ -162,13 +162,16 @@ void iris_cache_clean_inval(const void *address, size_t length)
 	if (block_after && tx_messages >= block_after) q->read_idx = (q->write_idx + 1) % 0x32000u;
 }
 void iris_sleep_us(uint32_t us) { assert(us == 250); sleeps++; }
+uint64_t iris_now_us(void) { return 0; }
 bool iris_hw_probe_firmware(void) { return true; }
 bool iris_hw_ensure_ready(void) { return g_iris.hw_ready; }
+bool iris_hw_set_opp(uint32_t target_opp) { g_iris.opp_index = target_opp; return true; }
 bool iris_dma_alloc_map(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, bool cached)
 {
 	(void)cached; alloc_calls++; size = (size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 	if (alloc_calls == alloc_fail_at && !alloc_retained) return false;
-	assert(size > 0 && size <= (iova >= IRIS_IOVA_RAW_BASE ? IRIS_IOVA_RAW_SESSION_STRIDE : IRIS_IOVA_SESSION_STRIDE));
+	bool is_raw = iova >= IRIS_IOVA_RAW_BASE && iova < IRIS_IOVA_INTERNAL_HI_BASE;
+	assert(size > 0 && size <= (is_raw ? IRIS_IOVA_RAW_SESSION_STRIDE : IRIS_IOVA_SESSION_STRIDE));
 	buf->kva = (uintptr_t)calloc(1, size); assert(buf->kva); buf->iova = iova; buf->size = size;
 	return alloc_calls != alloc_fail_at;
 }
@@ -531,7 +534,7 @@ static void output_copy_check(struct iris_session *s, bool hevc10)
 	assert(iris_take_output(s, &req) == -EFAULT && s->raw_state[0] == 2 && tx_size == before);
 	copyout_fail = false; copyout_calls = 0;
 	assert(iris_take_output(s, &req) == 1 && s->raw_state[0] == 1 && tx_size > before);
-	assert(req.out_tag == 0x2345 && req.flags == 1 && copyout_calls == s->height * 3 / 2);
+	assert(req.out_tag == 0x2345 && req.flags == 1 && copyout_calls == 2);
 	if (hevc10) {
 		assert(y[s->width * bpp - 1u] == 0x5c && uv[s->width * bpp - 1u] == 0x5c);
 	}
@@ -653,7 +656,7 @@ static void corrupt_check(struct iris_session *s, const char *name)
 	emit_buffer(s->wire_session_id, 2, 2, 0, s->raw[0].iova, s->raw[0].size, s->raw[0].size, 0x9999, 0);
 	assert(iris_receive(s, NULL) == 1 && s->raw_state[0] == IRIS_RAW_RETURNED);
 	assert(iris_take_output(s, &req) == 1 && req.flags == 1 && req.out_tag == 0x9999);
-	assert(copyout_calls == s->height * 3 / 2);
+	assert(copyout_calls == 2);
 	assert(iris_hfi_session_close(s) == 0 && free_calls == 11);
 }
 #endif
@@ -674,7 +677,7 @@ static bool comv_replacement_check(struct iris_session *s, size_t before, unsign
 {
     const struct iris_dma_buf *old = &s->intern_comv, *new = &s->psc_comv;
     assert(old->kva && new->kva && new->size > old->size);
-    assert(new->iova == 0x48000000u + (s->session_id - 1u) * 0x06000000u);
+    assert(new->iova == iris_session_psc_comv_iova(s->session_id));
     uint32_t per_frame = s->codec_type == IRIS_CODEC_H264 ? 159232u : 307200u;
     assert(new->size == ((per_frame * minimum + 512u + 65535u) & ~65535u));
     unsigned phase = 0;

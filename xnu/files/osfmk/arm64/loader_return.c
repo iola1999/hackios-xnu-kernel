@@ -22,9 +22,11 @@
 #include <arm/machine_routines.h>
 #include <arm64/psci_smp.h>
 #include <arm64/proc_reg.h>
+#include <arm64/annibale_panic_trace.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/board_config.h>
 #include <vm/vm_page.h>
+#include <mach/vm_param.h>
 /* (xnu-12377 declares it in no header; osfmk/kern/debug.c does the same) */
 extern int vsnprintf(char *, size_t, const char *, va_list);
 #if __has_include(<vm/vm_compressor_internal.h>)
@@ -459,6 +461,29 @@ loader_panic_log(const char *format, va_list *args, unsigned long caller)
 	va_end(copy);
 	loader_log_line(text);
 	loader_log_putc('\n');
+
+	/*
+	 * Capture the frame-pointer return chain before the early UFS sync:
+	 * on a lock panic (shared caller) or an interrupt-stack panic where
+	 * DebuggerXCallEnter/SavePanicInfo may hang, this preserves the callers.
+	 */
+	uintptr_t pcs[ANNIBALE_PANIC_TRACE_MAX_PCS];
+	unsigned calls = 0;
+	uintptr_t *fp = (uintptr_t *)__builtin_frame_address(0);
+	while (calls < ANNIBALE_PANIC_TRACE_MAX_PCS && fp != NULL && ((uintptr_t)fp & 7u) == 0 &&
+	    VM_KERNEL_ADDRESS(fp) && ml_validate_nofault((vm_offset_t)fp, 2u * sizeof(*fp))) {
+		pcs[calls++] = (uintptr_t)VM_KERNEL_STRIP_PTR(fp[1]);
+		uintptr_t *next = (uintptr_t *)VM_KERNEL_STRIP_PTR(fp[0]);
+		if (next <= fp) {
+			break;
+		}
+		fp = next;
+	}
+	char trace[128];
+	if (annibale_panic_trace_format(trace, sizeof(trace), pcs, calls, caller, vm_kernel_slide) > 0) {
+		snprintf(text, sizeof(text), "PANIC_BT (slide 0x%lx):%s\n", (unsigned long)vm_kernel_slide, trace);
+		loader_log_line(text);
+	}
 
 	loader_panicked = true;
 	/*

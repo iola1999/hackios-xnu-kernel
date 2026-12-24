@@ -401,7 +401,7 @@ public:
 	IOReturn frameInfoClient(IOMobileFramebufferUserClient * client, bool wanted);
 	void frameInfoRequested(uint32_t swap, uint64_t requested);
 	void frameInfoHold(uint32_t swap);
-	void frameInfoFlushed(uint32_t swap, uint64_t ready);
+	void frameInfoFlushed(uint32_t swap, uint64_t ready, uint64_t since = 0);
 	void frameInfoDone(uint32_t swap, uint64_t ready);
 	void islandMask(struct fb_island_mask * m, uint32_t gw, uint32_t gh);
 	bool islandCovers(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
@@ -806,9 +806,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	uint32_t swap_id = swapWord(swap, SWAP_ID);
 
 	bool unfinished = false, gpu_up = true;
+	uint64_t frame_since = 0;
 
 	/* (MiniIOSurfaceDrawn() answers at once when the GPU has stopped: only a working one is waited for) */
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		if (surfaces[layer] != NULL) {
+			if (surfaces[layer]->drawn != 0 && surfaces[layer]->drawnSince != 0 &&
+			    (frame_since == 0 || surfaces[layer]->drawnSince < frame_since)) {
+				frame_since = surfaces[layer]->drawnSince;
+			}
+		}
 		if (surfaces[layer] != NULL && !waitDrawn(surfaces[layer])) {
 			gpu_up = unfinished ? gpu_up : !MiniIOSurfaceGPUStopped();
 			unfinished = true;
@@ -916,7 +923,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	source_end = source_tl ? mach_absolute_time() : 0;
 	drawn = mach_absolute_time();
 	if (drew_panel) {
-		frameInfoFlushed(swap_id, ready);
+		frameInfoFlushed(swap_id, ready, frame_since);
 	} else {
 		swapEnded(swap_id, true);       /* (nothing in it changed: it is what the panel shows already) */
 		frameInfoDone(swap_id, ready);

@@ -11,9 +11,13 @@
 
 #define IRIS_CODEC_H264         1u      /* 'avc1' */
 #define IRIS_CODEC_HEVC         2u      /* 'hvc1' / 'hev1' */
+#define IRIS_CODEC_VP9          3u      /* 'vp09' */
+#define IRIS_CODEC_AV1          4u      /* 'av01' */
 
 #define IRIS_CODEC_MASK_H264    (1u << IRIS_CODEC_H264)
 #define IRIS_CODEC_MASK_HEVC    (1u << IRIS_CODEC_HEVC)
+#define IRIS_CODEC_MASK_VP9     (1u << IRIS_CODEC_VP9)
+#define IRIS_CODEC_MASK_AV1     (1u << IRIS_CODEC_AV1)
 
 #define IRIS_INFO_DEV_PRESENT   0x01u
 #define IRIS_INFO_FW_PRESENT    0x02u
@@ -24,6 +28,8 @@
 #define IRIS_FRAME_NEED_MORE    0x04u
 #define IRIS_FRAME_DRAIN        0x08u
 #define IRIS_FRAME_POLL         0x10u
+#define IRIS_FRAME_NO_OUTPUT    0x20u    /* Out: invisible alt-ref / no-output frame; out_tag retired without image. */
+#define IRIS_FRAME_EXPECT_NO_OUTPUT 0x40u /* In: caller verified VP9/AV1 AU has only invisible frames (show_frame==0). */
 
 struct iris_device_info {
 	uint32_t version;

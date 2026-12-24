@@ -1,0 +1,15 @@
+diff --git a/bsd/sys/kdebug_common.h b/bsd/sys/kdebug_common.h
+index 2b6c6fd..3b4c5e2 100644
+--- a/bsd/sys/kdebug_common.h
++++ b/bsd/sys/kdebug_common.h
+@@ -156,6 +156,10 @@ struct kd_record {
+ 
+ extern bool kdbg_continuous_time;
+ extern int kdbg_debug;
++#if defined(__arm64__)
++extern uint8_t *kdbg_typefilter;
++extern const uint32_t * const kdbg_trace_emit_ptr;
++#endif
+ 
+ uint32_t kdbg_cpu_count(void);
+ 

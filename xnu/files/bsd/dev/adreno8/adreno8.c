@@ -65,6 +65,7 @@
  *                  lets the speed follow load and touches from 160 MHz up to it (adreno8_speed_tick)
  * adreno8_touch_speed=N  the speed a touch asks for at least (default 6; 0: adreno8_speed's)
  * adreno8_hurry_speed=N  the speed asked for while frames miss their refresh by little (default 10; 0: none)
+ * adreno8_governor=1  use the cycle-normalized busy/frame GPU governor instead of legacy load/hurry (default 0)
  * adreno8_target=N    the load, in thousandths, that the speed is chosen for (default 600)
  * adreno8_inflight=N  submissions the context queue may hold ahead of the GPU, 1 to 8 (default 4);
  *                  1 waits for each submission before the next, as stage 23 first did
@@ -101,6 +102,8 @@ SYSCTL_INT(_kern_annibale, OID_AUTO, gpu_touch_speed, CTLFLAG_RW | CTLFLAG_LOCKE
 SYSCTL_INT(_kern_annibale, OID_AUTO, gpu_hurry_speed, CTLFLAG_RW | CTLFLAG_LOCKED, &adreno8_hurry_speed, 0,
     "The GPU speed asked for while frames miss their refresh by little; 0: none");
 SYSCTL_INT(_kern_annibale, OID_AUTO, gpu_hurries, CTLFLAG_RD | CTLFLAG_LOCKED, &adreno8_hurries, 0, "How often that was asked");
+SYSCTL_INT(_kern_annibale, OID_AUTO, adreno8_governor, CTLFLAG_RW | CTLFLAG_LOCKED, &adreno8_governor, 0,
+    "Use the cycle-normalized busy/frame GPU governor (0: legacy load/hurry)");
 SYSCTL_INT(_kern_annibale, OID_AUTO, gpu_target, CTLFLAG_RW | CTLFLAG_LOCKED, &adreno8_target, 0,
     "The GPU load the speed is chosen for, in thousandths");
 
@@ -406,6 +409,7 @@ adreno8_init(void)
 	PE_parse_boot_argn("adreno8_touch_ms", &adreno8_touch_ms, sizeof(adreno8_touch_ms));
 	PE_parse_boot_argn("adreno8_touch_speed", &adreno8_touch_speed, sizeof(adreno8_touch_speed));
 	PE_parse_boot_argn("adreno8_hurry_speed", &adreno8_hurry_speed, sizeof(adreno8_hurry_speed));
+	PE_parse_boot_argn("adreno8_governor", &adreno8_governor, sizeof(adreno8_governor));
 	PE_parse_boot_argn("adreno8_target", &adreno8_target, sizeof(adreno8_target));
 	PE_parse_boot_argn("adreno8_inflight", &adreno8_inflight, sizeof(adreno8_inflight));
 	PE_parse_boot_argn("adreno8_gmuclk", &adreno8_gmu_from_pll, sizeof(adreno8_gmu_from_pll));

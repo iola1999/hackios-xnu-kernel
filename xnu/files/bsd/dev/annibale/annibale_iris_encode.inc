@@ -68,8 +68,11 @@ iris_start_encoder(struct iris_session *s)
 static int
 iris_copy_plane(vm_offset_t dst, uint32_t stride, uint64_t src, uint32_t pitch, uint32_t width, uint32_t rows)
 {
-	if (pitch == stride && pitch == width)
-		return copyin((user_addr_t)src, (void *)dst, width * rows);
+	if (rows == 0) return 0;
+	if (pitch == stride) {
+		size_t bytes = (size_t)(rows - 1u) * stride + width;
+		return copyin((user_addr_t)src, (void *)dst, bytes);
+	}
 	for (uint32_t i = 0; i < rows; i++) {
 		int err = copyin((user_addr_t)(src + (uint64_t)i * pitch), (void *)(dst + i * stride), width);
 		if (err != 0) return err;

@@ -240,6 +240,7 @@ static int SYSCTL_OUT(struct sysctl_req *req, const char *text, size_t size) {{
     return 0;
 }}
 static void thread_wakeup(event_t event) {{ assert(event == &hc_completion_event); }}
+static uint64_t hc_ah8_errors;
 static void hc_off(void) {{ hc_dead = true; }}
 {watchdog}
 {hibern8}
@@ -305,7 +306,7 @@ int main(void) {{
     hibern8_version = 0x60010000;
     assert(ufshc_hibern8_sysctl(NULL, NULL, 0, &hibern8_report) == 0 && hibern8_reads == 12);
     assert(strcmp(hibern8_report.text, "hw_version=0x60010000 ahit=0x1234 ah8_cfg=0x3c hw_enter=11 hw_exit=12 "
-        "sw_enter=13 sw_exit=14 axi=0x1 unipro=0x2 ice=0x3 aux=0x80000000") == 0);
+        "sw_enter=13 sw_exit=14 ah8_err=0 axi=0x1 unipro=0x2 ice=0x3 aux=0x80000000") == 0);
     rcg(UFS_RCG_AXI, true, 6, 5); rcg(UFS_RCG_UNIPRO, true, 5, 7); rcg(UFS_RCG_ICE, false, 5, 3);
     ufshc_power_resident();
     assert(last_val[CX] == 3 && last_val[MX] == 3 && strstr(said, "at level 128 (axi 100, unipro 201, ice 0 MHz") != NULL);

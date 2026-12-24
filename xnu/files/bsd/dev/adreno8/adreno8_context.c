@@ -36,8 +36,9 @@
 #define CONTEXT_WAIT_NS 2000000000ULL
 /* A submission may run for seconds (the camera's still-image passes at the lowest GPU speed), so
  * a wait for a timestamp fails only after the end-of-pipe timestamp has stood still this long.
- * A real hang is reported by the GMU (HFI 150) and ends the wait through the completion poll. */
-#define CONTEXT_STALL_NS 30000000000ULL
+ * Ten seconds covers legitimate multi-second compute/camera passes without stalling the system
+ * for half a minute on a real hang. A real hang is also reported by the GMU (HFI 150). */
+#define CONTEXT_STALL_NS 10000000000ULL
 #define CONTEXT_INFLIGHT_MAX 8u
 #define CONTEXT_CONSUME_NS 20000000ULL
 #define CONTEXT_CHECK_NS 1000000ull /* 1 ms */
@@ -54,6 +55,7 @@ struct adreno8_context_slot {
 	vm_offset_t queue_view, timestamp_view;
 	uint32_t last, sequence;
 	uint32_t fault_count, last_fault_ts, last_fault_err;
+	bool reported;                  /* isolated after the GMU's own report (HFI 150), which ran its queue no further */
 	uint64_t checked;
 };
 
@@ -83,6 +85,97 @@ struct submit_record {
 };
 static struct submit_record submit_history[SUBMIT_HISTORY];
 static uint32_t submit_history_next;
+
+/*
+ * A recovery (annibale_gpu_recover) resets the GPU and gives up only the submission the GPU stood
+ * in; the others outstanding at the reset run again from these records, in their order and with
+ * their timestamps, as KGSL's hwsched replay does. At most adreno8_context_depth() submissions are
+ * outstanding per slot, so a timestamp modulo CONTEXT_INFLIGHT_MAX names its record; a record
+ * whose timestamp does not match (the 27-bit wrap) gives up the slot's whole replay.
+ */
+struct context_inflight {
+	uint32_t timestamp, count;
+	int pid;
+	uint64_t addresses[ADRENO8_CONTEXT_MAX_IBS];
+	uint32_t words[ADRENO8_CONTEXT_MAX_IBS];
+};
+static struct context_inflight context_inflight[ADRENO8_CONTEXT_SLOTS][CONTEXT_INFLIGHT_MAX];
+static uint32_t context_replay_first[ADRENO8_CONTEXT_SLOTS];   /* 0: nothing runs again */
+
+/*
+ * A process whose submissions the GPU stood in CONTEXT_STRIKES times within CONTEXT_STRIKE_NS has
+ * its submissions refused until its GPU connection closes (adreno8_context_forget_pid). The
+ * compositor (backboardd) is exempt: without it nothing is shown.
+ */
+#define CONTEXT_STRIKES 3u
+#define CONTEXT_STRIKE_NS 60000000000ULL
+#define CONTEXT_STRIKE_PIDS 16u
+static struct context_strike {
+	int pid;
+	bool disabled;
+	uint32_t count;
+	uint64_t at[CONTEXT_STRIKES];   /* the newest at at[(count - 1) % CONTEXT_STRIKES] */
+} context_strikes[CONTEXT_STRIKE_PIDS];
+
+static uint64_t
+context_strike_newest(const struct context_strike *e)
+{
+	return e->count ? e->at[(e->count - 1) % CONTEXT_STRIKES] : 0;
+}
+
+static void
+context_strike(int pid, const char *why)
+{
+	struct context_strike *e = NULL, *spare = NULL;
+	uint64_t now = mach_absolute_time(), since;
+
+	if (pid <= 0)
+		return;
+	for (uint32_t i = 0; i < CONTEXT_STRIKE_PIDS && e == NULL; i++) {
+		struct context_strike *c = &context_strikes[i];
+
+		if (c->pid == pid)
+			e = c;
+		else if (spare == NULL ||
+		    (spare->disabled && !c->disabled) ||
+		    (spare->disabled == c->disabled && context_strike_newest(c) < context_strike_newest(spare)))
+			spare = c;
+	}
+	if (e == NULL) {
+		e = spare;
+		*e = (struct context_strike){ .pid = pid };
+	}
+	e->at[e->count++ % CONTEXT_STRIKES] = now;
+	uint64_t oldest = e->at[e->count % CONTEXT_STRIKES];
+	absolutetime_to_nanoseconds(now >= oldest ? now - oldest : 0, &since);
+	if (e->count >= CONTEXT_STRIKES && since < CONTEXT_STRIKE_NS && !e->disabled) {
+		char name[24] = "";
+
+		proc_name(pid, name, sizeof(name));
+		e->disabled = strcmp(name, "backboardd") != 0;
+	}
+	printf("adreno8: pid %d: %s; %u in all%s\n", pid, why, e->count,
+	    e->disabled ? ", its submissions are refused from now on" : "");
+}
+
+bool
+adreno8_context_pid_disabled(int pid)
+{
+	for (uint32_t i = 0; i < CONTEXT_STRIKE_PIDS; i++) {
+		if (context_strikes[i].pid == pid && pid > 0)
+			return context_strikes[i].disabled;
+	}
+	return false;
+}
+
+void
+adreno8_context_forget_pid(int pid)
+{
+	for (uint32_t i = 0; i < CONTEXT_STRIKE_PIDS; i++) {
+		if (context_strikes[i].pid == pid)
+			context_strikes[i] = (struct context_strike){ 0 };
+	}
+}
 
 static inline uint32_t
 context_slot_count(void)
@@ -133,6 +226,22 @@ context_ts_before(uint32_t a, uint32_t b)
 {
 	if (!adreno8_gpu8_preempt) return (int32_t)(a - b) < 0;
 	return (int32_t)((uint32_t)(a - b) << (32u - CONTEXT_FENCE_SHIFT)) < 0;
+}
+
+static inline uint32_t
+context_next_ts(uint32_t ts)
+{
+	uint32_t next = ts + 1;
+
+	return !next || (adreno8_gpu8_preempt && next > CONTEXT_FENCE_TS_MASK) ? 1 : next;
+}
+
+static inline int
+context_inflight_pid(uint32_t slot, uint32_t ts)
+{
+	const struct context_inflight *r = &context_inflight[slot][ts % CONTEXT_INFLIGHT_MAX];
+
+	return r->timestamp == ts ? r->pid : 0;
 }
 
 static bool
@@ -281,6 +390,7 @@ context_register_slot(uint32_t slot)
 }
 
 static bool context_wait_slot(uint32_t slot, uint32_t raw_ts);
+static void context_reclaim_slot(uint32_t slot);
 
 static bool
 context_unregister_slot(uint32_t slot, bool isolate_on_fail)
@@ -366,8 +476,12 @@ context_wait_slot(uint32_t slot, uint32_t raw_ts)
 		}
 		absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed);
 		if (elapsed >= CONTEXT_STALL_NS) {
+			uint32_t cur_eop = adreno8_rd(s->timestamp_view + CONTEXT_EOP);
+			int pid = context_inflight_pid(slot, context_next_ts(cur_eop));
+
 			printf("adreno8: ctx %u EOP timeout waiting for %u: last %u, EOP %u\n",
-			    s->id, raw_ts, s->last, adreno8_rd(s->timestamp_view + CONTEXT_EOP));
+			    s->id, raw_ts, s->last, cur_eop);
+			context_strike(pid ? pid : s->owner_pid, "EOP timeout");
 			adreno8_gpu_hang_dump();
 			return context_slot_fail(slot, "EOP timeout");
 		}
@@ -453,6 +567,8 @@ adreno8_context_release(uint32_t slot)
 
 	if (s->state == CONTEXT_REGISTERED && context_health())
 		context_unregister_slot(slot, true);
+	else if (s->state == CONTEXT_FAILED && s->reported && context_health())
+		context_reclaim_slot(slot);
 	s->in_use = false;
 	s->owner_pid = 0;
 }
@@ -487,7 +603,13 @@ adreno8_context_record_fault(uint32_t context_id, uint32_t timestamp, uint32_t e
 		s->last_fault_ts = timestamp;
 		s->last_fault_err = error;
 		printf("adreno8: ctx %u fault record ts %u err %#x\n", context_id, timestamp, error);
+		if (s->state != CONTEXT_FAILED) {
+			int pid = context_inflight_pid(i, timestamp);
+
+			context_strike(pid ? pid : s->owner_pid, "the GMU reported its context bad");
+		}
 		context_slot_fail(i, "HFI fault");
+		s->reported = true;
 		return true;
 	}
 	return false;
@@ -520,6 +642,66 @@ context_room(struct adreno8_context_slot *s, uint32_t slot, uint32_t words, uint
 		if (elapsed >= CONTEXT_WAIT_NS) return context_slot_fail(slot, "queue full");
 		adreno8_sleep_us(100);
 	}
+}
+
+/* One submission's command into the slot's queue, and the doorbell. Validated by the caller. */
+static bool
+context_publish(uint32_t slot, uint32_t timestamp, const uint64_t *addresses, const uint32_t *words,
+    uint32_t count)
+{
+	struct adreno8_context_slot *s = &context_slots[slot];
+	uint32_t msg[8 + ADRENO8_CONTEXT_MAX_IBS * 3] = {0};
+	uint32_t length = 8 + count * 3, aligned = (length + 3) & ~3u, write;
+
+	if (!context_room(s, slot, aligned, &write)) return false;
+	s->sequence = (s->sequence + 1) & 0xfff;
+	msg[0] = 130u | length << 8 | s->sequence << 20;
+	msg[1] = s->id;
+	msg[2] = CONTEXT_NOTIFY;
+	msg[3] = timestamp;
+	msg[6] = count;
+	for (uint32_t i = 0; i < count; i++) {
+		msg[8 + i * 3] = (uint32_t)addresses[i];
+		msg[9 + i * 3] = (uint32_t)(addresses[i] >> 32);
+		msg[10 + i * 3] = words[i] * 4;
+	}
+	adreno8_reset_required = true;
+	for (uint32_t i = 0; i < aligned; i++) {
+		adreno8_wr(s->queue_view + CONTEXT_HEADER_WORDS * 4 + write * 4,
+		    i < length ? msg[i] : 0xfafafafa);
+		write = (write + 1) % CONTEXT_QUEUE_WORDS;
+	}
+	adreno8_settle();
+	adreno8_wr(s->queue_view + 24, write);
+	adreno8_settle();
+	(void)adreno8_unit_wake();
+	adreno8_wr(adreno8_gmu.base + GMU_HOST2GMU_SET, s->doorbell_bit);
+	return true;
+}
+
+/*
+ * A slot isolated after the GMU's report (HFI 150) runs nothing more: the GMU gave its queue up.
+ * Once its owner lets it go it is unregistered without waiting for timestamps that will not come,
+ * and its outstanding submissions count as done, as KGSL cancels an invalidated context's
+ * commands. The next owner registers it again. A refused unregistration leaves it isolated.
+ */
+static void
+context_reclaim_slot(uint32_t slot)
+{
+	struct adreno8_context_slot *s = &context_slots[slot];
+	uint32_t unregister[2] = {s->id, s->last};
+
+	if (!s->queue_view || !s->timestamp_view ||
+	    !adreno8_hfi_send(129, unregister, 2, "unregister isolated context"))
+		return;
+	adreno8_wr(s->queue_view + 20, adreno8_rd(s->queue_view + 24));
+	adreno8_wr(s->timestamp_view + CONTEXT_SOP, s->last);
+	adreno8_wr(s->timestamp_view + CONTEXT_EOP, s->last);
+	adreno8_settle();
+	s->state = CONTEXT_PREPARED;
+	s->reported = false;
+	s->checked = 0;
+	printf("adreno8: ctx %u (slot %u) isolated after a GMU report is unregistered and free again\n", s->id, slot);
 }
 
 bool
@@ -575,8 +757,7 @@ adreno8_context_drained(const char *what, uint32_t limit_us)
 uint32_t
 adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
-	uint32_t msg[8 + ADRENO8_CONTEXT_MAX_IBS * 3] = {0};
-	uint32_t write, length, aligned, timestamp, depth;
+	uint32_t timestamp, depth;
 
 	if (slot >= context_slot_count()) {
 		context_fail("slot index");
@@ -605,31 +786,16 @@ adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint
 	depth = adreno8_context_depth();
 	if (!context_register_slot(slot) || (s->last >= depth && !context_wait_slot(slot, s->last - depth + 1)))
 		return 0;
-	length = 8 + count * 3;
-	aligned = (length + 3) & ~3u;
-	if (!context_room(s, slot, aligned, &write)) return 0;
-	timestamp = s->last + 1;
-	if (!timestamp || (adreno8_gpu8_preempt && timestamp > CONTEXT_FENCE_TS_MASK)) timestamp = 1;
-	s->sequence = (s->sequence + 1) & 0xfff;
-	msg[0] = 130u | length << 8 | s->sequence << 20;
-	msg[1] = s->id;
-	msg[2] = CONTEXT_NOTIFY;
-	msg[3] = timestamp;
-	msg[6] = count;
-	for (uint32_t i = 0; i < count; i++) {
-		msg[8 + i * 3] = (uint32_t)addresses[i];
-		msg[9 + i * 3] = (uint32_t)(addresses[i] >> 32);
-		msg[10 + i * 3] = words[i] * 4;
+	timestamp = context_next_ts(s->last);
+	struct context_inflight *r = &context_inflight[slot][timestamp % CONTEXT_INFLIGHT_MAX];
+
+	*r = (struct context_inflight){ .timestamp = timestamp, .count = count, .pid = proc_selfpid() };
+	memcpy(r->addresses, addresses, count * sizeof(addresses[0]));
+	memcpy(r->words, words, count * sizeof(words[0]));
+	if (!context_publish(slot, timestamp, addresses, words, count)) {
+		r->timestamp = 0;
+		return 0;
 	}
-	adreno8_reset_required = true;
-	for (uint32_t i = 0; i < aligned; i++) {
-		adreno8_wr(s->queue_view + CONTEXT_HEADER_WORDS * 4 + write * 4,
-		    i < length ? msg[i] : 0xfafafafa);
-		write = (write + 1) % CONTEXT_QUEUE_WORDS;
-	}
-	adreno8_settle();
-	adreno8_wr(s->queue_view + 24, write);
-	adreno8_settle();
 	s->last = timestamp;
 	submit_history[submit_history_next++ % SUBMIT_HISTORY] = (struct submit_record){
 		.context_id = s->id,
@@ -638,10 +804,8 @@ adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint
 		.ib0_addr = addresses[0],
 		.ib0_words = words[0],
 		.ib_last_addr = addresses[count - 1],
-		.pid = proc_selfpid(),
+		.pid = r->pid,
 	};
-	(void)adreno8_unit_wake();
-	adreno8_wr(adreno8_gmu.base + GMU_HOST2GMU_SET, s->doorbell_bit);
 	return context_encode_fence(slot, timestamp);
 }
 
@@ -790,9 +954,51 @@ adreno8_context_test(void)
 	return true;
 }
 
+/*
+ * Before the GPU starts again: which outstanding submission the GPU stood in, and what runs again.
+ * The timestamps' memory still holds what the GPU wrote. In a slot whose start-of-pipe timestamp
+ * is past its end-of-pipe one, the oldest outstanding submission had begun and not ended: that one
+ * is given up and the rest of the slot runs again. A slot the GMU reported (HFI 150) gives up all
+ * of its own. When no slot shows either, the oldest outstanding submission of every slot is given
+ * up. Every other outstanding submission runs again (adreno8_context_rebind_for_recovery).
+ */
 void
 adreno8_context_reset_for_recovery(void)
 {
+	uint32_t done[ADRENO8_CONTEXT_SLOTS], sop[ADRENO8_CONTEXT_SLOTS] = {0}, eop[ADRENO8_CONTEXT_SLOTS] = {0};
+	bool outstanding[ADRENO8_CONTEXT_SLOTS], known = false;
+
+	for (uint32_t i = 0; i < context_slot_count(); i++) {
+		struct adreno8_context_slot *s = &context_slots[i];
+
+		context_replay_first[i] = 0;
+		done[i] = s->last;
+		outstanding[i] = s->state != CONTEXT_COLD && s->timestamp_view && s->last &&
+		    context_ts_before(eop[i] = adreno8_rd(s->timestamp_view + CONTEXT_EOP), s->last);
+		if (!outstanding[i])
+			continue;
+		sop[i] = adreno8_rd(s->timestamp_view + CONTEXT_SOP);
+		known |= s->reported || context_ts_before(eop[i], sop[i]);
+	}
+	for (uint32_t i = 0; i < context_slot_count(); i++) {
+		struct adreno8_context_slot *s = &context_slots[i];
+		uint32_t first = outstanding[i] ? context_next_ts(eop[i]) : 0;
+
+		if (!outstanding[i] || s->reported)
+			continue;               /* (a reported slot's process was counted at the report) */
+		if (context_ts_before(eop[i], sop[i]) || !known) {
+			int pid = context_inflight_pid(i, first);
+
+			context_strike(pid ? pid : s->owner_pid, "the GPU stood in its submission at a recovery");
+			if (first != s->last) {
+				context_replay_first[i] = context_next_ts(first);
+				done[i] = first;
+			}
+		} else {
+			context_replay_first[i] = first;
+			done[i] = eop[i];
+		}
+	}
 	context_failed = false;
 	context_inflight_described = false;
 	for (uint32_t i = 0; i < context_slot_count(); i++) {
@@ -801,6 +1007,7 @@ adreno8_context_reset_for_recovery(void)
 		s->fault_count = 0;
 		s->last_fault_ts = 0;
 		s->last_fault_err = 0;
+		s->reported = false;
 		if (s->state == CONTEXT_COLD)
 			continue;
 		s->state = (s->queue_view && s->timestamp_view) ? CONTEXT_PREPARED : CONTEXT_COLD;
@@ -812,10 +1019,26 @@ adreno8_context_reset_for_recovery(void)
 			adreno8_wr(s->queue_view + 24, 0);
 		}
 		if (s->timestamp_view) {
-			adreno8_wr(s->timestamp_view + CONTEXT_SOP, s->last);
-			adreno8_wr(s->timestamp_view + CONTEXT_EOP, s->last);
+			adreno8_wr(s->timestamp_view + CONTEXT_SOP, done[i]);
+			adreno8_wr(s->timestamp_view + CONTEXT_EOP, done[i]);
 		}
 		adreno8_settle();
+	}
+}
+
+/* The records of `slot` from timestamp `first` to its last, all present. */
+static bool
+context_replay_complete(uint32_t slot, uint32_t first)
+{
+	const struct adreno8_context_slot *s = &context_slots[slot];
+	unsigned steps = 0;
+
+	for (uint32_t ts = first;; ts = context_next_ts(ts)) {
+		if (++steps > CONTEXT_INFLIGHT_MAX ||
+		    context_inflight[slot][ts % CONTEXT_INFLIGHT_MAX].timestamp != ts)
+			return false;
+		if (ts == s->last)
+			return true;
 	}
 }
 
@@ -829,6 +1052,32 @@ adreno8_context_rebind_for_recovery(void)
 			continue;
 		if (!context_register_slot(i))
 			return false;
+	}
+	for (uint32_t i = 0; i < context_slot_count(); i++) {
+		struct adreno8_context_slot *s = &context_slots[i];
+		uint32_t first = context_replay_first[i], count = 0;
+
+		context_replay_first[i] = 0;
+		if (!first)
+			continue;
+		if (s->state != CONTEXT_REGISTERED || !context_replay_complete(i, first)) {
+			/* nothing of it runs again: all of it counts as done */
+			adreno8_wr(s->timestamp_view + CONTEXT_SOP, s->last);
+			adreno8_wr(s->timestamp_view + CONTEXT_EOP, s->last);
+			adreno8_settle();
+			printf("adreno8: ctx %u: submissions %u to %u given up at the recovery\n", s->id, first, s->last);
+			continue;
+		}
+		for (uint32_t ts = first;; ts = context_next_ts(ts)) {
+			const struct context_inflight *r = &context_inflight[i][ts % CONTEXT_INFLIGHT_MAX];
+
+			if (!context_publish(i, ts, r->addresses, r->words, r->count))
+				return false;
+			count++;
+			if (ts == s->last)
+				break;
+		}
+		printf("adreno8: ctx %u: %u submissions from %u run again after the recovery\n", s->id, count, first);
 	}
 	return true;
 }

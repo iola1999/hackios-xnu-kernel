@@ -76,8 +76,21 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, apss_sleep_stats, CTLTYPE_STRING | CTLFLAG
 /*
  * kern.annibale.subsystem_sleep: how often and how long the other processors on the chip have slept
  * since boot, from their own items (qcom_stats.c's subsystems[]: item number and SMEM host). A
- * subsystem still asleep adds its present sleep to the accumulated time when it wakes.
+ * subsystem still asleep (entered > exited) has its live sleep duration added using CNTVCT_EL0.
+ * Primary subsystems report errors explicitly; optional SoC items (soccp/gpu/display/wpss/slpi)
+ * are omitted when ENOENT on this board.
  */
+static uint64_t
+apss_sleep_effective_ticks(const struct apss_sleep_stats *stats, uint64_t cntvct)
+{
+	uint64_t total = stats->accumulated;
+
+	if (stats->entered > stats->exited && cntvct > stats->entered) {
+		total += cntvct - stats->entered;
+	}
+	return total;
+}
+
 static int
 subsystem_sleep_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
     __unused int arg2, struct sysctl_req *req)
@@ -86,26 +99,41 @@ subsystem_sleep_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
 		const char *name;
 		uint16_t host;
 		uint32_t item;
+		bool optional;
 	} subsystems[] = {
-		{ "modem", 1, 605 }, { "adsp", 2, 606 }, { "adsp_island", 2, 613 }, { "cdsp", 5, 607 },
+		{ "modem", 1, 605, false },
+		{ "adsp", 2, 606, false },
+		{ "adsp_island", 2, 613, false },
+		{ "cdsp", 5, 607, false },
+		{ "soccp", 19, 607, true },
+		{ "gpu", 0, 609, true },
+		{ "display", 0, 610, true },
+		{ "wpss", 13, 605, true },
+		{ "slpi", 3, 608, true },
+		{ "slpi_island", 3, 613, true },
 	};
-	char text[320];
+	char text[512];
 	int length = 0;
-	uint64_t now;
+	uint64_t now, cntvct;
 
 	if (!apss_sleep_stats_mapped()) {
 		return ENXIO;
 	}
+	cntvct = __builtin_arm_rsr64("CNTVCT_EL0");
 	for (unsigned i = 0; i < sizeof(subsystems) / sizeof(subsystems[0]); i++) {
 		struct apss_sleep_stats stats;
 		int error = apss_sleep_stats_read(SMEM_US, subsystems[i].host, subsystems[i].item, &stats);
 
 		if (error != 0) {
+			if (subsystems[i].optional && error == ENOENT) {
+				continue;
+			}
 			length += scnprintf(text + length, sizeof(text) - (size_t)length, "%s=error%d ", subsystems[i].name, error);
 			continue;
 		}
+		uint64_t ticks = apss_sleep_effective_ticks(&stats, cntvct);
 		length += scnprintf(text + length, sizeof(text) - (size_t)length, "%s=%u/%llums%s ", subsystems[i].name,
-		    stats.count, stats.accumulated / 19200u, stats.entered > stats.exited ? "+asleep" : "");
+		    stats.count, ticks / 19200u, stats.entered > stats.exited ? "+asleep" : "");
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
 	length += scnprintf(text + length, sizeof(text) - (size_t)length, "uptime=%llums", now / NSEC_PER_MSEC);

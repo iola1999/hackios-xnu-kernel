@@ -187,6 +187,7 @@ IOMobileFramebuffer::frameInfoHold(uint32_t swap)
 }
 
 extern "C" void adreno8_speed_hurry(void);
+extern "C" void adreno8_speed_frame(uint64_t since, uint64_t done, uint64_t due, uint64_t period);
 
 /*
  * A frame whose GPU work ended at READY is taken by the refresh at TAKEN. In a run of frames, one that leaves
@@ -220,10 +221,10 @@ frame_near_miss(uint64_t ready, uint64_t taken, uint64_t wanted)
 
 /* SWAP's flush has just been written, its GPU work having ended at READY: the refresh that will take it. */
 void
-IOMobileFramebuffer::frameInfoFlushed(uint32_t swap, uint64_t ready)
+IOMobileFramebuffer::frameInfoFlushed(uint32_t swap, uint64_t ready, uint64_t since)
 {
 	struct FrameInfo * info = &fFrameInfo[swap % FRAME_INFO_SWAPS];
-	uint64_t lead;
+	uint64_t lead, frame_due = 0, frame_period = 0;
 
 	if (!fFrameInfoOffered) {
 		return;
@@ -233,9 +234,15 @@ IOMobileFramebuffer::frameInfoFlushed(uint32_t swap, uint64_t ready)
 		info->ready = ready;
 		flip.due = info->taken = panel_next_start();
 		nanoseconds_to_absolutetime((uint64_t) gFrameInfoLeadUs * NSEC_PER_USEC, &lead);
-		frame_near_miss(ready, info->taken, info->requested != 0 ? continuoustime_to_absolutetime(info->requested) + lead : 0);
+		uint64_t wanted = info->requested != 0 ? continuoustime_to_absolutetime(info->requested) + lead : 0;
+		frame_near_miss(ready, info->taken, wanted);
+		frame_due = wanted != 0 ? wanted : info->taken;
+		frame_period = fbPanel.period;
 	}
 	IOLockUnlock(fFrameInfoLock);
+	if (since != 0 && ready > since && frame_due != 0 && frame_period != 0) {
+		adreno8_speed_frame(since, ready, frame_due, frame_period);
+	}
 }
 
 /*

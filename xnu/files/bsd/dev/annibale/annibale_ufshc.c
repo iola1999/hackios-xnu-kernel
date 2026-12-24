@@ -209,7 +209,7 @@ static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): 
 static uint32_t hc_link_probe;
 static uint32_t hc_runtime_ahit = AHIT_5_MS;
 static volatile bool hc_link_held;              /* UIC in progress or the link still unverified */
-static bool hc_auto_h8_active;                  /* The runtime probe owns AHIT until hand-back. */
+static volatile bool hc_auto_h8_active;         /* The runtime probe owns AHIT until hand-back. */
 static volatile bool hc_in, hc_closed, hc_dead;
 static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
 static uint64_t hc_requests, hc_errors, hc_bytes, hc_wait_us, hc_refused, hc_most_in_flight, hc_proofs;
@@ -525,12 +525,18 @@ ufshc_check_link(uint8_t lun, const uint8_t *expected, uint8_t *readback)
 		if (match && hc_link_probe == 5 && state == MPHY_TX_FSM_ACTIVE && !hc_leave &&
 		    hc_uic_list_ready(false)) {
 			ufshc_power_may_gate();
-			hc_auto_h8_active = true;
 			hc_write(UFSHC_AHIT, hc_runtime_ahit);
 			match = hc_read(UFSHC_AHIT) == hc_runtime_ahit;
+			hc_auto_h8_active = match;
+			if (!match) {
+				hc_write(UFSHC_AHIT, 0);
+			}
 			hc_say("ufs: native: Auto-Hibern8 runtime: enabled=%u\n", match);
 		}
 		hc_link_held = !match;
+		if (match && hc_auto_h8_active) {
+			ufshc_intr_set_ah8_watch(true);
+		}
 	}
 	lck_mtx_unlock(&hc_lock);
 	if (hc_link_held || wake_by_read) {
@@ -597,8 +603,9 @@ ufshc_hibern8_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	hc_leave_awake();
 	lck_mtx_unlock(&hc_lock);
 	int length = snprintf(text, sizeof(text),
-	    "hw_version=%#x ahit=%#x ah8_cfg=%#x hw_enter=%u hw_exit=%u sw_enter=%u sw_exit=%u axi=%#x unipro=%#x ice=%#x aux=%#x",
-	    version, ahit, cfg, hw_enter, hw_exit, sw_enter, sw_exit, axi, unipro, ice, aux);
+	    "hw_version=%#x ahit=%#x ah8_cfg=%#x hw_enter=%u hw_exit=%u sw_enter=%u sw_exit=%u ah8_err=%llu axi=%#x unipro=%#x ice=%#x aux=%#x",
+	    version, ahit, cfg, hw_enter, hw_exit, sw_enter, sw_exit, os_atomic_load(&hc_ah8_errors, relaxed),
+	    axi, unipro, ice, aux);
 	return SYSCTL_OUT(req, text, MIN((size_t)length + 1, sizeof(text)));
 }
 

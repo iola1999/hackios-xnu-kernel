@@ -78,7 +78,7 @@ class IOMobileFramebuffer { public:
     struct FrameInfo fFrameInfo[FRAME_INFO_SWAPS] = {};
     IOMobileFramebufferUserClient *fFrameInfoClients[FRAME_INFO_CLIENTS] = {};
     void frameInfoStart(void); IOReturn frameInfoClient(IOMobileFramebufferUserClient *, bool);
-    void frameInfoRequested(uint32_t, uint64_t); void frameInfoFlushed(uint32_t, uint64_t); void frameInfoDone(uint32_t, uint64_t); void frameInfoHold(uint32_t);
+    void frameInfoRequested(uint32_t, uint64_t); void frameInfoFlushed(uint32_t, uint64_t, uint64_t = 0); void frameInfoDone(uint32_t, uint64_t); void frameInfoHold(uint32_t);
 };
 struct Message { std::vector<uint64_t> args; };
 class IOMobileFramebufferUserClient { public:
@@ -148,8 +148,14 @@ static std::map<std::string, uint64_t> decode(const Message &m, uint32_t *swap) 
 
 static uint64_t next_start(uint64_t t, uint64_t line) { uint64_t e = 1000 + line; return t < e ? e : e + ((t - e) / PERIOD + 1) * PERIOD; }
 
-static unsigned hurries;
+static unsigned hurries, speed_frames;
+static uint64_t sf_since, sf_done, sf_due, sf_period;
+static IOLock *sf_lock_check;
 extern "C" void adreno8_speed_hurry(void) { hurries++; }
+extern "C" void adreno8_speed_frame(uint64_t since, uint64_t done, uint64_t due, uint64_t period) {
+    assert(sf_lock_check == nullptr || sf_lock_check->held == 0);
+    speed_frames++; sf_since = since; sf_done = done; sf_due = due; sf_period = period;
+}
 
 /* near misses: N frames of which every EVERY-th leaves a refresh out, ready AFTER us past the start of that one */
 static unsigned near_misses(unsigned n, unsigned every, int after_us, bool meant) {
@@ -241,6 +247,21 @@ int main() {
     gFrameInfoHold = 0; delayed_until = 0; swap++;
     fb.frameInfoRequested(swap, now_ticks + 4 * PERIOD + ASLEEP); fb.frameInfoHold(swap); fb.frameInfoDone(swap, 0);
     assert(delayed_until == 0); gFrameInfoHold = 1;
+    /* B4 governor frame hook: called outside fFrameInfoLock with requested due or taken fallback. */
+    sf_lock_check = fb.fFrameInfoLock; speed_frames = 0;
+    gFrameInfoLeadUs = 2500; now_ticks = next_start(now_ticks, 0) + 10000; swap++;
+    uint64_t req_due = now_ticks + PERIOD - 48000 + ASLEEP;
+    fb.frameInfoRequested(swap, req_due);
+    fb.frameInfoFlushed(swap, now_ticks, 0); /* since == 0 -> skipped */
+    assert(speed_frames == 0);
+    fb.frameInfoFlushed(swap, now_ticks, now_ticks - 50000);
+    assert(speed_frames == 1 && sf_since == now_ticks - 50000 && sf_done == now_ticks &&
+           sf_due == now_ticks + PERIOD && sf_period == fbPanel.period);
+    swap++; fb.frameInfoRequested(swap, 0);
+    fb.frameInfoFlushed(swap, now_ticks, now_ticks - 40000);
+    assert(speed_frames == 2 && sf_since == now_ticks - 40000 && sf_done == now_ticks &&
+           sf_due == flip.due && sf_period == fbPanel.period);
+    fb.frameInfoDone(swap, 0); sf_lock_check = nullptr; gFrameInfoLeadUs = 0;
     /* A flush reported at once, its refresh still to come: the one before is on the panel. */
     gFrameInfoLeadUs = 0; start_line = 2510; now_ticks = next_start(now_ticks, 0) + 1000; swap++;
     fb.frameInfoRequested(swap, 0); fb.frameInfoFlushed(swap, now_ticks); fb.frameInfoDone(swap, 0);

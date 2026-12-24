@@ -1,0 +1,41 @@
+diff --git a/bsd/kern/kdebug.c b/bsd/kern/kdebug.c
+index 8e4e18b..d54c8d1 100644
+--- a/bsd/kern/kdebug.c
++++ b/bsd/kern/kdebug.c
+@@ -123,7 +123,11 @@
+ 
+ typedef uint8_t *typefilter_t;
+ 
++#if defined(__arm64__)
++typefilter_t kdbg_typefilter;
++#else
+ static typefilter_t kdbg_typefilter;
++#endif
+ static mach_port_t kdbg_typefilter_memory_entry;
+ 
+ /*
+@@ -367,6 +371,24 @@ struct kd_control kd_control_trace = {
+ 	.kdc_emit = KDEMIT_DISABLE,
+ 	.kdc_oldest_time = 0
+ };
++
++#if defined(__arm64__)
++/*
++ * Exposed for the arm64 EL0 timebase fast-trap (osfmk/arm64/locore.s) so it
++ * matches _write_trace_record()'s emit-mode and typefilter check for
++ * DBG_MACH_EXCP_SYNC_ARM (CSC 0x0103) without bypassing active ktrace.
++ */
++_Static_assert(sizeof(kd_control_trace.kdc_emit) == sizeof(uint32_t),
++    "arm64 fast-trap expects 32-bit kdc_emit");
++_Static_assert(KDEBUG_ENABLE_TRACE == (1u << 0),
++    "arm64 fast-trap expects KDEBUG_ENABLE_TRACE at bit 0");
++_Static_assert(KDEMIT_DISABLE == 0 && KDEMIT_TYPEFILTER == 2,
++    "arm64 fast-trap expects KDEMIT_DISABLE==0 and KDEMIT_TYPEFILTER==2");
++_Static_assert(KDBG_EXTRACT_CSC(MACHDBG_CODE(DBG_MACH_EXCP_SYNC_ARM, 0)) == 0x0103u,
++    "arm64 fast-trap expects DBG_MACH_EXCP_SYNC_ARM CSC == 0x0103");
++const uint32_t * const kdbg_trace_emit_ptr =
++    (const uint32_t *)&kd_control_trace.kdc_emit;
++#endif
+ 
+ struct kd_buffer kd_buffer_trace = {
+ 	.kdb_event_count = 0,

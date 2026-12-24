@@ -3,6 +3,11 @@
 #define GPU_REAP_CLOSE_BUDGET   16
 #define GPU_KEEP_EVICT_MAX      16
 #define GPU_EXPIRE_BUDGET       16
+#define GPU_CLIENTS             64      /* clients a reclaim reaches; one past them is served all the same */
+#define GPU_RECLAIM_WAIT_MS     50      /* how long a reservation waits for the GPU to finish with buffers given back */
+
+/* Every started client, so that a reclaim reaches what the others hold. With the lock held. */
+static AnnibaleGPUUserClient * gGPUClients[GPU_CLIENTS];
 
 /*
  * Detached backing descriptors and surfaces whose GPU SMMU mappings are already unmapped and
@@ -68,46 +73,121 @@ gpuReleaseMapping(uint64_t address, uint64_t size)
 }
 
 /*
+ * Record one pending fence in `out` (deduplicated per slot, keeping the newest per slot).
+ * Under adreno8_preempt=1, slot 0..15 run in independent rings, so a buffer closed while another
+ * queue or another process's IOSurface submission is still in flight must wait for every relevant
+ * pending slot fence before unmapping its GPU VA (G37/G43).
+ */
+static void
+gpuAddBusyFence(uint32_t * out, uint32_t * count, uint32_t cap, uint32_t fence)
+{
+	if (fence == 0 || annibale_gpu_done(fence)) {
+		return;
+	}
+	if (!adreno8_gpu8_preempt) {
+		if (*count == 0) {
+			out[(*count)++] = fence;
+		} else if ((int32_t) (fence - out[0]) > 0) {
+			out[0] = fence;
+		}
+		return;
+	}
+	for (uint32_t i = 0; i < *count; i++) {
+		if (((out[i] ^ fence) & 0xf8000000u) == 0) {
+			if ((int32_t) ((uint32_t) (fence - out[i]) << 5) > 0) {
+				out[i] = fence;
+			}
+			return;
+		}
+	}
+	if (*count < cap) {
+		out[(*count)++] = fence;
+	}
+}
+
+uint32_t
+AnnibaleGPUUserClient::busyFences(struct gpu_buffer * b, uint32_t fences[GPU_CLIENT_QUEUES + 3])
+{
+	uint32_t count = 0;
+	const uint32_t cap = GPU_CLIENT_QUEUES + 3;
+
+	gpuAddBusyFence(fences, &count, cap, annibale_gpu_last());
+	if (adreno8_gpu8_preempt) {
+		for (uint32_t i = 0; i < GPU_CLIENT_QUEUES; i++) {
+			if (fQueues[i].id != 0 && fQueues[i].slot >= 0) {
+				gpuAddBusyFence(fences, &count, cap, annibale_gpu_last_for(fQueues[i].slot));
+			}
+		}
+	}
+	if (b != NULL) {
+		gpuAddBusyFence(fences, &count, cap, b->fence);
+		if (b->surface != NULL) {
+			gpuAddBusyFence(fences, &count, cap, b->surface->drawn);
+		}
+	}
+	return count;
+}
+
+/*
  * With the lock held. Any submission made before the buffer was given back may still read it, named
  * in it or not (an argument buffer holds bare GPU addresses), so its pages leave the GPU's address
- * space once the last submission of that moment has retired: until then it waits in fLeft and reap()
- * lets it go. adreno8_bo_unmap() used to wait for the whole GPU to go idle here, with this lock held,
- * which stopped every other program's submissions for up to a frame of GPU work. A failed unmap
- * retains its existing record.
+ * space once every relevant submission of that moment has retired: until then it waits in fLeft and
+ * reap() lets it go. adreno8_bo_unmap() used to wait for the whole GPU to go idle here, with this
+ * lock held, which stopped every other program's submissions for up to a frame of GPU work. A failed
+ * unmap retains its existing record.
  */
 void
 AnnibaleGPUUserClient::freeBuffer(struct gpu_buffer * b, struct gpu_garbage * garbage)
 {
-	uint32_t last = annibale_gpu_ready() ? annibale_gpu_last() : 0;
-	bool busy = gGPUReported || !annibale_gpu_ready() || (last != 0 && !annibale_gpu_done(last));
+	uint32_t pending[GPU_CLIENT_QUEUES + 3];
+	uint32_t busyCount = (!gGPUReported && annibale_gpu_ready()) ? busyFences(b, pending) : 0;
+	bool busy = gGPUReported || !annibale_gpu_ready() || busyCount != 0;
 
+	/* If more slots are busy than fLeft can store per buffer, wait out the excess slots first. */
+	while (busy && busyCount > GPU_LEFT_FENCES && !gGPUReported && annibale_gpu_ready()) {
+		(void)gpuWait(pending[busyCount - 1], GPU_PATIENCE_MS);
+		busyCount = (!gGPUReported && annibale_gpu_ready()) ? busyFences(b, pending) : 0;
+		busy = gGPUReported || !annibale_gpu_ready() || busyCount != 0;
+	}
 	if (busy && fLeftCount == GPU_LEFT && !gGPUReported && annibale_gpu_ready()) {
 		reap(garbage, GPU_REAP_CLOSE_BUDGET);
 	}
 	/*
-	 * Nowhere to keep it: wait until `last` retires. One of the camera's still-image passes runs
-	 * for seconds, so a wait that runs out here is tried again; gpuWait() reports a core whose
-	 * retired timestamp stood still for GPU_STALL_MS and closes submissions, which ends this loop.
-	 * The wait lets go of the lock, so a reap() meanwhile may make room.
+	 * Nowhere to keep it: wait until pending submissions retire. One of the camera's still-image
+	 * passes runs for seconds, so a wait that runs out here is tried again; gpuWait() reports a core
+	 * whose retired timestamp and CP progress stood still for GPU_STALL_MS and triggers recovery or
+	 * closes submissions, which ends this loop. The wait lets go of the lock, so a reap() meanwhile
+	 * may make room.
 	 */
 	if (busy && fLeftCount == GPU_LEFT && !gGPUReported && annibale_gpu_ready()) {
 		uint64_t began = mach_absolute_time(), ns;
+		uint32_t waitedFence = busyCount != 0 ? pending[0] : 0;
 
 		do {
-			busy = !gpuWait(last, GPU_PATIENCE_MS);
+			for (uint32_t k = 0; k < busyCount && !gGPUReported && annibale_gpu_ready(); k++) {
+				waitedFence = pending[k];
+				(void)gpuWait(pending[k], GPU_PATIENCE_MS);
+			}
+			busyCount = (!gGPUReported && annibale_gpu_ready()) ? busyFences(b, pending) : 0;
+			busy = gGPUReported || !annibale_gpu_ready() || busyCount != 0;
 		} while (busy && fLeftCount == GPU_LEFT && !gGPUReported && annibale_gpu_ready());
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
 		IOLog("AnnibaleGPU: %u buffers given back wait for the GPU; one more waited %llu ms for submission %u: %s\n",
-		    GPU_LEFT, ns / NSEC_PER_MSEC, last, busy ? "not done" : "done");
+		    GPU_LEFT, ns / NSEC_PER_MSEC, waitedFence, busy ? "not done" : "done");
 	}
-	if (busy && fLeftCount < GPU_LEFT) {
+	if (busy && fLeftCount < GPU_LEFT && busyCount <= GPU_LEFT_FENCES) {
 		struct gpu_left * left = &fLeft[fLeftCount++];
 
 		left->memory = b->memory;
 		left->surface = b->surface;
 		left->address = b->address;
 		left->size = b->size;
-		left->fence = last;
+		for (uint32_t k = 0; k < GPU_LEFT_FENCES; k++) {
+			left->fences[k] = k < busyCount ? pending[k] : 0;
+		}
+		if (busyCount == 0) {
+			left->fences[0] = b->fence;
+		}
 		left->flags = b->flags;
 		left->pooled = b->pooled;
 	} else {
@@ -140,12 +220,22 @@ AnnibaleGPUUserClient::reap(struct gpu_garbage * garbage, uint32_t budget)
 
 	for (uint32_t i = 0; i < fLeftCount;) {
 		struct gpu_left * left = &fLeft[i];
+		bool done = !gGPUReported && annibale_gpu_ready();
 
 		if (budget != 0 && (reaped >= budget || (garbage != NULL &&
 		    (garbage->memory_count >= budget || garbage->surface_count >= budget)))) {
 			break;
 		}
-		if (gGPUReported || !annibale_gpu_ready() || !annibale_gpu_done(left->fence)) {
+		for (uint32_t k = 0; done && k < GPU_LEFT_FENCES; k++) {
+			if (left->fences[k] != 0) {
+				if (annibale_gpu_done(left->fences[k])) {
+					left->fences[k] = 0;
+				} else {
+					done = false;
+				}
+			}
+		}
+		if (!done) {
 			i++;
 			continue;
 		}
@@ -226,6 +316,16 @@ AnnibaleGPUUserClient::clientClose(void)
 				}
 				fQueues[i] = {};
 			}
+		}
+		bool samePidLeft = false;
+		for (uint32_t i = 0; i < GPU_CLIENTS; i++) {
+			if (gGPUClients[i] != NULL && gGPUClients[i]->fPid == fPid) {
+				samePidLeft = true;
+				break;
+			}
+		}
+		if (!samePidLeft && annibale_platform_is_annibale()) {
+			adreno8_context_forget_pid(fPid);
 		}
 		IOLockUnlock(gGPULock);
 		gpuGarbageFlush(&garbage);
@@ -370,12 +470,6 @@ AnnibaleGPUUserClient::gemInfo(struct msm_gem_info * request)
 	return ret;
 }
 
-#define GPU_CLIENTS             64      /* clients a reclaim reaches; one past them is served all the same */
-#define GPU_RECLAIM_WAIT_MS     50      /* how long a reservation waits for the GPU to finish with buffers given back */
-
-/* Every started client, so that a reclaim reaches what the others hold. With the lock held. */
-static AnnibaleGPUUserClient * gGPUClients[GPU_CLIENTS];
-
 /* With the lock held: into the list of clients, or out of it. */
 void
 AnnibaleGPUUserClient::enlist(bool in)
@@ -438,7 +532,14 @@ AnnibaleGPUUserClient::reclaimSpace(uint64_t size, uint32_t * refusal, struct gp
 				}
 				kept += bytes;
 			}
-			pending = pending != 0 || c->fLeftCount == 0 ? pending : c->fLeft[0].fence;
+			if (pending == 0 && c->fLeftCount != 0) {
+				for (uint32_t k = 0; k < GPU_LEFT_FENCES; k++) {
+					if (c->fLeft[0].fences[k] != 0) {
+						pending = c->fLeft[0].fences[k];
+						break;
+					}
+				}
+			}
 			clients++;
 		}
 		if (!listed || gGPUReported) {

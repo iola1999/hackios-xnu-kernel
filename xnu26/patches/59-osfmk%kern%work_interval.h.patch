@@ -1,10 +1,30 @@
 diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
-index 21adaca0b4be..57f0f1de7e4c 100644
+index 21adaca0b4be..b2c3d4e5f6a7 100644
 --- a/osfmk/kern/work_interval.h
 +++ b/osfmk/kern/work_interval.h
-@@ -132,6 +132,10 @@ extern kern_return_t
+@@ -51,6 +51,16 @@ struct kern_work_interval_args {
+ 	uint16_t urgency;
+ };
+ 
++struct kern_work_interval_instance_args {
++	uint64_t work_interval_id;
++	uint64_t instance_id;   /* out param for START, in param for UPDATE and FINISH */
++	uint64_t start;
++	uint64_t finish;
++	uint64_t deadline;
++	uint64_t complexity;
++	uint32_t create_flags;
++};
++
+ struct kern_work_interval_create_args {
+ 	uint64_t        wica_id;          /* out param */
+ 	mach_port_name_t wica_port;        /* out param */
+@@ -132,6 +142,13 @@ extern kern_return_t
  kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_args);
  extern kern_return_t
++kern_work_interval_instance_ctl(thread_t thread, uint32_t operation,
++    struct kern_work_interval_instance_args *kwii_args, uint32_t *out_type);
++extern kern_return_t
  kern_work_interval_set_name(mach_port_name_t port_name, char *name, size_t len);
 +extern uint32_t
 +kern_work_interval_type_of_thread(thread_t thread);
