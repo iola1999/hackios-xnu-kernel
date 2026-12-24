@@ -38,6 +38,7 @@
 #include <sys/proc.h>
 #include <sys/annibale_rpmh.h>
 #include <sys/annibale_audio.h>
+#include <sys/annibale_ir.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 #include <sys/uio.h>
@@ -410,6 +411,7 @@ annibale_audio_init(void)
 	annibale_buttons_init();
 	annibale_battery_init();
 	annibale_torch_init();
+	annibale_ir_init();
 	extern void annibale_adsp_init(void);
 	extern void annibale_audio_reach_init(void);
 	extern void annibale_mic_init(void);

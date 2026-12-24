@@ -61,6 +61,7 @@ extern void annibale_wifi_stop(void);
 extern void annibale_wifi_quiesce(void);
 extern void annibale_haptic_quiesce(void);
 extern void annibale_torch_quiesce(void);
+extern void annibale_ir_quiesce(void);
 extern bool annibale_iris_return_quiesce(void);
 extern bool annibale_camera_return_quiesce(void);
 extern void annibale_modem_stop(void);
@@ -899,6 +900,7 @@ loader_return(void)
 	loader_log_puts(" haptic");
 	annibale_haptic_quiesce();      /* or the PMIC's haptics block of the other phone, if it was configured */
 	annibale_torch_quiesce();       /* or the other phone's, lit on its PMIC's flash module */
+	annibale_ir_quiesce();          /* the infrared LED, if a frame was on its way */
 	loader_log_puts(" display");
 	bool display_quiesced = cpus_stopped;
 	if (cpus_stopped) {

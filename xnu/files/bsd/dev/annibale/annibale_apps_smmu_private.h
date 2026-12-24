@@ -11,6 +11,9 @@
 void annibale_apps_smmu_lock(void);
 void annibale_apps_smmu_unlock(void);
 
+/* A device's stream sent past stage 1, in the bank the audio DSP's streams share (annibale_audio_smmu.inc). */
+bool annibale_apps_smmu_bypass(uint16_t stream);
+
 /* Read under the route mutex. This bank remains assigned on camera close. */
 bool annibale_camera_smmu_bank_retained(uint32_t bank);
 

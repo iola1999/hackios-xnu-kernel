@@ -143,7 +143,7 @@ chip_sleep_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 {
 	static const char *const names[ANNIBALE_BUSY_KINDS] = {
 		"display", "gpu", "camera", "video", "pcie", "speaker", "microphone", "ipa", "bluetooth", "soccp",
-		"modem", "storage", "cable", "votes",
+		"modem", "infrared", "storage", "cable", "votes",
 	};
 	char text[512];
 	size_t n;

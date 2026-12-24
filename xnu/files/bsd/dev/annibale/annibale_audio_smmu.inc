@@ -57,6 +57,7 @@ smmu_configure_bypass_route(uint16_t stream)
 				slot = i;
 				break;
 			}
+			say("stream %#x already has a route: slot %u, SMR %#x, S2CR %#x\n", stream, i, smr, s2cr);
 			return true;
 		}
 	}
@@ -90,4 +91,11 @@ smmu_configure_bypass(uint16_t stream)
 	bool configured = smmu_configure_bypass_route(stream);
 	annibale_apps_smmu_unlock();
 	return configured;
+}
+
+/* For another driver whose device is given physical addresses. */
+bool
+annibale_apps_smmu_bypass(uint16_t stream)
+{
+	return smmu_configure_bypass(stream);
 }

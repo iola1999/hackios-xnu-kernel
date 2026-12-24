@@ -93,7 +93,7 @@ int main(void)
     votes_ready = false; assert(!may() && soon && !pin_armed); votes_ready = true;
     annibale_busy(ANNIBALE_BUSY_SPEAKER, true); assert(!may());
     chip_sleep_sysctl(NULL, NULL, 0, &req);
-    assert(!strcmp(req.text, "slept 13; kept awake display 2 gpu 3 camera 1 video 1 pcie 2 speaker* 2 microphone 1 ipa 1 bluetooth 1 soccp 4 modem 1 storage 1 cable 1 votes 1; woken by 27:3"));
+    assert(!strcmp(req.text, "slept 14; kept awake display 2 gpu 3 camera 1 video 1 pcie 2 speaker* 2 microphone 1 ipa 1 bluetooth 1 soccp 4 modem 1 infrared 1 storage 1 cable 1 votes 1; woken by 27:3"));
 
     /* the loops: their own time with the panel on; with it off the common beat, and the panel ends the wait */
     annibale_panel_power(true); assert(annibale_rest_deadline(20, 1000) == now + 20 * NSEC_PER_MSEC);
