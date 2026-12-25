@@ -1003,7 +1003,7 @@ struct gem_close { uint32_t handle, pad; };
 @interface AnnibaleMetalCommandBuffer (Completion)
 - (void)annibaleCompleteLater:(unsigned)commit fence:(struct rwa_fence *)fence;
 - (void)annibaleCompleteWithFence:(struct rwa_fence *)fence commit:(unsigned)commit queued:(uint64_t)queued_us;
-- (BOOL)annibaleAwaitCompletion;
+- (void)annibaleAwaitPhase:(unsigned)phase;
 @end
 
 @interface AnnibaleMetalComputeEncoder : _MTLCommandEncoder

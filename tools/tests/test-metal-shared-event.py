@@ -92,8 +92,6 @@ int main(void) {
     @autoreleasepool {
         unlocked = dispatch_semaphore_create(0);
         resume_commit = dispatch_semaphore_create(0);
-        taking = dispatch_semaphore_create(0);
-        resume_take = dispatch_semaphore_create(0);
 
         AnnibaleMetalDevice *dev = [[AnnibaleMetalDevice alloc] init];
         AnnibaleMetalCommandQueue *q = [[AnnibaleMetalCommandQueue alloc] initWithDevice:dev];

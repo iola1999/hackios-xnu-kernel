@@ -26,7 +26,7 @@ struct rw_completion {
 
 static pthread_mutex_t rw_completion_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t rw_completion_more = PTHREAD_COND_INITIALIZER;   /* a buffer was queued */
-static pthread_cond_t rw_completion_done = PTHREAD_COND_INITIALIZER;   /* a buffer completed */
+static pthread_cond_t rw_completion_done = PTHREAD_COND_INITIALIZER;   /* a buffer was scheduled or completed */
 static struct rw_completion *rw_completion_head, **rw_completion_tail = &rw_completion_head;
 static pthread_t rw_completion_tid;
 
@@ -178,6 +178,7 @@ static void *rw_completion_main(void *unused);
 	scheduled = _scheduled;
 	_scheduled = nil;
 	__atomic_store_n(&_phase, RW_CB_PHASE_SCHEDULED, __ATOMIC_RELEASE);
+	pthread_cond_broadcast(&rw_completion_done);
 	pthread_mutex_unlock(&rw_completion_lock);
 	[self annibaleDeliverLater:scheduled];
 	[scheduled release];
@@ -362,20 +363,17 @@ static void *rw_completion_main(void *unused);
 	}
 }
 
-/* -waitUntilCompleted for a committed buffer: YES once it has completed or failed. NO for one
- * never committed, which the caller waits for the old way. */
-- (BOOL)annibaleAwaitCompletion
+/* Blocks until the buffer reaches `phase`, which -commit and the completion thread publish. */
+- (void)annibaleAwaitPhase:(unsigned)phase
 {
-	pthread_mutex_lock(&rw_completion_lock);
 	if (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) < RW_CB_PHASE_COMMITTED) {
-		pthread_mutex_unlock(&rw_completion_lock);
-		return NO;
+		RW_ONCE("a thread waits for a command buffer that is not committed yet\n");
 	}
-	while (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) < RW_CB_PHASE_FINISHED) {
+	pthread_mutex_lock(&rw_completion_lock);
+	while (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) < phase) {
 		pthread_cond_wait(&rw_completion_done, &rw_completion_lock);
 	}
 	pthread_mutex_unlock(&rw_completion_lock);
-	return YES;
 }
 
 @end

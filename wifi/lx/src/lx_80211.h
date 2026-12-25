@@ -15,6 +15,7 @@
 
 #include <lx_os.h>
 #include "lx.h"
+#include "lx_awdl_pace.h"
 #include "lx_wpa.h"
 
 #define HEARD_MOST	128
@@ -23,6 +24,9 @@
 int lx_ath12k_noise_dbm(struct ieee80211_hw *hw, unsigned int frequency);
 
 unsigned lx_ath12k_tx_rate_mbps(struct ieee80211_hw *hw, unsigned int frequency, const uint8_t *address);
+
+/* the country (two letters) the firmware is to keep to: its domain comes back by itself; 0, or an errno below 0 */
+int lx_ath12k_set_country(struct ieee80211_hw *hw, const uint8_t *alpha2);
 
 /* A network, as its beacons describe it. */
 struct lx_heard {
@@ -63,11 +67,13 @@ struct lx_radio {
 	int applying;				/* a regulatory domain is being applied to the channels right now */
 	struct workqueue_struct *work;		/* for what the driver has "the stack" run for it */
 	struct linuxkpi_ieee80211_regdomain *regd;
+	uint8_t country_asked[2];		/* station thread: the last country the beacons made us ask for */
 	struct ieee80211_vif *vif;		/* the one interface, while it is up */
 	void *vif_memory;
 	struct lx_awdl *awdl;			/* only during a P2P dwell, protected by lx_os_lock */
 	bool awdl_offchannel;			/* includes retuning before and after the RX window */
 	struct nw_awdl_proto *awdl_proto;	/* station thread, until disassociation */
+	struct lx_awdl_pace awdl_pace;		/* station thread */
 	bool started;
 
 	/* a scan */
@@ -140,6 +146,7 @@ void lx_handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned
 int lx_station_up(struct lx_radio *radio);
 void lx_station_down(struct lx_radio *radio);
 int lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool quiet, const struct annibale_sta_scan *what);
+void lx_country_follow(struct lx_radio *radio);		/* lx_country.c: after a scan, the country the beacons name */
 
 int lx_radio_state_mode(void);
 int lx_awdl_listen(unsigned frequency);

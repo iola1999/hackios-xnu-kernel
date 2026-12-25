@@ -1,6 +1,6 @@
 static AnnibaleMetalDevice *owner;
 static AnnibaleMetalCommandQueue *queue;
-static unsigned callback_count, scheduled_count, commit_returned, waiter_returned;
+static unsigned callback_count, scheduled_count, commit_returned, scheduled_wait, completed_wait;
 static pthread_t commit_thread;
 static dispatch_semaphore_t completed_callback;
 
@@ -29,17 +29,13 @@ static AnnibaleMetalCommandBuffer *make_buffer(BOOL fails) {
     }
     return buffer;
 }
-struct request { AnnibaleMetalCommandBuffer *buffer; BOOL pause_unlock, pause_take, oom, wait_only; };
+struct request { AnnibaleMetalCommandBuffer *buffer; BOOL pause_unlock, oom; };
 static void *perform(void *raw) {
     struct request *request = raw;
     @autoreleasepool {
-        pause_unlock = request->pause_unlock; pause_take = request->pause_take; fail_calloc = request->oom;
-        if (request->wait_only) {
-            [request->buffer waitUntilCompleted]; __atomic_add_fetch(&waiter_returned, 1, __ATOMIC_RELEASE);
-        } else {
-            commit_thread = pthread_self(); [request->buffer commit];
-            __atomic_add_fetch(&commit_returned, 1, __ATOMIC_RELEASE);
-        }
+        pause_unlock = request->pause_unlock; fail_calloc = request->oom;
+        commit_thread = pthread_self(); [request->buffer commit];
+        __atomic_add_fetch(&commit_returned, 1, __ATOMIC_RELEASE);
     }
     return NULL;
 }
@@ -120,11 +116,10 @@ static void interleave(BOOL clear_pending) {
     [b commit];
     if (!clear_pending) require(fences[1].refs == 1, "B replacement preserves A independent fence");
     if (clear_pending) {
+        char why[128] = { 0 };
         resolve_fence(2, NO);
-        AnnibaleMetalCommandBuffer *other = [[AnnibaleMetalCommandBuffer alloc] initWithAnnibaleQueue:queue];
-        [other waitUntilCompleted];
+        pthread_mutex_lock(&rw_commit_lock); mesa.finish(&backend, why, sizeof(why)); pthread_mutex_unlock(&rw_commit_lock);
         require(backend.pending == NULL, "B timeout clears AIR pending");
-        [other release];
     } else resolve_fence(2, YES);
     dispatch_semaphore_signal(resume_commit); pthread_join(thread, NULL);
     require(wait_count(&fences[1].waits, 1), "A still waits on its own earlier fence");
@@ -133,19 +128,34 @@ static void interleave(BOOL clear_pending) {
     require([a status] == RW_CB_COMPLETED, "A completes on its own hardware outcome");
     [a release]; [b release]; pending_release();
 }
-static void uncommitted_serialization(void) {
-    AnnibaleMetalCommandBuffer *a = make_buffer(NO);
-    AnnibaleMetalCommandBuffer *other = [[AnnibaleMetalCommandBuffer alloc] initWithAnnibaleQueue:queue];
-    struct request first = {.buffer = a, .pause_take = YES}, second = {.buffer = other, .wait_only = YES};
-    pthread_t at = launch(&first); await(taking, "A retains fence while holding commit lock");
-    pthread_t bt = launch(&second); pause_ms(50);
-    require(finish_entries == 0, "uncommitted finish cannot interleave flush and fence retain");
-    dispatch_semaphore_signal(resume_take);
-    require(wait_count(&finish_entries, 1), "uncommitted fallback runs after submission snapshot");
-    resolve_fence(1, NO); pthread_join(at, NULL); pthread_join(bt, NULL);
-    [a waitUntilCompleted]; require([a status] == RW_CB_ERROR, "retained fence reports real timeout");
-    require(waiter_returned == 1, "fallback waiter returns after bounded outcome");
-    [a release]; [other release]; pending_release();
+static void *await_scheduled(void *raw) {
+    [(AnnibaleMetalCommandBuffer *)raw waitUntilScheduled]; __atomic_add_fetch(&scheduled_wait, 1, __ATOMIC_RELEASE); return NULL;
+}
+static void *await_completed(void *raw) {
+    [(AnnibaleMetalCommandBuffer *)raw waitUntilCompleted]; __atomic_add_fetch(&completed_wait, 1, __ATOMIC_RELEASE); return NULL;
+}
+/* Another thread waits while this one is still encoding: native Metal holds it until the commit. */
+static void uncommitted(void) {
+    AnnibaleMetalCommandBuffer *buffer = make_buffer(NO); callbacks(buffer);
+    pthread_t waits[2];
+    require(pthread_create(&waits[0], NULL, await_scheduled, buffer) == 0, "create scheduled waiter");
+    require(pthread_create(&waits[1], NULL, await_completed, buffer) == 0, "create completed waiter");
+    pause_ms(50);
+    require(scheduled_wait == 0 && completed_wait == 0, "waits hold until the buffer is committed");
+    require([buffer status] == RW_CB_NOT_ENQUEUED && submitted == 0, "waiting neither submits nor completes a buffer");
+    AnnibaleMetalWork *work = [AnnibaleMetalWork new]; work->copyKind = RW_COPY_FILL;
+    [buffer recordWork:work]; [work release];
+    commit_thread = pthread_self(); [buffer commit];
+    require(submitted == 1 && rw_work_stats[RW_WORK_DRAW].count == 1 && rw_work_stats[RW_WORK_COPY].count == 1,
+            "work recorded before and during the wait is submitted");
+    require(wait_count(&scheduled_wait, 1), "scheduled wait returns while the GPU still works");
+    require(wait_count(&wait_entries, 1) && completed_wait == 0, "completed wait holds for the GPU");
+    resolve_fence(1, YES);
+    for (unsigned i = 0; i < 2; i++) pthread_join(waits[i], NULL);
+    drain(buffer);
+    require([buffer status] == RW_CB_COMPLETED && callback_count == 1 && scheduled_count == 1, "awaited buffer completes once");
+    [buffer waitUntilScheduled]; [buffer waitUntilCompleted];
+    [buffer release]; pending_release();
 }
 static void resources(void) {
     CFMutableDataRef surface = CFDataCreateMutable(NULL, 128);
@@ -204,7 +214,6 @@ int main(int argc, char **argv) { @autoreleasepool {
     require(argc == 2, "one bounded scenario per process");
     owner = [AnnibaleMetalDevice new]; queue = [[AnnibaleMetalCommandQueue alloc] initWithDevice:owner];
     unlocked = dispatch_semaphore_create(0); resume_commit = dispatch_semaphore_create(0);
-    taking = dispatch_semaphore_create(0); resume_take = dispatch_semaphore_create(0);
     completed_callback = dispatch_semaphore_create(0);
     if (!strcmp(argv[1], "normal")) asynchronous(NO, NO, NO);
     else if (!strcmp(argv[1], "error")) asynchronous(YES, NO, NO);
@@ -217,7 +226,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     else if (!strcmp(argv[1], "worker-failure")) unavailable(YES);
     else if (!strcmp(argv[1], "interleave")) interleave(NO);
     else if (!strcmp(argv[1], "clear-timeout")) interleave(YES);
-    else if (!strcmp(argv[1], "fallback-lock")) uncommitted_serialization();
+    else if (!strcmp(argv[1], "uncommitted")) uncommitted();
     else if (!strcmp(argv[1], "resources")) resources();
     else if (!strcmp(argv[1], "rotation-failure")) rotation_failure();
     else if (!strcmp(argv[1], "phase")) phase_reads();

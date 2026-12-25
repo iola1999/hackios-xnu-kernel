@@ -1,5 +1,5 @@
 diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
-index 9edf8c5c0c01..6a876dd412c7 100644
+index 9edf8c5c0c01..9a1ccd5bc3f7 100644
 --- a/osfmk/kern/zalloc.c
 +++ b/osfmk/kern/zalloc.c
 @@ -170,6 +170,14 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
@@ -17,3 +17,19 @@ index 9edf8c5c0c01..6a876dd412c7 100644
  #else
  #define ZONE_MAP_MAX            (8ULL << 30)
  #define ZONE_MAP_VA_SIZE        (24ULL << 30)
+@@ -10312,6 +10320,7 @@ zone_early_mem_init(vm_size_t size)
+  */
+ static bool any_zone_test_running = FALSE;
+ 
++#if IOTRACKING
+ static uintptr_t *
+ zone_copy_allocations(zone_t z, uintptr_t *elems, zone_pva_t page_index)
+ {
+@@ -10431,6 +10440,7 @@ zone_leaks(const char * zoneName, uint32_t nameLen, leak_site_proc proc)
+ 	kfree_type(vm_offset_t, maxElems, array);
+ 	return KERN_SUCCESS;
+ }
++#endif /* IOTRACKING */
+ 
+ static int
+ zone_ro_basic_test_run(__unused int64_t in, int64_t *out)

@@ -62,7 +62,7 @@ struct pipe_screen {
 struct rwa_device { struct pipe_context *pipe; struct pipe_screen *screen; struct pipe_fence_handle *pending; uint64_t submit_seq; };
 static inline void rwa_deferred_drain_locked(struct rwa_device *device) { (void)device; }
 static struct pipe_fence_handle fences[32];
-static unsigned submitted, recorded, wait_entries, finish_entries, raw_destroyed, cb_destroyed;
+static unsigned submitted, recorded, wait_entries, raw_destroyed, cb_destroyed;
 static unsigned texture_alive, device_alive, writebacks;
 static int64_t rw_buffers_alive, rw_textures_alive;
 static void rw_watch_wake(void) { }
@@ -113,8 +113,8 @@ static struct rwa_device backend = {.pipe = &pipe_backend, .screen = &screen_bac
 #include "air-extracts.inc"
 
 static pthread_mutex_t rw_commit_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
-static dispatch_semaphore_t unlocked, resume_commit, taking, resume_take;
-static _Thread_local BOOL pause_unlock, pause_take, fail_calloc;
+static dispatch_semaphore_t unlocked, resume_commit;
+static _Thread_local BOOL pause_unlock, fail_calloc;
 static BOOL fail_worker;
 static void fixture_unlock(pthread_mutex_t *lock) {
     pthread_mutex_unlock(lock);
@@ -129,15 +129,6 @@ static void *fixture_calloc(size_t count, size_t size) {
 static int fixture_create(pthread_t *thread, const pthread_attr_t *attr, void *(*entry)(void *), void *arg) {
     if (fail_worker) return EAGAIN;
     return pthread_create(thread, attr, entry, arg);
-}
-static struct rwa_fence *take(struct rwa_device *device) {
-    if (pause_take) {
-        pause_take = NO; dispatch_semaphore_signal(taking); await(resume_take, "resume fence capture");
-    }
-    return rwa_fence_take(device);
-}
-static int legacy_finish(struct rwa_device *device, char *why, size_t size) {
-    __atomic_add_fetch(&finish_entries, 1, __ATOMIC_RELEASE); return rwa_finish(device, why, size);
 }
 static void writeback(struct rwa_device *device) { (void)device; __atomic_add_fetch(&writebacks, 1, __ATOMIC_RELAXED); }
 struct rwa_texture { unsigned unused; };
@@ -181,8 +172,8 @@ static struct {
     __typeof__(&rwa_dispatch_threadgroup) dispatch_threadgroup;
     __typeof__(&rwa_dispatch_buffers) dispatch_buffers;
     __typeof__(&rwa_dispatch) dispatch;
-} mesa = {.flush = rwa_flush, .texture_rotate = rotate, .fence_take = take, .fence_wait = rwa_fence_wait,
-          .fence_release = rwa_fence_release, .finish = legacy_finish,
+} mesa = {.flush = rwa_flush, .texture_rotate = rotate, .fence_take = rwa_fence_take, .fence_wait = rwa_fence_wait,
+          .fence_release = rwa_fence_release, .finish = rwa_finish,
           .buffer_textures_writeback = writeback, .texture_rgb2p_pass = pass, .texture_destroy = destroy_texture};
 
 #define RW_YIELD_THREADS 16
@@ -307,8 +298,9 @@ static void rw_capture_outputs(AnnibaleMetalWork *work) { (void)work; }
 - (void)annibaleDeliverLater:(NSArray *)handlers;
 - (void)annibaleAddScheduled:(void (^)(id))handler;
 - (void)annibaleAddCompleted:(void (^)(id))handler;
-- (BOOL)annibaleAwaitCompletion;
+- (void)annibaleAwaitPhase:(unsigned)phase;
 - (void)waitUntilCompleted;
+- (void)waitUntilScheduled;
 - (NSUInteger)status;
 - (unsigned)fixturePhase;
 - (NSError *)error;

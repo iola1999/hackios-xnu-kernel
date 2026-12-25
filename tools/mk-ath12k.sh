@@ -149,7 +149,8 @@ rm -f obj/*.err
 compile() {		# compile SOURCE OBJECT [FLAGS]: only when the object is older than anything it was made of
 	local src=$1 obj=$2
 	shift 2
-	if [ -f "$obj" ] && [ -f "$obj.d" ] && [ -z "$(find $(sed -e 's/^[^:]*://' -e 's/\\$//' "$obj.d") "$ROOT/tools/mk-ath12k.sh" -newer "$obj" 2>/dev/null | head -1)" ]; then
+	# (2>&1: a file that is gone counts as changed. Objects copied from another checkout name that one's files)
+	if [ -f "$obj" ] && [ -f "$obj.d" ] && [ -z "$(find $(sed -e 's/^[^:]*://' -e 's/\\$//' "$obj.d") "$ROOT/tools/mk-ath12k.sh" -newer "$obj" 2>&1 | head -1)" ]; then
 		return
 	fi
 	$CC $CFLAGS "$@" -MMD -MF "$obj.d" -c "$src" -o "$obj" 2> "$obj.err" || rm -f "$obj"

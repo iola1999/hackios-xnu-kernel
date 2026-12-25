@@ -7,7 +7,7 @@
  *   instance 2: ADSP sensors/audio/haptics (/readonly/..., /vendor/etc/sensors/...,
  *               /mnt/vendor/persist/..., /persist/..., /hlos_rfs/..., /readwrite/...)
  *
- * Implements RFC 1350 + RFC 2347/2348/2349/7440 + Qualcomm rsize/seek options.
+ * Implements RFC 1350 + RFC 2347/2348/2349/7440 + Qualcomm rsize/seek/unlink options.
  * Independent of modem locks/sleep/poll; callers pass their transport RX poll
  * callback into annibale_tftp_poll().
  */
@@ -40,6 +40,7 @@ struct tftp_file {
 	char     name[TFTP_NAME];
 	uint8_t *data;
 	uint32_t size, room;
+	uint32_t node;                  /* the last writer, for unlink */
 	bool     borrowed;
 };
 
@@ -251,9 +252,15 @@ tftp_try_adsp_readonly(const char *name, uint8_t **data_out, uint32_t *size_out,
 	return false;
 }
 
+/* Empties a slot; a transfer of its file ends here. */
 static void
-tftp_release_firmware_slot(struct tftp_file *slot)
+tftp_release_slot(struct tftp_file *slot)
 {
+	for (unsigned i = 0; i < TFTP_SESSIONS; i++) {
+		if (tftp_sessions[i].file == slot) {
+			tftp_sessions[i].active = false;
+		}
+	}
 	if (!slot->borrowed && slot->data != NULL && slot->room > 0) {
 		kfree_data(slot->data, slot->room);
 	}
@@ -296,12 +303,7 @@ tftp_firmware_file(const char *name)
 	slot = &tftp_firmware[tftp_firmware_next];
 	tftp_firmware_next = (tftp_firmware_next + 1u) % TFTP_FIRMWARE;
 	if (slot->data != NULL) {
-		for (unsigned i = 0; i < TFTP_SESSIONS; i++) {
-			if (tftp_sessions[i].file == slot) {
-				tftp_sessions[i].active = false;
-			}
-		}
-		tftp_release_firmware_slot(slot);
+		tftp_release_slot(slot);
 	}
 	slot->data = data;
 	slot->size = sz;
@@ -466,8 +468,8 @@ annibale_tftp_poll(void (*rx_poll)(void))
 
 /* "name\0value\0" pairs after the mode; what a request did not name stays 0. */
 struct tftp_options {
-	bool     any, has_tsize, has_rsize, has_seek;
-	uint32_t blksize, timeoutms, tsize, wsize, rsize, seek;
+	bool     any, has_tsize, has_rsize, has_seek, has_unlink;
+	uint32_t blksize, timeoutms, tsize, wsize, rsize, seek, unlink;
 };
 
 static void
@@ -502,6 +504,9 @@ tftp_parse_options(const uint8_t *at, const uint8_t *end, struct tftp_options *o
 		} else if (strcmp(name, "seek") == 0) {
 			o->seek = number;
 			o->has_seek = true;
+		} else if (strcmp(name, "unlink") == 0) {
+			o->unlink = number;
+			o->has_unlink = true;
 		}
 	}
 }
@@ -533,8 +538,71 @@ tftp_send_oack(const struct tftp_session *s, const struct tftp_options *o, uint3
 	if (o->has_seek) {
 		TFTP_OPTION("seek", o->seek);
 	}
+	if (o->has_unlink) {
+		TFTP_OPTION("unlink", o->unlink);
+	}
 #undef TFTP_OPTION
 	(void)annibale_qrtr.send(svc_tftp_port, s->node, s->port, pkt, n);
+}
+
+/*
+ * A write request with the option "unlink" deletes the file; the OACK is the whole answer, no data follows (UniXNU's
+ * QcomTftp.c and ZornMpssTftp.h read it so; not seen from this MPSS yet). Only a file in memory under /readwrite/ goes, and
+ * only for the processor that wrote it: MPSS and the ADSP share these names. The persist paths are refused, because their
+ * files in memory hide read-only ones.
+ */
+static bool
+tftp_may_unlink(const char *name)
+{
+	const char *at;
+
+	if (strncmp(name, "/readwrite/", 11) != 0 || name[11] == '\0') {
+		return false;
+	}
+	at = name + 11;
+	for (;;) {
+		size_t n = 0;
+
+		while (at[n] != '\0' && at[n] != '/') {
+			n++;
+		}
+		if (n == 2u && at[0] == '.' && at[1] == '.') {
+			return false;
+		}
+		if (at[n] == '\0') {
+			return true;
+		}
+		at += n + 1u;
+	}
+}
+
+static void
+tftp_unlink(uint32_t opcode, uint32_t node, uint32_t port, const char *name, struct tftp_options *o)
+{
+	struct tftp_session reply = {
+		.node = node, .port = port, .blksize = MIN(o->blksize, TFTP_BLOCK_MAX), .wsize = o->wsize,
+	};
+	struct tftp_file *file = tftp_may_unlink(name) ? tftp_file_named(name, false) : NULL;
+	uint16_t error = 0;
+
+	if (opcode != TFTP_WRQ) {
+		error = 8;
+	} else if (!tftp_may_unlink(name) || (file != NULL && file->node != node)) {
+		error = 2;
+	} else if (file == NULL) {
+		error = 1;
+	}
+	if (tftp_logged++ < 400u) {
+		printf("annibale-tftp: unlink %s from %u:%u -> %s\n", name, node, port,
+		    error == 0 ? "deleted" : error == 1 ? "not there" : "refused");
+	}
+	if (error != 0) {
+		tftp_send_error(node, port, error, error == 1 ? "file not found" : error == 2 ? "access violation" : "unlink on a read");
+		return;
+	}
+	tftp_release_slot(file);
+	o->has_tsize = o->has_rsize = o->has_seek = false;
+	tftp_send_oack(&reply, o, 0);
 }
 
 static void
@@ -554,6 +622,14 @@ tftp_request(uint32_t opcode, uint32_t node, uint32_t port, const uint8_t *buf, 
 	}
 	mode = name + name_len + 1u;
 	tftp_parse_options((const uint8_t *)mode + strnlen(mode, (size_t)(end - (const uint8_t *)mode)) + 1u, end, &o);
+	if (o.has_unlink) {
+		s = tftp_session_of(node, port, false);
+		if (s != NULL) {
+			s->active = false;
+		}
+		tftp_unlink(opcode, node, port, name, &o);
+		return;
+	}
 	writable = tftp_is_writable_path(name);
 	readonly = opcode == TFTP_RRQ && tftp_is_readonly_path(name);
 	if (writable) {
@@ -584,6 +660,7 @@ tftp_request(uint32_t opcode, uint32_t node, uint32_t port, const uint8_t *buf, 
 	s->wsize = o.wsize == 0 ? 1u : o.wsize;
 	if (s->writing) {
 		file->size = 0;
+		file->node = node;
 		if (o.any) {
 			tftp_send_oack(s, &o, o.tsize);
 		} else {

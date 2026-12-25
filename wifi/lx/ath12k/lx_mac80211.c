@@ -95,6 +95,28 @@ linuxkpi_wiphy_work_flush(struct wiphy *wiphy, struct wiphy_work *work)
 	}
 }
 
+/* reg.c: ath12k_reg_notifier(), for a country a user asks for */
+int
+lx_ath12k_set_country(struct ieee80211_hw *hw, const uint8_t *alpha2)
+{
+	struct ath12k_hw *ah = ath12k_hw_to_ah(hw);
+	struct wmi_set_current_country_arg country = {};
+	struct ath12k *ar;
+	int i, ret = 0;
+
+	memcpy(country.alpha2, alpha2, sizeof(country.alpha2));
+	ah->regd_updated = false;
+	for_each_ar(ah, ar, i) {
+		reinit_completion(&ar->regd_update_completed);
+		memcpy(ar->alpha2, alpha2, sizeof(ar->alpha2));
+		if ((ret = ath12k_wmi_send_set_current_country_cmd(ar, &country)) != 0) {
+			complete_all(&ar->regd_update_completed);
+			break;
+		}
+	}
+	return (ret);
+}
+
 /* the station of lx_80211.c never stops a queue */
 bool
 ieee80211_queue_stopped(struct ieee80211_hw *hw, int queue)

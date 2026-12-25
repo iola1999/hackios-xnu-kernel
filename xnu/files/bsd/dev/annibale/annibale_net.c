@@ -369,6 +369,13 @@ awdl_start(__unused ifnet_t ifp)
 	annibale_sta_awdl_wake();
 }
 
+/* The length without the queue's lock: it is asked for again before the next dwell. */
+bool
+lx_os_awdl_pending(void)
+{
+	return awdl_ifp && !IFCQ_IS_EMPTY(awdl_ifp->if_snd);
+}
+
 unsigned
 lx_os_awdl_dequeue(unsigned char *frame, unsigned capacity)
 {

@@ -95,7 +95,7 @@ void annibale_tl(const char * format, ...) __printflike(1, 2);
 #define DSI_INTF_FRAME_COUNT    0xac
 
 #define DCS_PANEL_MIN           5u              /* qcom,mdss-dsi-bl-min-level */
-#define DCS_PANEL_MAX           0x1a5eu         /* mi,mdss-fac-brightness-max-level: above it taken as high brightness */
+#define DCS_PANEL_MAX           0x1a5eu         /* mi,max-brightness-normal */
 #define DCS_TEST_LEVEL          0x35au          /* qcom,mdss-brightness-init-level */
 #define DCS_TEST_OTHER          0x200u
 #define DCS_PERIOD_US           8333u           /* one refresh at 120 Hz (qcom,mdss-dsi-panel-framerate) */
@@ -447,9 +447,7 @@ dcs_test(void)
 	dcs.state = gDcs >= 4 ? DCS_READY : DCS_OFF;
 	if (gDcs >= 4) {
 		uint32_t saved_v = DCS_PANEL_MAX;
-		if (!annibale_backlight_load(&saved_v, NULL) || saved_v < 5 || saved_v > DCS_PANEL_MAX) {
-			saved_v = DCS_PANEL_MAX;
-		}
+		(void) annibale_backlight_load(&saved_v, NULL);
 		dcs_write(saved_v, true);
 	}
 	IOLog("MiniIOMobileFramebuffer: dcs: %s\n", gDcs >= 4 ? "brightness goes to the panel" : "tests done, nothing more sent");

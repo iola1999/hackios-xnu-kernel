@@ -1109,6 +1109,7 @@ boundary_state(struct annibale_sta_state *state)
 	}
 }
 
+/* (on any thread too) */
 static unsigned
 boundary_channels(struct annibale_sta_channel *channels, unsigned most)
 {

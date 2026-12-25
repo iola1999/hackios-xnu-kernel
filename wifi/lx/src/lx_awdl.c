@@ -16,7 +16,7 @@ struct lx_awdl {
 		size_t length;
 		uint8_t frame[NW_AWDL_MAX_ETH_FRAME];
 	} data[8];
-	unsigned ppdus, mpdus, pending, drops, monitor_frames, off_channel, setup_ms, beacons, monitor_beacons;
+	unsigned ppdus, mpdus, pending, drops, left, monitor_frames, off_channel, setup_ms, beacons, monitor_beacons;
 };
 
 bool
@@ -99,19 +99,25 @@ ingest_actions(struct lx_awdl *window, struct nw_awdl_proto *proto, unsigned fir
 /* Only the station thread advances delivered. RX never overwrites a
  * published slot, so XNU can consume it without holding the RX lock. */
 static void
-deliver_data(struct lx_awdl *window, struct nw_awdl_proto *proto, unsigned end)
+deliver_data(struct lx_radio *radio, struct lx_awdl *window, unsigned end)
 {
+	struct nw_awdl_proto *proto = radio->awdl_proto;
 	while (window->delivered < end) {
 		unsigned i = window->delivered++;
-		nw_awdl_proto_note_rx_eth(proto, window->data[i].frame, window->data[i].length,
-		    lx_os_nanoseconds() / 1000000);
+		uint64_t now = lx_os_nanoseconds() / 1000000;
+		nw_awdl_proto_note_rx_eth(proto, window->data[i].frame, window->data[i].length, now);
+		/* The monitor also hears what other devices send one another. */
+		if (!memcmp(window->data[i].frame, proto->self_mac, ETH_ALEN)) {
+			lx_awdl_pace_open(&radio->awdl_pace, now);
+		}
 		lx_os_awdl_input(window->data[i].frame, window->data[i].length);
 	}
 }
 
 static void
-consume_actions(struct lx_awdl *window, struct nw_awdl_proto *proto, unsigned processed, unsigned expired)
+consume_actions(struct lx_radio *radio, struct lx_awdl *window, unsigned processed, unsigned expired)
 {
+	struct nw_awdl_proto *proto = radio->awdl_proto;
 	struct nw_awdl_rx_ring *rx = &window->rx;
 	expired += ingest_actions(window, proto, processed, rx->count);
 	expired += nw_awdl_proto_expire_peers(proto, lx_os_nanoseconds() / 1000000);
@@ -132,14 +138,14 @@ consume_actions(struct lx_awdl *window, struct nw_awdl_proto *proto, unsigned pr
 			lx_os_awdl_action(slot->frame, slot->len, slot->meta.freq_mhz, slot->meta.rssi_dbm, slot->meta.rx_ts_us);
 		}
 	}
-	deliver_data(window, proto, window->received);
+	deliver_data(radio, window, window->received);
 	if (window->data_seen) {
 		lx_tell("lx: AWDL decapsulated %u of %u data frames\n", window->received, window->data_seen);
 	}
-	lx_tell("lx: AWDL %u MHz: setup %u ms polls %u/%u buffers %u/%u beacons %u/%u ppdu %u mpdu %u pending %u drop %u monitor %u other-channel %u actions %u apple %u bad %u full %u PSF %u MIF %u peers %u sync %llu\n",
+	lx_tell("lx: AWDL %u MHz: setup %u ms polls %u/%u buffers %u/%u beacons %u/%u ppdu %u mpdu %u pending %u drop %u left %u monitor %u other-channel %u actions %u apple %u bad %u full %u PSF %u MIF %u peers %u sync %llu\n",
 	    window->frequency, window->setup_ms, window->polls[0], window->polls[1],
 	    window->reaped[0], window->reaped[1], window->beacons, window->monitor_beacons,
-	    window->ppdus, window->mpdus, window->pending, window->drops, window->monitor_frames, window->off_channel,
+	    window->ppdus, window->mpdus, window->pending, window->drops, window->left, window->monitor_frames, window->off_channel,
 	    rx->stats.rx_mgmt_action, rx->stats.rx_apple_vendor, rx->stats.rx_malformed,
 	    rx->stats.rx_dropped_full, rx->stats.rx_psf, rx->stats.rx_mif, proto->peer_count,
 	    (unsigned long long)proto->sync_rx_seq);
@@ -165,7 +171,11 @@ send_frame(struct lx_radio *radio, struct ieee80211_vif *vif, struct ieee80211_c
 	}
 	int error;
 	if (ethernet) {
-		nw_awdl_proto_note_tx_eth(radio->awdl_proto, ethernet, bytes, lx_os_nanoseconds() / 1000000);
+		uint64_t now = lx_os_nanoseconds() / 1000000;
+		nw_awdl_proto_note_tx_eth(radio->awdl_proto, ethernet, bytes, now);
+		if (!(ethernet[0] & 1)) {
+			lx_awdl_pace_open(&radio->awdl_pace, now);
+		}
 		error = nw_awdl_data_encap(radio->awdl_proto, ethernet, bytes,
 		    frame, NW_AWDL_MAX_DOT11_DATA_FRAME, &length);
 	} else {
@@ -193,37 +203,105 @@ send_frame(struct lx_radio *radio, struct ieee80211_vif *vif, struct ieee80211_c
 	return 0;
 }
 
-/* Pick a slot shared with the synchronized peer, allowing for ROC setup.
- * While waiting on en0 the station thread can yield to scans or detach. */
-static unsigned
-next_channel(struct nw_awdl_proto *proto, unsigned previous, unsigned home)
+static int
+take_services(struct lx_radio *radio, struct lx_awdl *window, unsigned length)
 {
-	if (lx_os_awdl_yield()) {
-		return 0;
+	struct nw_awdl_proto *proto = radio->awdl_proto;
+	uint16_t known = proto->service_sui;
+	int error = nw_awdl_proto_set_service_tlvs(proto, window->services, length);
+
+	if (proto->service_sui != known) {
+		lx_awdl_pace_open(&radio->awdl_pace, lx_os_nanoseconds() / 1000000);
 	}
-	if (!proto->has_master_sync) {
-		lx_pause_ms(64);
-		unsigned alternate = previous == 2437 ? 5745 : 2437;
-		return alternate == home ? previous : alternate;
-	}
-	uint64_t now = lx_os_nanoseconds() / 1000;
-	const unsigned lead = 35000;
-	uint64_t target = now + NW_AWDL_SLOT_US - nw_awdl_proto_slot_offset_us(proto, now);
-	for (unsigned i = 0; i < NW_AWDL_CHANSEQ_LEN; i++, target += NW_AWDL_SLOT_US) {
-		unsigned freq = nw_awdl_proto_current_freq_mhz(proto, (target + 1000) / 1000);
-		if (freq == home || (freq != 2437 && freq != 5745) || target < now + lead + 12000) {
+	return error;
+}
+
+static unsigned
+network_gap_ms(struct lx_radio *radio)
+{
+	const struct nw_awdl_proto *proto = radio->awdl_proto;
+	uint64_t now = lx_os_nanoseconds() / 1000000;
+	struct lx_awdl_peers peers = {};
+
+	for (unsigned i = 0; i < NW_AWDL_MAX_PEERS; i++) {
+		const struct nw_awdl_peer *peer = &proto->peers[i];
+		if (!peer->in_use) {
 			continue;
 		}
-		while (target > now + lead + 1000) {
-			lx_pause_ms(min(32u, (unsigned)((target - lead - now) / 1000)));
+		peers.count++;
+		peers.timed_by_us |= peer->has_election && !memcmp(peer->election.sync_addr, proto->self_mac, ETH_ALEN);
+		if (now > peer->last_seen_ms) {
+			peers.unheard_ms = max(peers.unheard_ms, now - peer->last_seen_ms);
+		}
+	}
+	/* Without a peer the queue is not emptied, whatever the dwells. */
+	peers.sending = peers.count && lx_os_awdl_pending();
+	lx_awdl_pace_traffic(&radio->awdl_pace, now, radio->sent + radio->received);
+	return lx_awdl_pace_gap(&radio->awdl_pace, now, &peers);
+}
+
+enum { ROC_LEAD_US = 35000 };
+
+/* The first slot shared with the synchronized peer that begins at EARLIEST or
+ * later and leaves time for ROC setup: when it begins (us), or 0. */
+static uint64_t
+next_slot(const struct nw_awdl_proto *proto, uint64_t now, uint64_t earliest, unsigned home, unsigned *frequency)
+{
+	uint64_t target = now + NW_AWDL_SLOT_US - nw_awdl_proto_slot_offset_us(proto, now);
+
+	for (unsigned i = 0; i < 2 * NW_AWDL_CHANSEQ_LEN; i++, target += NW_AWDL_SLOT_US) {
+		*frequency = nw_awdl_proto_current_freq_mhz(proto, (target + 1000) / 1000);
+		if (*frequency != home && (*frequency == 2437 || *frequency == 5745) &&
+		    target >= now + ROC_LEAD_US + 12000 && target >= earliest) {
+			return target;
+		}
+	}
+	return 0;
+}
+
+/* Wait on en0 for the next dwell and say on which channel it is; 0: yield to
+ * scans or detach. ENDED is when the last dwell ended (us). */
+static unsigned
+next_channel(struct lx_radio *radio, unsigned previous, uint64_t ended)
+{
+	const struct nw_awdl_proto *proto = radio->awdl_proto;
+	unsigned home = radio->channel->def.chan->center_freq;
+	uint64_t called = lx_os_nanoseconds() / 1000;
+
+	for (;;) {
+		uint64_t now = lx_os_nanoseconds() / 1000, begin;
+		unsigned frequency, gap = network_gap_ms(radio);
+		uint64_t earliest = ended + gap * 1000ull;
+
+		if (proto->has_master_sync) {
+			begin = next_slot(proto, now, earliest, home, &frequency);
+			if (!begin) {
+				return 0;
+			}
+			begin -= ROC_LEAD_US;
+		} else {
+			begin = max(called + 64000, earliest);
+			frequency = previous == 2437 ? 5745 : 2437;
+			if (frequency == home) {
+				frequency = previous;
+			}
+		}
+		/* A slot is chosen once: choosing again just before it would pass it over.
+		 * Only what ends the need for the gap, such as a frame to send, starts over. */
+		for (;;) {
 			if (lx_os_awdl_yield()) {
 				return 0;
 			}
+			if (begin <= now + 1000) {
+				return frequency;
+			}
+			lx_pause_ms(min(32u, (unsigned)((begin - now) / 1000)));
 			now = lx_os_nanoseconds() / 1000;
+			if (gap && begin > now + 12000 && network_gap_ms(radio) < gap) {
+				break;
+			}
 		}
-		return freq;
 	}
-	return 0;
 }
 
 int
@@ -285,7 +363,7 @@ lx_awdl_listen(unsigned frequency)
 		struct nw_awdl_proto *proto = radio->awdl_proto;
 		lx_os_awdl_hostname(proto->hostname, sizeof(proto->hostname));
 		unsigned bytes = lx_os_awdl_services(window->services, sizeof(window->services));
-		if (nw_awdl_proto_set_service_tlvs(proto, window->services, bytes)) {
+		if (take_services(radio, window, bytes)) {
 			goto out;
 		}
 	}
@@ -314,6 +392,7 @@ lx_awdl_listen(unsigned frequency)
 	/* ath12k waits for WMI's matching foreign channel event before returning.
 	 * Cancel under wiphy to flush its scan cleanup before releasing the VIF. */
 	const unsigned dwell = 56, listen_ms = dwell - 16;
+	uint64_t ended = 0;
 	for (unsigned round = 0;; round++) {
 		bool sync = address && !(channel->flags & IEEE80211_CHAN_NO_IR);
 		lx_os_lock();
@@ -329,7 +408,8 @@ lx_awdl_listen(unsigned frequency)
 			break;
 		}
 		uint64_t began = lx_os_nanoseconds();
-		lx_tell("lx: AWDL dwell %u wait %u ms\n", round, (unsigned)((began - requested) / 1000000));
+		lx_tell("lx: AWDL dwell %u wait %u ms after %u ms on the network\n", round,
+		    (unsigned)((began - requested) / 1000000), round ? (unsigned)((requested / 1000 - ended) / 1000) : 0);
 		unsigned ppdus = READ_ONCE(stats->status_ppdu_done);
 		unsigned mpdus = READ_ONCE(stats->dest_mpdu_done);
 		unsigned pending = READ_ONCE(stats->dest_mon_not_reaped);
@@ -342,7 +422,7 @@ lx_awdl_listen(unsigned frequency)
 		}
 		bool up = !error;
 		if (!error) {
-			error = -lx_ath12k_awdl_filter(hw, true, address != NULL);
+			error = -lx_ath12k_awdl_filter(hw, frequency, true, address != NULL);
 		}
 		window->setup_ms = (unsigned)((lx_os_nanoseconds() - began) / 1000000);
 		if (!error && sync) {
@@ -371,7 +451,7 @@ lx_awdl_listen(unsigned frequency)
 					unsigned received = window->received;
 					lx_os_unlock();
 					bool incoming = received != window->delivered;
-					deliver_data(window, proto, received);
+					deliver_data(radio, window, received);
 					if (lx_os_nanoseconds() >= deadline || atomic_read(&ar->num_pending_mgmt_tx) >= burst) {
 						break;
 					}
@@ -402,7 +482,7 @@ lx_awdl_listen(unsigned frequency)
 		if (!error && elapsed < listen_ms) {
 			lx_pause_ms(listen_ms - elapsed);
 		}
-		int restore = up ? -lx_ath12k_awdl_filter(hw, false, false) : 0;
+		int restore = up ? -lx_ath12k_awdl_filter(hw, frequency, false, false) : 0;
 		lx_os_lock();
 		__atomic_store_n(&radio->awdl, NULL, __ATOMIC_RELEASE);
 		lx_os_unlock();
@@ -411,6 +491,8 @@ lx_awdl_listen(unsigned frequency)
 		window->pending = READ_ONCE(stats->dest_mon_not_reaped) - pending;
 		window->drops = READ_ONCE(stats->dest_mpdu_drop) - drops;
 		int cancel = -radio->ops->cancel_remain_on_channel(hw, vif);
+		ended = lx_os_nanoseconds() / 1000;
+		window->left = (unsigned)lx_ath12k_awdl_drain(hw);
 		lx_os_lock();
 		radio->awdl_offchannel = false;
 		lx_os_unlock();
@@ -424,13 +506,13 @@ lx_awdl_listen(unsigned frequency)
 			break;
 		}
 		mutex_unlock(&hw->wiphy->mtx);
-		consume_actions(window, radio->awdl_proto, processed, expired);
+		consume_actions(radio, window, processed, expired);
 		if (!address || !radio->awdl_proto->service_tlv_len || window->setup_ms >= listen_ms) {
 			error = window->setup_ms >= listen_ms ? ETIMEDOUT : 0;
 			mutex_lock(&hw->wiphy->mtx);
 			break;
 		}
-		frequency = next_channel(radio->awdl_proto, frequency, radio->channel->def.chan->center_freq);
+		frequency = next_channel(radio, frequency, ended);
 		memset(window, 0, sizeof(*window));
 		processed = expired = 0;
 		window->frequency = frequency;
@@ -438,7 +520,7 @@ lx_awdl_listen(unsigned frequency)
 		nw_awdl_rx_ring_set_enabled(&window->rx, true);
 		unsigned size = lx_os_awdl_services(window->services, sizeof(window->services));
 		mutex_lock(&hw->wiphy->mtx);
-		if (!frequency || !size || nw_awdl_proto_set_service_tlvs(radio->awdl_proto, window->services, size)) {
+		if (!frequency || !size || take_services(radio, window, size)) {
 			break;
 		}
 		channel = ieee80211_get_channel(hw->wiphy, frequency);

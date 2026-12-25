@@ -23,20 +23,21 @@ fixture = r"""
 #include <string.h>
 
 typedef int errno_t;
-typedef void *ifnet_t;
+typedef struct ifnet { unsigned *if_snd; } *ifnet_t;
+#define IFCQ_IS_EMPTY(queue) (*(queue) == 0)
 #ifndef EQFULL
 #define EQFULL 106
 #endif
 typedef struct packet { uint64_t time; unsigned frees; uint8_t data[15]; } *mbuf_t;
 enum { ETHER_HDR_LEN = 14, ANNIBALE_NET_FRAME_MAX = 1514, NSEC_PER_SEC = 1000000000,
        MBUF_DONTWAIT, DLT_EN10MB, KEV_DL_LINK_ON, KEV_DL_LINK_OFF };
-static int station, peer;
+static unsigned errors, sent, wakeups, taps, count;
+static struct ifnet station, peer = { &count };
 static ifnet_t net_ifp = &station, awdl_ifp = &peer;
 static bool net_link_up, reconnect;
 static struct { const char *name; } link = {"test"}, *net_link = &link;
 static int net_tx_lock, awdl_tag, advisory;
 static uint64_t now = 1, awdl_link_since;
-static unsigned errors, sent, wakeups, taps, count;
 static mbuf_t pending[32];
 static void lck_mtx_lock(int *l) { assert(!*l); *l = 1; }
 static void lck_mtx_unlock(int *l) { assert(*l); *l = 0; }
@@ -93,6 +94,7 @@ int main(void) {
     }
     assert(awdl_enqueue(awdl_ifp, &packets[0]) == ENETDOWN);
     annibale_net_link_state(true);
+    assert(!lx_os_awdl_pending());
     for (int i = 1; i <= 18; i++) assert(!awdl_enqueue(awdl_ifp, &packets[i]));
     advisory = EQFULL;
     assert(awdl_enqueue(awdl_ifp, &packets[19]) == EQFULL);
@@ -100,9 +102,10 @@ int main(void) {
     assert(awdl_enqueue(awdl_ifp, &packets[20]) == ENOBUFS);
     advisory = 0;
     awdl_start(awdl_ifp);
-    assert(count == 19 && wakeups == 1 && !sent);
+    assert(count == 19 && wakeups == 1 && !sent && lx_os_awdl_pending());
     now += 2 * NSEC_PER_SEC - 1;
     for (int i = 1; i <= 19; i++) assert(lx_os_awdl_dequeue(data, sizeof(data)) == 15 && data[14] == i);
+    assert(!lx_os_awdl_pending());
     assert(!awdl_enqueue(awdl_ifp, &packets[21]));
     now += 2 * NSEC_PER_SEC;
     assert(!awdl_enqueue(awdl_ifp, &packets[22]));

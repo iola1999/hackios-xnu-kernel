@@ -676,6 +676,10 @@ flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
 		return ENOTSUP;
 	}
 	bool timed = pause_seconds != 0;
+	if (until_wake && dcs.sent != DCS_PANEL_MIN && MiniIOMobileFramebufferDCSWanted() == 0) {
+		/* (the fade before the brightness of 0 need not have come down to the panel's least) */
+		(void) dcs_write(DCS_PANEL_MIN, false);
+	}
 	if (timed || until_wake) {
 		if (flip.pending || dcs.sent != DCS_PANEL_MIN || MiniIOMobileFramebufferDCSWanted() > DCS_PANEL_MIN ||
 		    (flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) != 0 ||

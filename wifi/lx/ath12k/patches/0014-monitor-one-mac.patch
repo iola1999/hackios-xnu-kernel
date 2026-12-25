@@ -1,0 +1,90 @@
+--- a/wifi7/dp_rx.c
++++ b/wifi7/dp_rx.c
+@@ -2069,7 +2069,8 @@
+ 	return ret;
+ }
+ 
+-static int wcn7850_rx_filter(struct ath12k_base *ab,
++/* The filter of one MAC, or of both (mac below 0) */
++static int wcn7850_rx_filter(struct ath12k_base *ab, int mac,
+ 			     const struct htt_rx_ring_tlv_filter *monitor)
+ {
+ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+@@ -2113,6 +2114,8 @@
+ 	 */
+ 
+ 	for (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {
++		if (mac >= 0 && i != mac)
++			continue;
+ 		ring_id = dp->rx_mac_buf_ring[i].ring_id;
+ 		ret = ath12k_dp_tx_htt_rx_filter_setup(ab, ring_id, i,
+ 						       HAL_RXDMA_BUF,
+@@ -2127,17 +2130,38 @@
+ 
+ int ath12k_dp_rxdma_ring_sel_config_wcn7850(struct ath12k_base *ab)
+ {
+-	return wcn7850_rx_filter(ab, NULL);
++	return wcn7850_rx_filter(ab, -1, NULL);
++}
++
++/* The MAC a channel is heard on, by the ranges the firmware gives for its dual
++ * band mode; below 0 if it gives none for the channel.
++ */
++static int wcn7850_channel_mac(struct ath12k_base *ab, u32 freq)
++{
++	const struct ath12k_hw_mode_freq_range_arg *range =
++		ab->wmi_ab.hw_mode_info.freq_range_caps[ATH12K_HW_MODE_DBS];
++	int i;
++
++	for (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {
++		if ((freq >= range[i].low_2ghz_freq && freq <= range[i].high_2ghz_freq) ||
++		    (freq >= range[i].low_5ghz_freq && freq <= range[i].high_5ghz_freq))
++			return i;
++	}
++	return -1;
+ }
+ 
+ /* WCN7850 sends foreign-BSSID actions to the monitor status rings.
+- * Leave the station's data subscription unchanged throughout the ROC. */
+-int lx_ath12k_awdl_filter(struct ieee80211_hw *hw, bool enable, bool data)
++ * Leave the station's data subscription unchanged throughout the ROC.
++ * While a MAC is monitored, frames for its station land in the monitor
++ * destination ring: when the other MAC listens, the station's is left alone.
++ */
++int lx_ath12k_awdl_filter(struct ieee80211_hw *hw, u32 freq, bool enable, bool data)
+ {
+ 	struct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);
+ 	struct ath12k_base *ab = ar->ab;
+ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+ 	struct htt_rx_ring_tlv_filter mon = {};
++	int mac = wcn7850_channel_mac(ab, freq);
+ 	int first = 0, ret, i;
+ 
+ 	if (!ab->hw_params->rx_mac_buf_ring || ab->hw_params->rxdma1_enable ||
+@@ -2166,7 +2190,7 @@
+ 			mon.pkt_filter_flags3 = HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
+ 						HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_UCAST;
+ 		}
+-		ret = wcn7850_rx_filter(ab, &mon);
++		ret = wcn7850_rx_filter(ab, mac, &mon);
+ 		if (ret)
+ 			return ret;
+ 	} else {
+@@ -2175,6 +2199,8 @@
+ 	for (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {
+ 		struct dp_srng *ring = &dp->rx_mon_status_refill_ring[i].refill_buf_ring;
+ 
++		if (mac >= 0 && i != mac)
++			continue;
+ 		if (!ring->vaddr) {
+ 			first = -ENODEV;
+ 			continue;
+@@ -2186,7 +2212,7 @@
+ 			first = ret;
+ 	}
+ 	if (!enable) {
+-		ret = wcn7850_rx_filter(ab, NULL);
++		ret = wcn7850_rx_filter(ab, mac, NULL);
+ 		if (!first)
+ 			first = ret;
+ 	}

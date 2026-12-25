@@ -68,6 +68,8 @@ int psci_smp_set_idle(int depth);
 int psci_smp_prof_report(char *buf, size_t size);             /* the same */
 void gic_v3_prof_control(bool on, int only_pid);              /* osfmk/arm64/gic_v3_irq.c */
 int gic_v3_lpi_report(char *text, size_t size);               /* the same */
+int gic_v3_spi_report(char *text, size_t size);               /* the same */
+extern uint64_t arm64_ctr_el0;                                /* osfmk/arm/cpuid.c */
 
 /*
  * fill_procregioninfo* hands the vnode over as a bare address because it cannot hold a reference
@@ -670,6 +672,23 @@ annibale_gic_lpi_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, gic_lpi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, annibale_gic_lpi_sysctl, "A", "GIC distributor and redistributor LPI capabilities");
+
+static int
+annibale_gic_spi_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char text[2048];
+	int n = gic_v3_spi_report(text, sizeof(text));
+
+	return n < 0 ? ENOMEM : SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, gic_spi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, annibale_gic_spi_sysctl, "A", "attached SPIs: counts, busiest window, interrupt storms");
+
+/* Decides how code pages are synchronized (osfmk/arm64/ctr_el0_policy.h). L1Ip [15:14] 3: by line. */
+SYSCTL_QUAD(_kern_annibale, OID_AUTO, ctr_el0, CTLFLAG_RD | CTLFLAG_LOCKED, &arm64_ctr_el0,
+    "CTR_EL0 of all processors combined");
 
 /*
  * kern.annibale.prof_on: 1 clears the interrupt-sampled profile and starts it, 0 stops it; a pid

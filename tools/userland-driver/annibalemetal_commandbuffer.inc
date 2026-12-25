@@ -875,62 +875,18 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 	_failed = YES;
 }
 
-/* The fence is the whole point: a dispatch that the GPU does not finish must not read as a
- * result. air_run learned that the expensive way (docs/air.md section 5). */
+/* Both waits begin when they are called, whether or not the buffer has been committed: another
+ * thread may still be encoding it, and Metal holds the caller until that thread commits and the
+ * buffer gets there. A buffer whose event has not been signalled is not scheduled yet either. */
 - (void)waitUntilCompleted
 {
-	char why[512] = { 0 };
-
-	if ([self annibaleAwaitCompletion] || __atomic_load_n(&_phase, __ATOMIC_ACQUIRE) == RW_CB_PHASE_FINISHED) {
-		return;
-	}
-	/* The uncommitted fallback also changes Mesa pending; serialize it with submission. */
-	pthread_mutex_lock(&rw_commit_lock);
-	if (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) >= RW_CB_PHASE_COMMITTED) {
-		pthread_mutex_unlock(&rw_commit_lock);
-		[self annibaleAwaitCompletion];
-		return;
-	}
-
-	/* Recorded before the call and cleared after it, so a wait that never returns leaves
-	 * its record standing and the watch thread says so. The fields go in before the slot,
-	 * because the slot is what the watch thread reads to decide the record is complete. */
-	__atomic_add_fetch(&hb_wait, 1, __ATOMIC_SEQ_CST);
-	rw_watch_wake();
-
-	unsigned slot = __atomic_add_fetch(&fence_waits, 1, __ATOMIC_ACQ_REL);
-
-	fence_frame = commit_count;
-	fence_owner = (const void *)self;
-	fence_tid = (unsigned)pthread_mach_thread_np(pthread_self());
-	fence_began_us = rw_now_us();
-	__atomic_store_n(&fence_wait, slot, __ATOMIC_RELEASE);
-
-	if (mesa.finish([[_queue device] mesaDevice], why, sizeof(why)) != 0) {
-		__atomic_store_n(&fence_wait, 0, __ATOMIC_RELEASE);
-		rw_print("THE GPU DID NOT FINISH: %s\n", why);
-		[_error release];
-		_error = [[NSError errorWithDomain:@"AnnibaleMetal" code:3
-					  userInfo:@{ NSLocalizedDescriptionKey:
-						      [NSString stringWithUTF8String:why] }] retain];
-		_failed = YES;
-		__atomic_store_n(&_status, RW_CB_ERROR, __ATOMIC_RELEASE);
-		__atomic_store_n(&_phase, RW_CB_PHASE_FINISHED, __ATOMIC_RELEASE);
-		pthread_mutex_unlock(&rw_commit_lock);
-		return;
-	}
-	__atomic_store_n(&fence_wait, 0, __ATOMIC_RELEASE);
-	/* A texture over a buffer is a copy (rwa_texture_from_buffer); what the work wrote into
-	 * one goes back into its buffer before a caller reads the buffer as the result. */
-	if (mesa.buffer_textures_writeback != NULL) {
-		mesa.buffer_textures_writeback([[_queue device] mesaDevice]);
-	}
-	__atomic_store_n(&_status, _failed ? RW_CB_ERROR : RW_CB_COMPLETED, __ATOMIC_RELEASE);
-	__atomic_store_n(&_phase, RW_CB_PHASE_FINISHED, __ATOMIC_RELEASE);
-	pthread_mutex_unlock(&rw_commit_lock);
+	[self annibaleAwaitPhase:RW_CB_PHASE_FINISHED];
 }
 
-- (void)waitUntilScheduled { }
+- (void)waitUntilScheduled
+{
+	[self annibaleAwaitPhase:RW_CB_PHASE_SCHEDULED];
+}
 
 /*
  * HANDLERS, AND WHERE THEY RUN.

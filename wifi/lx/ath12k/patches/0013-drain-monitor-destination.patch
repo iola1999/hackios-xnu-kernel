@@ -1,0 +1,74 @@
+--- a/wifi7/dp_mon.c
++++ b/wifi7/dp_mon.c
+@@ -2878,6 +2878,7 @@
+ 	struct dp_mon_mpdu *tmp_mpdu;
+ 	LIST_HEAD(rx_desc_used_list);
+ 	struct hal_srng *srng;
++	bool open = ar->monitor_started || lx_awdl_listening(ath12k_ar_to_hw(ar));
+ 
+ 	/* Both WCN7850 status rings share one RXDMA destination. */
+ 	if (mac_id >= ab->hw_params->num_rxdma_dst_ring)
+@@ -2899,11 +2900,6 @@
+ 	while ((ring_entry = ath12k_hal_srng_dst_peek(ar->ab, mon_dst_srng))) {
+ 		struct sk_buff *head_msdu, *tail_msdu;
+ 
+-		if (!ar->monitor_started) {
+-			if (!quota)
+-				break;
+-			quota--;
+-		}
+ 		head_msdu = NULL;
+ 		tail_msdu = NULL;
+ 
+@@ -2924,7 +2920,11 @@
+ 			rx_mon_stats->dest_mon_not_reaped++;
+ 		}
+ 
+-		if (dp->mon_dest_ring_stuck_cnt > MON_DEST_RING_STUCK_MAX_CNT) {
++		/* Only a frame ahead of its status is held, and only while a status can
++		 * still come: a closed window is being drained.
++		 */
++		if (ppdu_id != pmon->mon_ppdu_info.ppdu_id &&
++		    (!open || dp->mon_dest_ring_stuck_cnt > MON_DEST_RING_STUCK_MAX_CNT)) {
+ 			rx_mon_stats->dest_mon_stuck++;
+ 			ath12k_dbg(ar->ab, ATH12K_DBG_DATA,
+ 				   "status ring ppdu_id=%d dest ring ppdu_id=%d mon_dest_ring_stuck_cnt=%d dest_mon_not_reaped=%u dest_mon_stuck=%u\n",
+@@ -2986,6 +2986,29 @@
+ 	}
+ }
+ 
++/* Nobody reads the destination ring between two passive windows, and every frame
++ * left in it keeps receive buffers and a link descriptor from the station. When
++ * the ROC is over they all go back. Returns how many frames had been left.
++ */
++int lx_ath12k_awdl_drain(struct ieee80211_hw *hw)
++{
++	struct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);
++	struct ath12k_base *ab = ar->ab;
++	struct dp_srng *ring = &ath12k_ab_to_dp(ab)->rxdma_err_dst_ring[0];
++	struct hal_srng *srng;
++	int left;
++
++	if (ar->monitor_started || !ring->vaddr)
++		return 0;
++	srng = &ab->hal.srng_list[ring->ring_id];
++	spin_lock_bh(&srng->lock);
++	left = ath12k_hal_srng_dst_num_free(ab, srng, true);
++	spin_unlock_bh(&srng->lock);
++	if (left)
++		ath12k_wifi7_dp_rx_mon_dest_process(ar, 0, 0, NULL);
++	return left;
++}
++
+ static enum dp_mon_status_buf_state
+ ath12k_wifi7_dp_rx_mon_buf_done(struct ath12k_base *ab, struct hal_srng *srng,
+ 				struct dp_rxdma_mon_ring *rx_ring)
+@@ -3301,7 +3324,7 @@
+ 		    hal_status == HAL_RX_MON_STATUS_PPDU_DONE) {
+ 			rx_mon_stats->status_ppdu_done++;
+ 			pmon->mon_ppdu_status = DP_PPDU_STATUS_DONE;
+-			ath12k_wifi7_dp_rx_mon_dest_process(ar, mac_id, max(*budget, 1), napi);
++			ath12k_wifi7_dp_rx_mon_dest_process(ar, mac_id, *budget, napi);
+ 			pmon->mon_ppdu_status = DP_PPDU_STATUS_START;
+ 		}
+ 

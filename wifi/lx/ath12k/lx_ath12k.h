@@ -15,7 +15,8 @@
 #include <net/cfg80211.h>
 #include <net/mac80211.h>
 
-int lx_ath12k_awdl_filter(struct ieee80211_hw *, bool enable, bool data);
+int lx_ath12k_awdl_filter(struct ieee80211_hw *, unsigned frequency, bool enable, bool data);
+int lx_ath12k_awdl_drain(struct ieee80211_hw *);
 int lx_ath12k_awdl_monitor_prepare(struct ieee80211_hw *, uint8_t *mac, struct cfg80211_chan_def *);
 int lx_ath12k_awdl_monitor_up(struct ieee80211_hw *);
 int lx_ath12k_awdl_monitor_delete(struct ieee80211_hw *);

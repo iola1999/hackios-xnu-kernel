@@ -236,6 +236,7 @@ linuxkpi_regulatory_set_wiphy_regd_sync(struct wiphy *wiphy, struct linuxkpi_iee
 {
 	struct lx_radio *radio = (struct lx_radio *)wiphy->priv;
 	struct linuxkpi_ieee80211_regdomain *copy, *old;
+	struct regulatory_request request = { .initiator = NL80211_REGDOM_SET_BY_DRIVER };
 	size_t size;
 
 	if (regd == NULL) {
@@ -259,6 +260,14 @@ linuxkpi_regulatory_set_wiphy_regd_sync(struct wiphy *wiphy, struct linuxkpi_iee
 	radio->regd = copy;
 	wiphy->regd = copy;
 	regd_apply(radio);
+	/*
+	 * As Linux's reg_process_self_managed_hint(): in another country the driver tells the firmware the channels
+	 * anew. The driver also brings the same country's domain again, for an interface or a join: that is not told.
+	 */
+	if (wiphy->reg_notifier != NULL && (old == NULL || memcmp(old->alpha2, copy->alpha2, sizeof(request.alpha2)) != 0)) {
+		memcpy(request.alpha2, copy->alpha2, sizeof(request.alpha2));
+		wiphy->reg_notifier(wiphy, &request);
+	}
 	lx_os_lock();
 	radio->applying--;
 	lx_os_wakeup(&radio->applying);
@@ -1155,6 +1164,10 @@ lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool 
 			mutex_lock(&hw->wiphy->mtx);
 			radio->ops->cancel_hw_scan(hw, radio->vif);
 			mutex_unlock(&hw->wiphy->mtx);
+		}
+		/* (not under a network, nor under a join that has just found its own) */
+		if (radio->scan == 2 && radio->sta == NULL && !(radio->joining && radio->target.found)) {
+			lx_country_follow(radio);
 		}
 	}
 	kfree(request);

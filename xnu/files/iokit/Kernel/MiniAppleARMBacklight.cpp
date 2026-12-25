@@ -37,16 +37,16 @@
 #include "MiniDrivers.h"
 
 /*
- * brightness: the panel's own range, from its minimum (qcom,mdss-dsi-bl-min-level) to its factory
- * ceiling (mi,mdss-fac-brightness-max-level; what is above it is taken to be high brightness, inferred).
- * BrightnessMilliNits: what CoreBrightness assumes of a display without calibration, 5 to 400 nits
- * (inferred). The two are mapped onto each other linearly. Both start at their maximum, as the picture
- * does: not darkened.
+ * brightness: the panel's own range, from its minimum (qcom,mdss-dsi-bl-min-level) to the ceiling of its
+ * normal brightness (mi,max-brightness-normal). The phone's own system goes on to 2000 nits at 13500 and
+ * holds that back by temperature and ambient light, which nothing here does.
+ * BrightnessMilliNits: the nits of these two ends in kBLPanel. Both start at their maximum, as the
+ * picture does: not darkened.
  */
 #define kBLValueMin             5u
 #define kBLValueMax             0x1a5eu
-#define kBLMilliNitsMin         5000u
-#define kBLMilliNitsMax         400000u
+#define kBLMilliNitsMin         1000u
+#define kBLMilliNitsMax         776640u
 #define kBLLevelFull            1024u
 #define kBLLogMS                100u
 
@@ -100,19 +100,71 @@ void annibale_tl(const char * format, ...) __printflike(1, 2);
  * backlight-calibration-parameters (getBacklightCalibration:, 0x1e2731760): numbers in 16.16. Without them the
  * setup works its luminances out from the marketing table before it has loaded one, and reads address 0
  * (0x1e2742294 -> 0x1e2746924): backboardd crashed and was started again, in a loop. Panel and product get the
- * same minimum, middle and maximum, the ones CoreBrightness assumes without a calibration (5, 140 and 400
- * nits, 0x1e2742248), so that its mapping from the one to the other changes nothing. The three currents are
- * only logged there (0x1e2742388 to 0x1e2742560) and are not known for this panel: 0.
+ * same minimum, middle and maximum, the ends and the middle of the marketing table, so that its mapping from
+ * the one to the other (0x1e2746810) changes nothing. The three currents are only logged there (0x1e2742388 to
+ * 0x1e2742560) and are not known for this panel: 0.
  *
  * backlight-marketing-table (copyMarketingTable, 0x1e2731ad8): data of 32-bit 16.16 values (loadIOFixedArray:),
- * the nits at evenly spaced points from 0 to 1, interpolated between neighbours (0x1e2746810). Without it the
- * display is not set up at all ("Failed to load marketing table", 0x1e2742d14). The curve is a guess,
- * 5 + 395 x^1.55: through the same 5, 140 and 400 nits at 0, 0.5 and 1.
+ * the nits at evenly spaced points of the slider from 0 to 1, interpolated between neighbours (0x1e2746810).
+ * Without it the display is not set up at all ("Failed to load marketing table", 0x1e2742d14). The slider is
+ * iOS's, so its lower half, 1 to 155 nits, is every fifth value of the table in the iPhone's device tree
+ * (V57AP, /backlight). The upper half there ends at 1060 nits (user-accessible-max-nits, to which the display's
+ * setup rescales it); it is brought down to kBLMilliNitsMax by the same ratio of logarithms at every point.
  */
-#define kBLMilliNitsMid         140000u
+#define kBLMilliNitsMid         155000u
 static const uint32_t kBLMarketingMilliNits[] = {
-	5000, 16160, 37660, 66190, 100550, 140000, 184050, 232340, 284570, 340520, 400000,
+	1000, 1450, 1990, 3040, 7120, 20280, 41700, 68510, 98030, 127610, 155000,
+	224849, 294896, 365557, 436526, 507069, 575819, 640721, 698830, 746047, 776640,
 };
+
+/*
+ * The nits this panel gives at values of DCS 0x51, as the phone's own system has them (TargetNit at PanelBrCl
+ * in odm/etc/display/mdss_dsi_p11_42_0d_0a_dsc_cmd_bl.json, OS3.0.303.0.WPKCNXM). That system interpolates
+ * between the points in the same way (RemapDBV in libmiBrightness.so). It also corrects each phone by up to 9%
+ * from a measurement in its persist partition, which is not done here. The first point is its nominal minimum,
+ * 1 nit; 0.9 was measured there.
+ */
+static const struct {
+	uint32_t        value, millinits;
+} kBLPanel[] = {
+	{ 5, 1000 }, { 15, 1800 }, { 30, 3190 }, { 46, 4610 }, { 83, 7280 }, { 128, 12270 }, { 154, 13970 },
+	{ 184, 16250 }, { 224, 19780 }, { 264, 23950 }, { 302, 28590 }, { 354, 32240 }, { 404, 36190 },
+	{ 454, 40800 }, { 506, 45870 }, { 557, 51340 }, { 609, 57550 }, { 808, 80530 }, { 976, 100570 },
+	{ 1144, 120100 }, { 1356, 144510 }, { 1832, 200860 }, { 2248, 250120 }, { 2604, 292660 }, { 3080, 346570 },
+	{ 3468, 390320 }, { 3996, 453960 }, { 4404, 501950 }, { 4840, 552280 }, { 5090, 585010 }, { 5836, 669830 },
+	{ 6448, 741210 }, { kBLValueMax, kBLMilliNitsMax },
+};
+#define kBLPanelPoints          (sizeof(kBLPanel) / sizeof(kBLPanel[0]))
+
+/* MILLINITS within kBLMilliNitsMin and kBLMilliNitsMax. */
+static uint64_t
+panel_value(uint64_t millinits)
+{
+	unsigned i = 1;
+
+	while (i < kBLPanelPoints - 1 && millinits > kBLPanel[i].millinits) {
+		i++;
+	}
+	uint64_t span = kBLPanel[i].millinits - kBLPanel[i - 1].millinits;
+
+	return kBLPanel[i - 1].value +
+	       ((millinits - kBLPanel[i - 1].millinits) * (kBLPanel[i].value - kBLPanel[i - 1].value) + span / 2) / span;
+}
+
+/* VALUE within kBLValueMin and kBLValueMax. */
+static uint64_t
+panel_millinits(uint64_t value)
+{
+	unsigned i = 1;
+
+	while (i < kBLPanelPoints - 1 && value > kBLPanel[i].value) {
+		i++;
+	}
+	uint64_t span = kBLPanel[i].value - kBLPanel[i - 1].value;
+
+	return kBLPanel[i - 1].millinits +
+	       ((value - kBLPanel[i - 1].value) * (kBLPanel[i].millinits - kBLPanel[i - 1].millinits) + span / 2) / span;
+}
 
 static inline uint64_t
 fixed_nits(uint64_t millinits)
@@ -120,8 +172,17 @@ fixed_nits(uint64_t millinits)
 	return (millinits << 16) / 1000;
 }
 
+/* A request of positive 16.16 nits, in what the panel can show. */
+static uint64_t
+clamped_millinits(uint64_t n16)
+{
+	uint64_t millinits = n16 < fixed_nits(kBLMilliNitsMax) ? n16 * 1000 >> 16 : kBLMilliNitsMax;
+
+	return millinits < kBLMilliNitsMin ? kBLMilliNitsMin : millinits;
+}
+
 /*
- * Inverse of CoreBrightness's 11-point marketing table interpolation (23G90, 0x1e2746810):
+ * Inverse of CoreBrightness's marketing table interpolation (23G90, 0x1e2746810):
  * maps millinits back to the 0..65536 slider domain published in IODisplayParameters["brightness"].
  */
 static uint32_t
@@ -580,12 +641,11 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 
 		/* CoreBrightness's DisplayBrightness dictionary uses nits; the other keys use 16.16. */
 		if (plain_nits) {
-			millinits = (n16 < kBLMilliNitsMax / 1000 ? n16 : kBLMilliNitsMax / 1000) * 1000;
+			millinits = n16 <= kBLMilliNitsMax / 1000 ? n16 * 1000 : kBLMilliNitsMax;
 		} else {
-			millinits = (n16 < fixed_nits(kBLMilliNitsMax) ? n16 : fixed_nits(kBLMilliNitsMax)) * 1000 >> 16;
+			millinits = clamped_millinits(n16);
 		}
-		millinits = millinits < kBLMilliNitsMin ? kBLMilliNitsMin : millinits > kBLMilliNitsMax ? kBLMilliNitsMax : millinits;
-		v = kBLValueMin + (millinits - kBLMilliNitsMin) * (kBLValueMax - kBLValueMin) / (kBLMilliNitsMax - kBLMilliNitsMin);
+		v = panel_value(millinits);
 	} else if (value != NULL) {
 		v = value->unsigned64BitValue();
 		tkey = value_key;
@@ -625,7 +685,7 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 			return;
 		}
 		v = v < kBLValueMin ? kBLValueMin : v > kBLValueMax ? kBLValueMax : v;
-		millinits = kBLMilliNitsMin + (v - kBLValueMin) * (kBLMilliNitsMax - kBLMilliNitsMin) / (kBLValueMax - kBLValueMin);
+		millinits = panel_millinits(v);
 	} else {
 		snprintf(bl.line + used, sizeof(bl.line) - used, "; nothing taken");
 		bl_log();
@@ -719,12 +779,9 @@ AppleARMBacklight::setProperties(OSObject * properties)
 		bool seeded = false;
 
 		if (!bl.nvram_seeded && s16 > 0) {
-			uint64_t n16 = (uint64_t) s16;
-			uint64_t mn = (n16 < fixed_nits(kBLMilliNitsMax) ? n16 : fixed_nits(kBLMilliNitsMax)) * 1000 >> 16;
-			mn = mn < kBLMilliNitsMin ? kBLMilliNitsMin : mn > kBLMilliNitsMax ? kBLMilliNitsMax : mn;
-			uint64_t seed_v = kBLValueMin + (mn - kBLMilliNitsMin) * (kBLValueMax - kBLValueMin) /
-			    (kBLMilliNitsMax - kBLMilliNitsMin);
-			annibale_backlight_save((uint32_t) seed_v, (uint32_t) mn);
+			uint64_t mn = clamped_millinits((uint64_t) s16);
+
+			annibale_backlight_save((uint32_t) panel_value(mn), (uint32_t) mn);
 			bl.nvram_seeded = true;
 			seeded = true;
 		}
@@ -806,17 +863,22 @@ nvram_number(const char * name, uint64_t * out)
 bool
 annibale_backlight_load(uint32_t * panel_v_out, uint32_t * millinits_out)
 {
-	uint64_t v, n16;
+	uint64_t v, n16, millinits;
 
-	if (!nvram_number("backlight-level", &v) || !nvram_number("backlight-nits", &n16) || v == 0 || n16 == 0 ||
-	    v > 0xffffffffULL || n16 > 0xffffffffULL) {
+	if (!nvram_number("backlight-level", &v) || !nvram_number("backlight-nits", &n16) || v < kBLValueMin ||
+	    v > kBLValueMax || n16 == 0 || n16 > 0xffffffffULL) {
 		return false;
+	}
+	millinits = (n16 * 1000 + 32768) >> 16;
+	if (millinits < kBLMilliNitsMin || panel_value(millinits) != v) {
+		/* saved by a kernel with another scale of nits than kBLPanel: the panel's value is what the user saw */
+		millinits = panel_millinits(v);
 	}
 	if (panel_v_out != NULL) {
 		*panel_v_out = (uint32_t) v;
 	}
 	if (millinits_out != NULL) {
-		*millinits_out = (uint32_t) ((n16 * 1000 + 32768) >> 16);
+		*millinits_out = (uint32_t) millinits;
 	}
 	return true;
 }
@@ -874,13 +936,7 @@ MiniAppleARMBacklightStart(IOService * provider)
 		IOLog("MiniAppleARMBacklight: cannot create the service\n");
 		return;
 	}
-	bool restored = annibale_backlight_load(&saved_v, &saved_mn) &&
-	    saved_v >= kBLValueMin && saved_v <= kBLValueMax &&
-	    saved_mn >= kBLMilliNitsMin && saved_mn <= kBLMilliNitsMax;
-	if (!restored) {
-		saved_v = kBLValueMax;
-		saved_mn = kBLMilliNitsMax;
-	}
+	bool restored = annibale_backlight_load(&saved_v, &saved_mn);
 	bl.last_v = saved_v;
 	bl.last_millinits = saved_mn;
 	bl.nvram_seeded = restored;

@@ -269,7 +269,49 @@ int main(void) {
     sent_count = 0; n = request(pkt, 1, "/mnt/vendor/persist/sensors/cam_registry_dump.txt", NULL, 0); rx_node(5u, 115, pkt, n);
     assert(sent_count == 1 && sent[0][1] == 3 && sent_size[0] == 4 + 5 && memcmp(sent[0] + 4, "snsok", 5) == 0);
 
-    puts("TFTP: dual-instance (0+2), server check, windows, rsize/seek, firmware/sensor RO+RW, intent polling, and limits: PASS");
+    /* unlink: a write request that only deletes. The OACK ends it, and a read of the file under way gets nothing more. */
+    const char *gone[] = { "blksize", "512", "tsize", "0", "unlink", "1" };
+    const char *small[] = { "blksize", "512" };
+    n = request(pkt, 2, "/readwrite/mcfg.tmp", small, 1); rx(120, pkt, n);
+    data_block(120, 1, body, 512); data_block(120, 2, body, 512); data_block(120, 3, body, 7);
+    sent_count = 0; n = request(pkt, 1, "/readwrite/mcfg.tmp", small, 1); rx(121, pkt, n);
+    ack(121, 0); assert(sent_count == 2 && sent[1][3] == 1);
+    sent_count = 0; n = request(pkt, 2, "/readwrite/mcfg.tmp", gone, 3); rx(122, pkt, n);
+    assert(sent_count == 1 && sent[0][1] == 6 && option_is(sent[0], sent_size[0], "unlink", "1"));
+    assert(option_is(sent[0], sent_size[0], "blksize", "512") && !option_is(sent[0], sent_size[0], "tsize", "0"));
+    assert(tftp_file_named("/readwrite/mcfg.tmp", false) == NULL);
+    sent_count = 0; ack(121, 1); data_block(122, 1, body, 10); assert(sent_count == 0);
+    n = request(pkt, 1, "/readwrite/mcfg.tmp", NULL, 0); rx(123, pkt, n);
+    assert(sent_count == 1 && sent[0][1] == 5 && sent[0][3] == 1);
+    /* Not there: error 1, and no empty file is left behind. */
+    sent_count = 0; n = request(pkt, 2, "/readwrite/mcfg.tmp", gone, 3); rx(124, pkt, n);
+    assert(sent_count == 1 && sent[0][1] == 5 && sent[0][3] == 1 && tftp_file_named("/readwrite/mcfg.tmp", false) == NULL);
+    /* Outside the memory directory, or named through "..": error 2. The persist file above stays. */
+    const char *outside[] = { "/mnt/vendor/persist/sensors/cam_registry_dump.txt", "/persist/x", "/readonly/firmware/image/b.mbn",
+        "/readwrite/", "/readwrite", "/readwrite/../persist/x", "/readwrite/a/..", "/readwrite/a/../big", "" };
+    for (unsigned i = 0; i < sizeof(outside) / sizeof(outside[0]); i++) {
+        sent_count = 0; n = request(pkt, 2, outside[i], gone, 3); rx_node(5u, 130 + i, pkt, n);
+        assert(sent_count == 1 && sent[0][1] == 5 && sent[0][3] == 2);
+    }
+    assert(tftp_file_named("/mnt/vendor/persist/sensors/cam_registry_dump.txt", false)->size == 5);
+    /* Another processor's file, and a read request: refused, and the file is whole. */
+    sent_count = 0; n = request(pkt, 2, "/readwrite/big", gone, 3); rx_node(5u, 140, pkt, n);
+    assert(sent_count == 1 && sent[0][1] == 5 && sent[0][3] == 2);
+    sent_count = 0; n = request(pkt, 1, "/readwrite/big", gone, 3); rx(141, pkt, n);
+    assert(sent_count == 1 && sent[0][1] == 5 && sent[0][3] == 8);
+    assert(tftp_file_named("/readwrite/big", false)->size == 20000);
+    /* "..x" is a plain name; a deleted file's slot is used again. */
+    n = request(pkt, 2, "/readwrite/..x", NULL, 0); rx(142, pkt, n); data_block(142, 1, body, 3);
+    sent_count = 0; n = request(pkt, 2, "/readwrite/..x", gone, 3); rx(143, pkt, n);
+    assert(sent_count == 1 && sent[0][1] == 6);
+    for (unsigned i = 0; i < 2 * TFTP_FILES; i++) {
+        n = request(pkt, 2, "/readwrite/again", NULL, 0); rx(144, pkt, n); data_block(144, 1, body, 3);
+        assert(tftp_file_named("/readwrite/again", false)->size == 3);
+        sent_count = 0; n = request(pkt, 2, "/readwrite/again", gone, 3); rx(144, pkt, n);
+        assert(sent_count == 1 && sent[0][1] == 6);
+    }
+
+    puts("TFTP: dual-instance (0+2), server check, windows, rsize/seek, unlink, firmware/sensor RO+RW, intent polling, and limits: PASS");
     return 0;
 }
 '''

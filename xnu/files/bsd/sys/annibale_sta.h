@@ -72,7 +72,7 @@ struct annibale_sta_channel {
 };
 
 /*
- * What the station side supplies. All but state() are called on one thread, one at a time, and
+ * What the station side supplies. All but state(), channels() and powersave() are called on one thread, one at a time, and
  * may take as long as the thing takes: scan() returns when the scan is over, join() when frames
  * can pass or it is known why not. Each gives 0 or an errno.
  */
@@ -84,7 +84,7 @@ struct annibale_sta_ops {
 	int (*leave)(void);
 	bool (*finish_loss)(void);              /* false if the lost peer was already removed */
 	void (*state)(struct annibale_sta_state *state);         /* on any thread; does not sleep */
-	unsigned (*channels)(struct annibale_sta_channel *channels, unsigned most);      /* what the radio may tune to */
+	unsigned (*channels)(struct annibale_sta_channel *channels, unsigned most);      /* what the radio may tune to now; as state() */
 	int (*powersave)(bool on);
 	int (*awdl_listen)(unsigned frequency); /* initial social channel, MHz */
 	uint8_t address[6];

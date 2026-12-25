@@ -1,8 +1,48 @@
 diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
-index 2b838e729142..202048aae44a 100644
+index 2b838e729142..9409addc4936 100644
 --- a/osfmk/arm/cpuid.c
 +++ b/osfmk/arm/cpuid.c
-@@ -91,6 +91,12 @@ do_cpuid(void)
+@@ -33,6 +33,8 @@
+ #include <arm/cpuid.h>
+ #include <arm/cpuid_internal.h>
+ #include <arm/cpu_data_internal.h>
++#include <arm64/ccsidr_geometry.h>
++#include <arm64/ctr_el0_policy.h>
+ #include <arm64/proc_reg.h>
+ #include <kern/lock_rw.h>
+ #include <vm/vm_page.h>
+@@ -59,20 +61,6 @@ typedef union {
+ } arm_cache_clidr_info_t;
+ 
+ 
+-typedef struct {
+-	uint32_t
+-	    LineSize:3, /* 2:0 - Number of words in cache line */
+-	    Assoc:10, /* 12:3 - Associativity of cache */
+-	    NumSets:15, /* 27:13 - Number of sets in cache */
+-	    c_type:4; /* 31:28 - Cache type */
+-} arm_cache_ccsidr_t;
+-
+-
+-typedef union {
+-	arm_cache_ccsidr_t bits;
+-	uint32_t           value;
+-} arm_cache_ccsidr_info_t;
+-
+ /* Statics */
+ 
+ static SECURITY_READ_ONLY_LATE(arm_cpu_info_t) cpuid_cpu_info;
+@@ -80,6 +68,9 @@ static SECURITY_READ_ONLY_LATE(cache_info_t *) cpuid_cache_info_boot_cpu;
+ static cache_info_t cpuid_cache_info[MAX_CPU_TYPES] = { 0 };
+ static _Atomic uint8_t cpuid_cache_info_bitmap = 0;
+ 
++/* The CTR_EL0 of every processor started so far, combined. InvalidatePoU_IcacheRegion() goes by it. */
++uint64_t arm64_ctr_el0 = 0;
++
+ /* Code */
+ 
+ __private_extern__
+@@ -91,6 +82,12 @@ do_cpuid(void)
  
  #if defined(HAS_APPLE_PAC)
  	cpuid_cpu_info.arm_info.arm_arch = CPU_ARCH_ARMv8E;
@@ -15,3 +55,110 @@ index 2b838e729142..202048aae44a 100644
  #else /* defined(HAS_APPLE_PAC) */
  	cpuid_cpu_info.arm_info.arm_arch = CPU_ARCH_ARMv8;
  #endif /* defined(HAS_APPLE_PAC) */
+@@ -415,7 +412,13 @@ void
+ do_cacheid(void)
+ {
+ 	arm_cache_clidr_info_t arm_cache_clidr_info;
+-	arm_cache_ccsidr_info_t arm_cache_ccsidr_info;
++	struct ccsidr_geometry geometry;
++	uint64_t ccsidr, ctr, combined;
++
++	/* Each processor, not one of each cluster, and before it runs any code but the kernel's. */
++	os_atomic_rmw_loop(&arm64_ctr_el0, ctr, combined, relaxed, {
++		combined = ctr_el0_combine(ctr, __builtin_arm_rsr64("CTR_EL0"));
++	});
+ 
+ 	/*
+ 	 * We only need to parse cache geometry parameters once per cluster type.
+@@ -431,6 +434,7 @@ do_cacheid(void)
+ 	cache_info_t *cpuid_cache_info_p = &cpuid_cache_info[cluster_type];
+ 
+ 	arm_cache_clidr_info.value = machine_read_clidr();
++	const bool ccidx = mmfr2_has_ccidx(__builtin_arm_rsr64("ID_AA64MMFR2_EL1"));
+ 
+ 
+ 	/*
+@@ -444,11 +448,13 @@ do_cacheid(void)
+ 	/* Select L1 data/unified cache */
+ 
+ 	machine_write_csselr(CSSELR_L1, CSSELR_DATA_UNIFIED);
+-	arm_cache_ccsidr_info.value = machine_read_ccsidr();
++	ccsidr = machine_read_ccsidr();
++	geometry = ccsidr_decode(ccsidr, ccidx);
+ 
+ 	cpuid_cache_info_p->c_unified = (arm_cache_clidr_info.bits.Ctype1 == 0x4) ? 1 : 0;
+ 
+-	switch (arm_cache_ccsidr_info.bits.c_type) {
++	/* the 32-bit format's write policy, bits 31:28; reserved with CCIDX, which leaves it unknown */
++	switch (ccidx ? 0 : (ccsidr >> 28) & 0xf) {
+ 	case 0x1:
+ 		cpuid_cache_info_p->c_type = CACHE_WRITE_ALLOCATION;
+ 		break;
+@@ -465,14 +471,14 @@ do_cacheid(void)
+ 		cpuid_cache_info_p->c_type = CACHE_UNKNOWN;
+ 	}
+ 
+-	cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-	cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
++	cpuid_cache_info_p->c_linesz = geometry.line_bytes;
++	cpuid_cache_info_p->c_assoc = geometry.ways;
+ 
+ 	/* I cache size */
+-	cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++	cpuid_cache_info_p->c_isize = ccsidr_cache_bytes(geometry);
+ 
+ 	/* D cache size */
+-	cpuid_cache_info_p->c_dsize = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++	cpuid_cache_info_p->c_dsize = ccsidr_cache_bytes(geometry);
+ 
+ 
+ 	if ((arm_cache_clidr_info.bits.Ctype3 == 0x4) ||
+@@ -485,13 +491,12 @@ do_cacheid(void)
+ 			/* Select L2 data cache */
+ 			machine_write_csselr(CSSELR_L2, CSSELR_DATA_UNIFIED);
+ 		}
+-		arm_cache_ccsidr_info.value = machine_read_ccsidr();
++		geometry = ccsidr_decode(machine_read_ccsidr(), ccidx);
+ 
+-		cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-		cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
+-		cpuid_cache_info_p->c_l2size = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++		cpuid_cache_info_p->c_linesz = geometry.line_bytes;
++		cpuid_cache_info_p->c_assoc = geometry.ways;
++		cpuid_cache_info_p->c_l2size = ccsidr_cache_bytes(geometry);
+ 		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
+-		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_l2size;
+ 
+ 		/* capri has a 2MB L2 cache unlike every other SoC up to this
+ 		 * point with a 1MB L2 cache, so to get the same performance
+@@ -507,22 +512,24 @@ do_cacheid(void)
+ 		 * TODO: Are there any special considerations for our unusual
+ 		 * cache geometries (3MB)?
+ 		 */
+-		vm_cache_geometry_colors = ((arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz) / PAGE_SIZE;
++		vm_cache_geometry_colors = (geometry.sets * geometry.line_bytes) / PAGE_SIZE;
+ 		kprintf(" vm_cache_geometry_colors: %d\n", vm_cache_geometry_colors);
+ 	} else {
+ 		cpuid_cache_info_p->c_l2size = 0;
+ 
+ 		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
+-		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_dsize;
+ 	}
+ 
++	/*
++	 * No length is worth a clean by set and way (osfmk/arm/caches.c): that reaches the caches of this
++	 * processor's cluster only, and each cluster here has an L2 of its own. By address reaches all.
++	 */
++	cpuid_cache_info_p->c_bulksize_op = 0;
++
+ 	if (cpuid_cache_info_p->c_unified == 0) {
+ 		machine_write_csselr(CSSELR_L1, CSSELR_INSTR);
+-		arm_cache_ccsidr_info.value = machine_read_ccsidr();
+-		uint32_t c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-		uint32_t c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
+ 		/* I cache size */
+-		cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * c_linesz * c_assoc;
++		cpuid_cache_info_p->c_isize = ccsidr_cache_bytes(ccsidr_decode(machine_read_ccsidr(), ccidx));
+ 	}
+ 
+ 	if (cpuid_cache_info_p == cpuid_cache_info_boot_cpu) {

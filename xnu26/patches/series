@@ -110,3 +110,6 @@
 108-osfmk%kern%thread_group.h.patch
 109-bsd%kern%kdebug.c.patch
 110-bsd%sys%kdebug_common.h.patch
+111-osfmk%arm%cpuid_internal.h.patch
+112-osfmk%arm%machine_cpuid.c.patch
+113-osfmk%arm64%caches_asm.s.patch

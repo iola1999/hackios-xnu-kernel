@@ -36,6 +36,8 @@ routines = "\n\n".join([
     function(flip, "flip_restore_autorefresh"),
     function(flip, "flip_resume_probe_locked"),
     function(flip, "flip_target"),
+    function(flip, "flip_probe_autorefresh").replace(" = false)", ")").replace(
+        "flip_refresh_sample{}", "(struct flip_refresh_sample){0}"),
     function(flip, "MiniIOMobileFramebufferQuiesce").replace('extern "C"', "static"),
 ])
 
@@ -44,11 +46,12 @@ limits = "".join(line + "\n" for line in flip.splitlines() if line.startswith(
 
 test = r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#define IOLog(...) ((void)0)
+static inline void IOLog(const char *format, ...) { (void)format; }
 #define NSEC_PER_USEC 1000ull
 #define NSEC_PER_MSEC 1000000ull
 
@@ -74,6 +77,8 @@ static struct {
     uint8_t *va[2];
     uint32_t probe_auto, probe_te;
     uint64_t probe_deadline;
+    uintptr_t dispcc;
+    void *probe_timer;
 } flip;
 static uint64_t now_ticks;
 static uint32_t hardware_flush, hardware_frame;
@@ -114,6 +119,10 @@ static uint32_t flip_rd(uint32_t off)
         return hardware_te;
     if (off == SSPP_ADDRESS)
         return hardware_address;
+    if (off == FLIP_MDP)
+        return 0xc0000000u;
+    if (off == FLIP_INTF(flip.intf))
+        return 0;
     assert(off == FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH);
     if (clear_after > 0 && --clear_after == 0) {
         hardware_flush = 0;
@@ -151,6 +160,40 @@ static void panel_rate(bool slow) { assert(!slow); panel_rates++; }
 static bool fbd_active(void) { return direct; }
 static bool fbd_quiesce(bool poweroff) { assert(!poweroff); handed_back = true; return true; }
 static void annibale_tl(const char *format, ...) { (void)format; }
+
+#define DCS_PANEL_MIN 5u
+#define NSEC_PER_SEC 1000000000ull
+#define FLIP_AUTOREFRESH_ENABLE 0x80000000u
+#define FLIP_DISP_GDSCR 0u
+#define FLIP_DISP_AHB_CBCR 4u
+#define FLIP_DISP_MDP_CBCR 8u
+struct flip_refresh_sample { uint32_t frames, mdp_frames, busy; };
+static struct { bool ready; } dim;
+static struct { bool active; } dpuScale;
+static uint32_t panel_values[4];
+static unsigned panel_writes, panel_sleeps;
+static bool dcs_write(uint32_t value, bool log)
+{
+    (void)log;
+    panel_values[panel_writes++] = dcs.sent = value;
+    return true;
+}
+static void panel_sleep(void) { panel_sleeps++; }
+static void *thread_call_allocate(void (*call)(void), void *arg) { (void)arg; return (void *)call; }
+static void flip_probe_timeout(void) {}
+static void thread_call_enter_delayed(void *call, uint64_t at) { (void)call; (void)at; }
+static void clock_interval_to_deadline(uint32_t n, uint64_t scale, uint64_t *at) { *at = now_ticks + n * scale; }
+static struct flip_refresh_sample flip_sample_refresh(uint32_t base)
+{
+    (void)base;
+    return (struct flip_refresh_sample){1, 1, 0};
+}
+static bool flip_pause_refresh(uint32_t refresh)
+{
+    flip.probe_auto = refresh;
+    hardware_auto = refresh & ~FLIP_AUTOREFRESH_ENABLE;
+    return true;
+}
 static bool dim_quiesce(void) { return true; }
 static bool flip_dpu_scale_restore(bool poweroff) { (void)poweroff; return false; }
 static void loader_set_scanout_pa(uint64_t pa) { assert(pa == 0); scanout_reset = true; }
@@ -266,6 +309,29 @@ int main(void)
     assert(MiniIOMobileFramebufferQuiesce());
     assert(!still.paused && hardware_auto == 0x80000001u && brightness_retries == 0 && handed_back && !flip.ready && scanout_reset);
     direct = false;
+
+    /* The screen goes off: iOS's fade can end above the panel's least, and only from there does the panel sleep. */
+    static const uint32_t display_clock[3] = {0x80000000u, 0, 0};
+    for (unsigned last = 5; last <= 51; last += 46) {
+        reset();
+        flip.ready = true;
+        flip.dispcc = (uintptr_t)display_clock;
+        hardware_auto = 0x80000001u;
+        hardware_flush = 0;
+        dcs.sent = last;
+        panel_writes = panel_sleeps = 0;
+        assert(flip_probe_autorefresh(0, true) == 0);
+        assert(panel_sleeps == 1 && hardware_auto == 1 && dcs.sent == DCS_PANEL_MIN && panel_writes == (last != 5));
+    }
+    /* With a brightness still asked for, nothing is written over it and the refresh goes on. */
+    reset();
+    flip.ready = true;
+    flip.dispcc = (uintptr_t)display_clock;
+    hardware_auto = 0x80000001u;
+    hardware_flush = 0;
+    dcs.sent = brightness_wanted = 573;
+    panel_writes = panel_sleeps = 0;
+    assert(flip_probe_autorefresh(0, true) == EBUSY && panel_writes == 0 && panel_sleeps == 0 && dcs.sent == 573);
 
     reset();
     flip.pending_swap = 77;

@@ -828,6 +828,8 @@ probe(struct ath12k_base **out)
 	ab->id.bdf_search = ATH12K_BDF_SEARCH_BUS_AND_BOARD;
 	ab->static_window_map = false;
 	ab->target_mem_mode = ATH12K_QMI_MEMORY_MODE_DEFAULT;
+	/* mac.c gives it to the firmware, which starts with the US, as soon as the radio is registered */
+	memcpy(ab->new_alpha2, ANNIBALE_STA_COUNTRY, sizeof(ab->new_alpha2));
 	version = bus_read32(ab, TCSR_SOC_HW_VERSION);
 	printf("lx: BAR0 at %#llx (%lu KiB); the chip's hardware version %#x\n", physical, size >> 10, version);
 	if (u32_get_bits(version, GENMASK(11, 8)) != 2) {
@@ -951,7 +953,9 @@ lx_start(void)
 		lpi_close();
 		return (test_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags) ? ETIMEDOUT : EIO);
 	}
-	lx_pause_ms(1000);			/* (for what the firmware says unasked once it is ready) */
+	/* The firmware's search for the country (802.11d) stays off: src/lx_country.c. Only mac.c asks for this service. */
+	clear_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map);
+	lx_pause_ms(1000);			/* (for what the firmware says unasked once it is ready, and the country's channels) */
 	say_radio(ab);
 	if (bus.lpi == LPI_DRIVE) {
 		lx_os_radio_may_sleep(1);	/* (pci.c: ath12k_pci_start(), with vectors of its own only) */
