@@ -60,12 +60,25 @@ SYSCTL_INT(_kern_annibale, OID_AUTO, battery_cycles, CTLFLAG_RD | CTLFLAG_LOCKED
 SYSCTL_INT(_kern_annibale, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, "legacy battery source flag; gauge readings are collected on the application processor");
 
+/* A test: the kernel and iOS take the cable for pulled, with a computer still on it. The host's commands wait meanwhile. */
+static int battery_unplugged;
+SYSCTL_INT(_kern_annibale, OID_AUTO, battery_unplugged, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &battery_unplugged, 0, "1: report no external supply from the next sample on, whatever is on the port");
+
 extern void AnnibaleBatteryReport(const void *state, unsigned size);     /* iokit/Kernel/AnnibaleBattery.cpp */
 
 void
 annibale_battery_report(const struct annibale_battery_state *b)
 {
 	int percent = (b->percent_hundredths + 50) / 100;
+	struct annibale_battery_state unplugged;
+
+	if (battery_unplugged != 0) {
+		unplugged = *b;
+		unplugged.external = 0;
+		unplugged.status = 2;           /* POWER_SUPPLY_STATUS_DISCHARGING */
+		b = &unplugged;
+	}
 
 	battery_soc_percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
 	battery_voltage_mv = b->voltage_uv / 1000;

@@ -3,6 +3,7 @@
 #define _SYS_ANNIBALE_REST_H_
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -48,6 +49,7 @@ void annibale_busy(enum annibale_busy who, bool busy);
 bool annibale_usb_in_use(void);
 void annibale_display_busy(bool busy);           /* (for iokit) */
 void annibale_rest_start(void);
+size_t annibale_rest_line(char *text, size_t size);     /* who keeps the chip awake, in words */
 
 #ifdef __cplusplus
 }

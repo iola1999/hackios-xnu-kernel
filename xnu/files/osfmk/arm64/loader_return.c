@@ -341,18 +341,94 @@ loader_panic_extract_text(char *dst, size_t cap)
 	return out;
 }
 
+/* The log's last WANT characters in the order they were written, wherever the ring stands; how many there were. */
+static uint32_t
+loader_log_copy_tail(char *to, uint32_t want)
+{
+	const char *ring = loader_log + LOADER_LOG_HEAD;
+	bool turned = loader_log_wrapped && !loader_log_linear;
+	uint32_t at = loader_log_ring_at, have = turned ? LOADER_LOG_RING : loader_log_len;
+
+	want = MIN(want, have);
+	if (!turned) {
+		memcpy(to, loader_log + have - want, want);
+	} else if (want <= at) {
+		memcpy(to, ring + at - want, want);
+	} else {
+		memcpy(to, ring + LOADER_LOG_RING - (want - at), want - at);
+		memcpy(to + want - at, ring, at);
+	}
+	return want;
+}
+
+/* A log for darwin_nvram in BUF (LOADER_PANIC_BUF_SIZE): the report of a panic if there is one, and the log's tail. */
+static uint64_t
+loader_log_compose(char *buf, const char *reason, uint32_t flags, uint32_t seq)
+{
+	clock_sec_t secs = 0;
+	clock_usec_t usecs = 0;
+	char *p = buf + sizeof(struct klog_head);
+	size_t cap = LOADER_PANIC_BUF_SIZE - sizeof(struct klog_head), at = 0;
+	struct klog_head *kh = (struct klog_head *)(void *)buf;
+	uint64_t write_len;
+	int n;
+
+	clock_get_system_microtime(&secs, &usecs);
+	n = snprintf(p + at, cap - at,
+	    "=== HACKIOS KERNEL CRASH LOG ===\n"
+	    "Reason: %s, Flags: 0x%x, Time: %llu sec, Beat: %llu, SyncSeq: %u\n",
+	    reason ? reason : "unknown", flags, (unsigned long long)secs,
+	    (unsigned long long)loader_live.heartbeat, seq);
+	if (n > 0 && (size_t)n < cap - at) {
+		at += (size_t)n;
+	}
+
+	if ((debug_buf_base != NULL && debug_buf_ptr > debug_buf_base) ||
+	    (panic_info != NULL && panic_info->eph_magic == EMBEDDED_PANIC_MAGIC && panic_info->eph_panic_log_len > 0)) {
+		static const char hdr[] = "\n--- panic report ---\n";
+		size_t hdr_len = sizeof(hdr) - 1;
+
+		if (cap - at > hdr_len + 1) {
+			memcpy(p + at, hdr, hdr_len);
+			at += hdr_len;
+			at += loader_panic_extract_text(p + at, cap - at - 1);
+			p[at] = '\0';
+		}
+	}
+
+	if (loader_log_len > 0 && cap - at > 128) {
+		n = snprintf(p + at, cap - at, "\n--- console log tail ---\n");
+		at += (size_t)n;
+		at += loader_log_copy_tail(p + at, (uint32_t)(cap - at - 1));
+		p[at] = '\0';
+	}
+
+	write_len = (sizeof(struct klog_head) + at + 4095ULL) & ~4095ULL;
+	if (write_len > LOADER_PANIC_BUF_SIZE) {
+		write_len = LOADER_PANIC_BUF_SIZE;
+	}
+	if (write_len > sizeof(struct klog_head) + at) {
+		bzero(p + at, (size_t)(write_len - (sizeof(struct klog_head) + at)));
+	}
+
+	bzero(kh, sizeof(*kh));
+	kh->magic = KLOG_MAGIC;
+	kh->version = KLOG_VERSION;
+	kh->payload_bytes = at;
+	kh->timestamp = (uint64_t)secs;
+	kh->boot_counter = (uint32_t)loader_live.heartbeat;
+	kh->flags = flags;
+	kh->payload_crc = crc32(0, p, at);
+	kh->head_crc = crc32(0, kh, __builtin_offsetof(struct klog_head, head_crc));
+
+	return write_len;
+}
+
 void
 loader_panic_sync_ufs(const char *reason, uint32_t flags)
 {
 	uint64_t daif;
 	bool locked = false;
-	clock_sec_t secs = 0;
-	clock_usec_t usecs = 0;
-	char *p;
-	size_t cap, at = 0;
-	struct klog_head *kh;
-	uint64_t write_len;
-	int n;
 
 	/*
 	 * All of A, I and F masked: with only I and F, code that masks interrupts itself
@@ -378,69 +454,7 @@ loader_panic_sync_ufs(const char *reason, uint32_t flags)
 		}
 	}
 
-	clock_get_system_microtime(&secs, &usecs);
-	p = loader_panic_buf + sizeof(struct klog_head);
-	cap = LOADER_PANIC_BUF_SIZE - sizeof(struct klog_head);
-
-	n = snprintf(p + at, cap - at,
-	    "=== HACKIOS KERNEL CRASH LOG ===\n"
-	    "Reason: %s, Flags: 0x%x, Time: %llu sec, Beat: %llu, SyncSeq: %u\n",
-	    reason ? reason : "unknown", flags, (unsigned long long)secs,
-	    (unsigned long long)loader_live.heartbeat, ++loader_panic_sync_seq);
-	if (n > 0 && (size_t)n < cap - at) {
-		at += (size_t)n;
-	}
-
-	if ((debug_buf_base != NULL && debug_buf_ptr > debug_buf_base) ||
-	    (panic_info != NULL && panic_info->eph_magic == EMBEDDED_PANIC_MAGIC && panic_info->eph_panic_log_len > 0)) {
-		static const char hdr[] = "\n--- panic report ---\n";
-		size_t hdr_len = sizeof(hdr) - 1;
-
-		if (cap - at > hdr_len + 1) {
-			memcpy(p + at, hdr, hdr_len);
-			at += hdr_len;
-			at += loader_panic_extract_text(p + at, cap - at - 1);
-			p[at] = '\0';
-		}
-	}
-
-	if (loader_log_len > 0) {
-		uint32_t log_take = loader_log_len;
-		if (log_take > (uint32_t)(cap - at - 64)) {
-			log_take = (uint32_t)(cap - at - 64);
-		}
-		if (log_take > 0) {
-			int hn = snprintf(p + at, cap - at, "\n--- console log tail (%u bytes) ---\n", log_take);
-			if (hn > 0 && (size_t)hn < cap - at) {
-				at += (size_t)hn;
-			}
-			uint32_t log_start = loader_log_len - log_take;
-			memcpy(p + at, loader_log + log_start, log_take);
-			at += log_take;
-			p[at] = '\0';
-		}
-	}
-
-	write_len = (sizeof(struct klog_head) + at + 4095ULL) & ~4095ULL;
-	if (write_len > LOADER_PANIC_BUF_SIZE) {
-		write_len = LOADER_PANIC_BUF_SIZE;
-	}
-	if (write_len > sizeof(struct klog_head) + at) {
-		bzero(p + at, (size_t)(write_len - (sizeof(struct klog_head) + at)));
-	}
-
-	kh = (struct klog_head *)loader_panic_buf;
-	bzero(kh, sizeof(*kh));
-	kh->magic = KLOG_MAGIC;
-	kh->version = KLOG_VERSION;
-	kh->payload_bytes = at;
-	kh->timestamp = (uint64_t)secs;
-	kh->boot_counter = (uint32_t)loader_live.heartbeat;
-	kh->flags = flags;
-	kh->payload_crc = crc32(0, p, at);
-	kh->head_crc = crc32(0, kh, __builtin_offsetof(struct klog_head, head_crc));
-
-	(void)annibale_klog_write(loader_panic_buf, write_len);
+	(void)annibale_klog_write(loader_panic_buf, loader_log_compose(loader_panic_buf, reason, flags, ++loader_panic_sync_seq));
 
 	os_atomic_store(&loader_panic_sync_lock, 0, release);
 	__builtin_arm_wsr64("DAIF", daif);
@@ -1120,6 +1134,8 @@ hv_wdt_pet_NOW(void)
 	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
 }
 
+#include "loader_log_keep.inc"
+
 /* Every HV_WDT_PET_SECONDS: feed the watchdog if there is one, and show any watching loader a sign of life. */
 static void
 hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
@@ -1136,6 +1152,7 @@ hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	if (hv_wdt_enabled) {
 		hv_wdt_pet_NOW();
 	}
+	loader_log_keep_start();
 	if (++loader_live.heartbeat % MEMORY_REPORT_BEATS == 0) {
 		memory_report();
 	}

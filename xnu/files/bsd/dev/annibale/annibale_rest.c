@@ -138,26 +138,33 @@ annibale_rest_start(void)
 	}
 }
 
-static int
-chip_sleep_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+/* The text of kern.annibale.chip_sleep; its length. */
+size_t
+annibale_rest_line(char *text, size_t size)
 {
 	static const char *const names[ANNIBALE_BUSY_KINDS] = {
 		"display", "gpu", "camera", "video", "pcie", "speaker", "microphone", "ipa", "bluetooth", "soccp",
 		"modem", "infrared", "storage", "cable", "votes",
 	};
-	char text[512];
 	size_t n;
 
-	n = (size_t)scnprintf(text, sizeof(text), "slept %u; kept awake", busy_none);
+	n = (size_t)scnprintf(text, size, "slept %u; kept awake", busy_none);
 	for (unsigned i = 0; i < ANNIBALE_BUSY_KINDS; i++) {
 		if (busy_kept[i] != 0 || (busy_now >> i & 1u) != 0) {
-			n += (size_t)scnprintf(text + n, sizeof(text) - n, " %s%s %u", names[i],
+			n += (size_t)scnprintf(text + n, size - n, " %s%s %u", names[i],
 			    (busy_now >> i & 1u) != 0 ? "*" : "", busy_kept[i]);
 		}
 	}
-	n += (size_t)scnprintf(text + n, sizeof(text) - n, "; woken by");
-	n += psci_smp_wakers(text + n, sizeof(text) - n);
-	return SYSCTL_OUT(req, text, n + 1);
+	n += (size_t)scnprintf(text + n, size - n, "; woken by");
+	return n + psci_smp_wakers(text + n, size - n);
+}
+
+static int
+chip_sleep_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char text[512];
+
+	return SYSCTL_OUT(req, text, annibale_rest_line(text, sizeof(text)) + 1);
 }
 
 SYSCTL_DECL(_kern_annibale);

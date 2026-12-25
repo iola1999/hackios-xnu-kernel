@@ -501,6 +501,32 @@ dcs_check(thread_call_param_t, thread_call_param_t)
 }
 
 /*
+ * For boot-arg log_keep (osfmk/arm64/loader_log_keep.inc): what the panel says of itself, so that a screen that is
+ * dark can be told from a picture that is black. Mode 0x9c is a panel that is awake and on. Nothing with the screen off.
+ */
+extern "C" void MiniIOMobileFramebufferPanelNote(void);
+void
+MiniIOMobileFramebufferPanelNote(void)
+{
+	int32_t mode, level = -1;
+
+	if (dcs.lock == NULL) {
+		return;
+	}
+	IOLockLock(dcs.lock);
+	if (dcs.state == DCS_READY && dcs.canRead &&
+	    (still_paused() || __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) == 0)) {
+		mode = dcs_read(0x0a);
+		if (dcs.state == DCS_READY && dcs.canRead) {
+			level = dcs_read(0x52);
+		}
+		IOLog("MiniIOMobileFramebuffer: dcs: note: mode %#x, brightness %d, %#x written last; frame %u, flip %llu%s\n", mode,
+		    level, dcs.sent, dcs_frames(), flip.flips, still_paused() ? ", still" : "");
+	}
+	IOLockUnlock(dcs.lock);
+}
+
+/*
  * MiniAppleARMBacklight.cpp's bl_take, its lock held: VALUE (the panel's 5 to 0x1a5e) for the panel.
  * True when the panel takes the brightness (fb_dcs=4, the start's checks running or passed): then the
  * mixers leave the picture whole.
