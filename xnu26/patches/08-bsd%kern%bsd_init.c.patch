@@ -1,14 +1,15 @@
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index ffe7ce093987..a378d2748c98 100644
+index ffe7ce093987..78bbe95dbcec 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -146,6 +146,14 @@
+@@ -146,6 +146,15 @@
  #include <net/if_ether.h>               /* for ether_family_init() */
  #include <net/if_gif.h>                 /* for gif_init() */
  #include <miscfs/devfs/devfsdefs.h>     /* for devfs_kernel_mount() */
 +#include <sys/annibale_input.h>
 +#include <sys/annibale_audio.h>
 +#include <sys/annibale_nfc.h>
++#include <sys/annibale_fp.h>
 +#include <sys/annibale_virtio_blk.h>
 +#include <sys/annibale_sparse.h>
 +#if APFS
@@ -17,7 +18,7 @@ index ffe7ce093987..a378d2748c98 100644
  #include <vm/vm_kern.h>                 /* for kmem_suballoc() */
  #include <sys/proc_uuid_policy.h>       /* proc_uuid_policy_init() */
  #include <netinet/flow_divert.h>        /* flow_divert_init() */
-@@ -457,7 +465,12 @@ bsd_rooted_ramdisk(void)
+@@ -457,7 +466,12 @@ bsd_rooted_ramdisk(void)
  		panic("failed to allocate devpath string!");
  	}
  
@@ -31,7 +32,7 @@ index ffe7ce093987..a378d2748c98 100644
  		if (strncmp(dev_path, RAMDEV, strlen(RAMDEV)) == 0) {
  			is_ramdisk = true;
  		}
-@@ -498,7 +511,7 @@ bsd_init(void)
+@@ -498,7 +512,7 @@ bsd_init(void)
  	check_for_failure_injection(XNU_STAGE_BSD_INIT_START);
  #endif
  
@@ -40,7 +41,7 @@ index ffe7ce093987..a378d2748c98 100644
  
  #if DEBUG_BSDINIT
  #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
-@@ -698,6 +711,24 @@ bsd_init(void)
+@@ -698,6 +712,24 @@ bsd_init(void)
  	IOKitInitializeTime();
  
  	/* Initialize the file systems. */
@@ -65,13 +66,14 @@ index ffe7ce093987..a378d2748c98 100644
  	bsd_init_kprintf("calling vfsinit\n");
  	vfsinit();
  
-@@ -1002,6 +1033,15 @@ bsd_init(void)
+@@ -1002,6 +1034,16 @@ bsd_init(void)
  
  		bsd_init_kprintf("calling devfs_kernel_mount\n");
  		devfs_kernel_mount(mounthere);
 +		annibale_input_init();           /* /dev/annibale-touch */
 +		annibale_audio_init();           /* /dev/annibale-audio */
 +		annibale_nfc_init();             /* /dev/annibale-nfc (boot-arg nfc=1) */
++		annibale_fp_init();              /* /dev/annibale-fp (boot-arg mesa=1) */
 +		annibale_virtio_blk_init();      /* /dev/rvblk0, a disk image of the host (QEMU) */
 +		annibale_sparse_init();          /* /dev/rsp0, part of an image too big to hold */
 +#if APFS

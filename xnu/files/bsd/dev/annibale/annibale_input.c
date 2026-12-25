@@ -11,6 +11,7 @@
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <sys/proc.h>
+#include <sys/annibale_fp.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_llcc.h>
 #include <sys/systm.h>
@@ -327,6 +328,9 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 		count_fingers(type, finger);
 	}
 	lck_mtx_unlock(&touch_lock);
+	if (from_driver) {
+		annibale_fp_notify_touch(type, finger, x, y);
+	}
 	wakeup(&touch_queue);
 	annibale_cpufreq_touch();
 	if (type == ANNIBALE_TOUCH_DOWN) {

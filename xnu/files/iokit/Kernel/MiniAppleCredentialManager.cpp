@@ -36,6 +36,12 @@ acmVerifyPasscode(void * ctx __unused, const uint8_t * secret, size_t len)
 	return MiniAppleKeyStoreVerifyPasscode(secret, len);
 }
 
+static bool
+acmCanUseBiometry(void * ctx __unused)
+{
+	return MiniAppleKeyStoreCanUseBiometry();
+}
+
 static void
 acmFillRandom(void * ctx __unused, uint8_t * buf, size_t len)
 {
@@ -60,6 +66,7 @@ static const MiniACMCallbacks gACMCallbacks = {
 	.verify_passcode = acmVerifyPasscode,
 	.fill_random = acmFillRandom,
 	.log_unknown = acmLogUnknown,
+	.can_use_biometry = acmCanUseBiometry,
 };
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
@@ -303,6 +310,29 @@ MiniAppleCredentialManagerStashPassphrase(const uint8_t handle[16],
 	bool ok = mini_acm_stash_passphrase(gACMState, handle, purpose, secret, len);
 	IOLockUnlock(gACMLock);
 	return ok;
+}
+
+extern "C" bool
+MiniAppleCredentialManagerGrantBiometry(const uint8_t * ext_buf, size_t ext_len)
+{
+	if (gACMLock == NULL || gACMState == NULL) {
+		return false;
+	}
+	IOLockLock(gACMLock);
+	bool ok = mini_acm_grant_biometry(gACMState, &gACMCallbacks, NULL, ext_buf, ext_len);
+	IOLockUnlock(gACMLock);
+	return ok;
+}
+
+extern "C" void
+MiniAppleCredentialManagerClearAllBiometry(void)
+{
+	if (gACMLock == NULL || gACMState == NULL) {
+		return;
+	}
+	IOLockLock(gACMLock);
+	mini_acm_clear_all_biometry(gACMState);
+	IOLockUnlock(gACMLock);
 }
 
 void

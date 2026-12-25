@@ -31,6 +31,6 @@
 	"pcie_power=1 pcie_sleep_clock=board pcie_bdf=bd_p11.elf pcie_smps_hpm=1 pcie_bt_en=1 " \
 	"pcie_aop_pdc=1 pcie_rddm=1 wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_lpi=3 " \
 	"ufs_native_auto_hibern8=2 " \
-	"bt=4"
+	"bt=4 mesa=1"
 
 #endif /* _ANNIBALE_BOOT_DEFAULTS_H */

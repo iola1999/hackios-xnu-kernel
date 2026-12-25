@@ -21,6 +21,7 @@ struct TestEnv {
 	const char * passcode;
 	uint32_t rng_seq;
 	int unknown_count;
+	bool bio_allowed;
 };
 
 static bool cb_has_passcode(void * ctx) {
@@ -49,8 +50,12 @@ static void cb_log_unknown(void * ctx, uint8_t cmd_id, uint32_t sub, size_t len)
 	((TestEnv *)ctx)->unknown_count++;
 }
 
+static bool cb_can_use_biometry(void * ctx) {
+	return ((TestEnv *)ctx)->bio_allowed;
+}
+
 static const MiniACMCallbacks kCB = {
-	cb_has_passcode, cb_verify_passcode, cb_fill_random, cb_log_unknown
+	cb_has_passcode, cb_verify_passcode, cb_fill_random, cb_log_unknown, cb_can_use_biometry
 };
 
 static size_t build_cmd(uint8_t * dst, uint8_t cmd_id, const void * payload, size_t plen) {
@@ -99,7 +104,7 @@ static size_t build_verify_policy(uint8_t * dst, const uint8_t handle[16],
 int main(void) {
 	MiniACMState st;
 	mini_acm_init(&st);
-	TestEnv env = { false, "", 0x10, 0 };
+	TestEnv env = { false, "", 0x10, 0, true };
 
 	uint8_t req[4096], resp[4096];
 	size_t rlen, olen;
@@ -429,6 +434,73 @@ int main(void) {
 	rlen = build_cmd(req, kACMCmdGetData, seedRequest, sizeof(seedRequest));
 	olen = sizeof(resp);
 	assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen) == kACMStatusNotFound);
+
+	/* 11. Biometric grant, policy evaluation, ACL verification, BFU rejection, and revocation */
+	{
+		MiniACMState bst;
+		mini_acm_init(&bst);
+		TestEnv benv = { false, "123456", 0x40, 0, true };
+		uint8_t bh[16];
+		rlen = build_cmd(req, kACMCmdContextCreateV2, NULL, 0);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0 && olen == 21);
+		memcpy(bh, resp, 16);
+
+		/* Grant rejected when no passcode or bio_allowed == false (BFU / backoff) */
+		assert(!mini_acm_grant_biometry(&bst, &kCB, &benv, bh, 16));
+		benv.has_passcode = true;
+		benv.bio_allowed = false;
+		assert(!mini_acm_grant_biometry(&bst, &kCB, &benv, bh, 16));
+
+		/* Grant succeeds when unlocked_since_boot & passcode set (including wrapped external form) */
+		benv.bio_allowed = true;
+		uint8_t wrapped_ext[32] = { 0xAA, 0xBB, 0xCC, 0xDD };
+		memcpy(wrapped_ext + 4, bh, 16);
+		assert(mini_acm_grant_biometry(&bst, &kCB, &benv, wrapped_ext, sizeof(wrapped_ext)));
+
+		/* Satisfies DeviceOwnerAuthenticationWithBiometrics (221B requirement, state = Satisfied) */
+		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthenticationWithBiometrics", 0, 0);
+		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 4 + 16 + 221 && mini_acm_rd32(resp + 0) == 1);
+		assert(mini_acm_rd32(resp + 4) == kACMReqBiometryMatched);
+		assert(mini_acm_rd32(resp + 8) == kACMReqStateSatisfied);
+
+		/* Satisfies DeviceOwnerAuthentication without stashed passphrase */
+		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthentication", 0, 0);
+		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 4 + 16 + 221 && mini_acm_rd32(resp + 0) == 1);
+
+		/* Satisfies VerifyAclConstraintForOp (cmd 32) */
+		uint8_t acl32[16 + 4 + 1 + 4 + 4 + 1 + 4 + 4] = {};
+		memcpy(acl32, bh, 16);
+		mini_acm_wr32(acl32 + 16, 1);
+		acl32[20] = 0x02;
+		mini_acm_wr32(acl32 + 21, 4);
+		memcpy(acl32 + 25, "dacl", 4);
+		rlen = build_cmd(req, kACMCmdVerifyAclConstraintForOp, acl32, sizeof(acl32));
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 24 && mini_acm_rd32(resp) == 1);
+
+		/* If device enters backoff / BFU after grant, verification rejects immediately */
+		benv.bio_allowed = false;
+		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0 && mini_acm_rd32(resp) == 0);
+		benv.bio_allowed = true;
+
+		/* Revocation clears all context grants */
+		mini_acm_clear_all_biometry(&bst);
+		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthenticationWithBiometrics", 0, 0);
+		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(mini_acm_rd32(resp + 0) == 0 && mini_acm_rd32(resp + 8) == kACMReqStateUnsatisfied);
+	}
 
 	printf("test-mini-acm: all assertions passed\n");
 	return 0;

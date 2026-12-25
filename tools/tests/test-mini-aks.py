@@ -285,6 +285,83 @@ int main(void) {
 	mini_aks_wr32le(packed + 16, 16);
 	assert(!mini_aks_unpack_verify_buf(packed, sizeof(packed), &sec, &slen, &handleBytes, &handleLen));
 
+	/* 10. BioUnlocked (sls = 7, ss |= 0x10) two-stage handshake and strict policy envelope */
+	{
+		MiniAKSState bio;
+		mini_aks_init(&bio);
+		assert(mini_aks_get_system(&bio, true, &handle) == kMiniAKSReturnNotFound);
+		assert(mini_aks_get_system(&bio, true, &handle) == 0 && handle == 0);
+		/* Cannot arm BioUnlocked when no passcode is configured */
+		assert(!mini_aks_arm_bio_unlock(&bio, 100, 30, &changed) && !changed);
+
+		/* Configure passcode "246810" and save blob */
+		assert(mini_aks_change_secret(&bio, 0, NULL, 0, (const uint8_t *)"246810", 6, 100, &kCB, NULL, &temp) == 0);
+		uint8_t bblob[512];
+		size_t bblen = sizeof(bblob);
+		assert(mini_aks_save_bag(&bio, temp, bblob, &bblen) == 0);
+		assert(mini_aks_set_system(&bio, temp, 0, (const uint8_t *)"246810", 6, &changed) == 0);
+		assert(mini_aks_unload_bag(&bio, temp) == 0);
+
+		/* Cannot arm BioUnlocked when device is already unlocked */
+		assert(!mini_aks_arm_bio_unlock(&bio, 101, 30, &changed) && !changed);
+
+		/* Simulate fresh reboot (BFU: unlocked_since_boot == false) -> MUST reject BioUnlocked */
+		MiniAKSState bfu;
+		mini_aks_init(&bfu);
+		assert(mini_aks_get_system(&bfu, true, &handle) == kMiniAKSReturnNotFound);
+		assert(mini_aks_load_bag(&bfu, bblob, bblen, &loaded) == 0);
+		assert(mini_aks_set_system(&bfu, loaded, 0, NULL, 0, &changed) == 0);
+		assert(mini_aks_unload_bag(&bfu, loaded) == 0);
+		assert(!bfu.bags[0].unlocked_since_boot && bfu.bags[0].locked);
+		assert(!mini_aks_can_use_biometry(&bfu, 10));
+		assert(!mini_aks_arm_bio_unlock(&bfu, 10, 30, &changed) && !changed);
+		assert(mini_aks_unlock_device(&bfu, 0, NULL, 0, 10, &changed) == kMiniAKSReturnBadPassword);
+
+		/* First unlock with passcode succeeds, then lock -> BioUnlocked arms (sls = 7, ss |= 0x10) */
+		assert(mini_aks_unlock_device(&bfu, 0, (const uint8_t *)"246810", 6, 12, &changed) == 0 && changed);
+		assert(mini_aks_lock_device(&bfu, 0, true, 15, &changed) == 0 && changed);
+		assert(mini_aks_arm_bio_unlock(&bfu, 20, 30, &changed) && changed);
+		assert(mini_aks_compute_lock_state(&bfu.bags[0], 25) == kMiniAKSLockBioUnlocked);
+		assert(mini_aks_compute_state_flags(&bfu.bags[0], 25) ==
+		    (kMiniAKSStateLocked | kMiniAKSStateBeenUnlocked | kMiniAKSStateMesaToken));
+		der_len = mini_aks_encode_device_state(&bfu.bags[0], 25, der, sizeof(der));
+		assert(find_der_val(der, der_len, "sls") == 7);
+		assert((find_der_val(der, der_len, "ss") & kMiniAKSStateMesaToken) != 0);
+
+		/* Stage 2: nil-passcode unlock consumes BioUnlocked one-shot -> sls = 0, ss = BeenUnlocked */
+		assert(mini_aks_unlock_device(&bfu, 0, NULL, 0, 26, &changed) == 0 && changed);
+		assert(!bfu.bags[0].locked && !bfu.bags[0].bio_unlocked);
+		assert(mini_aks_compute_lock_state(&bfu.bags[0], 26) == kMiniAKSLockUnlocked);
+		assert(mini_aks_compute_state_flags(&bfu.bags[0], 26) == kMiniAKSStateBeenUnlocked);
+
+		/* Replay test: re-lock without new fingerprint match rejects nil-passcode unlock */
+		assert(mini_aks_lock_device(&bfu, 0, true, 27, &changed) == 0 && changed);
+		assert(mini_aks_unlock_device(&bfu, 0, NULL, 0, 28, &changed) == kMiniAKSReturnBadPassword);
+
+		/* TTL expiry test: BioUnlocked expires at now >= deadline (30 + 30 = 60) -> reverts to sls = 1 */
+		assert(mini_aks_arm_bio_unlock(&bfu, 30, 30, &changed) && changed);
+		assert(mini_aks_compute_lock_state(&bfu.bags[0], 59) == kMiniAKSLockBioUnlocked);
+		assert(mini_aks_compute_lock_state(&bfu.bags[0], 60) == kMiniAKSLockLocked);
+		assert(mini_aks_unlock_device(&bfu, 0, NULL, 0, 60, &changed) == kMiniAKSReturnBadPassword);
+
+		/* Drop & lock revocation test */
+		assert(mini_aks_arm_bio_unlock(&bfu, 70, 30, &changed) && changed);
+		mini_aks_drop_bio_unlock(&bfu, &changed);
+		assert(changed && mini_aks_compute_lock_state(&bfu.bags[0], 71) == kMiniAKSLockLocked);
+		assert(mini_aks_arm_bio_unlock(&bfu, 72, 30, &changed) && changed);
+		assert(mini_aks_lock_device(&bfu, 0, true, 73, &changed) == 0 && changed);
+		assert(mini_aks_compute_lock_state(&bfu.bags[0], 73) == kMiniAKSLockLocked);
+
+		/* Backoff & threshold rejection test */
+		bfu.bags[0].failed_attempts = 4;
+		assert(mini_aks_unlock_device(&bfu, 0, (const uint8_t *)"000000", 6, 80, &changed) == kMiniAKSReturnBadPassword);
+		assert(mini_aks_backoff_remaining(&bfu.bags[0], 85) > 0);
+		assert(!mini_aks_arm_bio_unlock(&bfu, 85, 30, &changed));
+		bfu.bags[0].backoff_until = 0;
+		bfu.bags[0].max_unlock_attempts = 5;
+		assert(!mini_aks_arm_bio_unlock(&bfu, 150, 30, &changed));
+	}
+
 	printf("test-mini-aks: all assertions passed\n");
 	return 0;
 }

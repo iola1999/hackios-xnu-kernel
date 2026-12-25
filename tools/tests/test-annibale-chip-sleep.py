@@ -63,9 +63,10 @@ static bool (*ask)(bool *), soon;
 static bool may(void) { soon = false; return ask(&soon); }
 static void (*woken)(void);
 void annibale_haptic_panel(void) {}
-static unsigned nfc_panel_calls;
-static bool nfc_panel_last;
+static unsigned nfc_panel_calls, fp_panel_calls;
+static bool nfc_panel_last, fp_panel_last;
 void annibale_nfc_panel(bool on) { nfc_panel_calls++; nfc_panel_last = on; }
+void annibale_fp_panel(bool on) { fp_panel_calls++; fp_panel_last = on; }
 bool annibale_ufs_at_rest(void) { return ufs_rests; }
 int annibale_battery_external(void) { return external; }
 bool loader_live_usb_rests(void) { return loader_rests; }
@@ -100,9 +101,9 @@ int main(void)
 
     /* the loops: their own time with the panel on; with it off the common beat, and the panel ends the wait */
     annibale_panel_power(true); assert(annibale_rest_deadline(20, 1000) == now + 20 * NSEC_PER_MSEC);
-    assert(nfc_panel_calls == 1 && nfc_panel_last == true);
+    assert(nfc_panel_calls == 1 && nfc_panel_last == true && fp_panel_calls == 1 && fp_panel_last == true);
     annibale_panel_power(false); uint64_t d = annibale_rest_deadline(20, 1000);
-    assert(nfc_panel_calls == 2 && nfc_panel_last == false);
+    assert(nfc_panel_calls == 2 && nfc_panel_last == false && fp_panel_calls == 2 && fp_panel_last == false);
     assert(d % (250 * NSEC_PER_MSEC) == 0 && d >= now + 1000 * NSEC_PER_MSEC && d < now + 1250 * NSEC_PER_MSEC);
     annibale_rest(20, 1000); assert(waits == 1 && blocks == 1 && deadline == d);
     on_meanwhile = true; annibale_rest(20, 1000); assert(clears == 1 && blocks == 1);

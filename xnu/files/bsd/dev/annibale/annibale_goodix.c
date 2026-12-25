@@ -29,6 +29,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/annibale_fp.h>
 #include <sys/annibale_rpmh.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_rest.h>
@@ -199,8 +200,13 @@ goodix_probe(bool verbose)
 #define GOODIX_CMD_GESTURE      0xa6            /* data: a bit clear for each gesture to look for */
 #define GOODIX_ONLY_SINGLE_TAP  0xefff
 #define GOODIX_CMD_HIGH_RATE    0xc0            /* data 1: report 480 times a second instead of 240 (Xiaomi's game mode) */
+#define GOODIX_CMD_FOD_ATTN     0xd2            /* GT9916K ATTN -> QFS4008 INTR2/TIC line (goodix_core brl_fod_attn) */
+#define GOODIX_FOD_ATTN_PRESS   0x04            /* fod area down: drive ATTN high */
+#define GOODIX_FOD_ATTN_RELEASE 0x05            /* fod area up / after reset: drive ATTN low */
 #define GOODIX_ACK_OK           0x80
 #define GOODIX_ACK_BUSY         0x02
+
+static bool fod_attn_high;
 
 static bool
 goodix_command(uint8_t command, uint16_t data, unsigned data_bytes)
@@ -230,6 +236,7 @@ goodix_command(uint8_t command, uint16_t data, unsigned data_bytes)
 				return false;
 			}
 			if (answer[1] == GOODIX_ACK_OK) {
+				sleep_ms(4);    /* brl_send_cmd usleep_range(4000, 4100) settle */
 				return true;
 			}
 			sleep_ms(1);
@@ -239,6 +246,20 @@ goodix_command(uint8_t command, uint16_t data, unsigned data_bytes)
 		}
 	}
 	return false;
+}
+
+static void
+goodix_sync_fod_attn(bool want_high)
+{
+	if (fod_attn_high == want_high) {
+		return;
+	}
+	uint16_t mode = want_high ? GOODIX_FOD_ATTN_PRESS : GOODIX_FOD_ATTN_RELEASE;
+	if (!goodix_command(GOODIX_CMD_FOD_ATTN, mode, 1)) {
+		printf("goodix: fod_attn %u was not acknowledged\n", mode);
+		return;
+	}
+	fod_attn_high = want_high;
 }
 
 /* Xiaomi GT9916K THP firmware needs raw frames disabled before coordinates are enabled. */
@@ -255,6 +276,8 @@ goodix_start(void)
 	if (!goodix_coordinate_mode()) {
 		return false;
 	}
+	fod_attn_high = false;
+	(void)goodix_command(GOODIX_CMD_FOD_ATTN, GOODIX_FOD_ATTN_RELEASE, 1);
 	if (twice_the_rate) {
 		bool done = goodix_command(GOODIX_CMD_HIGH_RATE, 1, 1);
 
@@ -280,6 +303,11 @@ static void
 goodix_report(const uint8_t *touches, uint32_t count)
 {
 	static unsigned shown;
+	struct {
+		uint32_t type, id, x, y;
+	} pending[2 * GOODIX_MAX_TOUCHES];
+	unsigned npending = 0;
+	bool fod_down = false;
 
 	for (int i = 0; i < GOODIX_MAX_TOUCHES; i++) {
 		contact[i].seen = false;
@@ -310,9 +338,9 @@ goodix_report(const uint8_t *touches, uint32_t count)
 		contact[id].seen = true;
 		contact[id].missed = 0;
 		if (!contact[id].down) {
-			annibale_touch_post(ANNIBALE_TOUCH_DOWN, id, x, y);
+			pending[npending++] = (typeof(pending[0])){ ANNIBALE_TOUCH_DOWN, id, x, y };
 		} else if (contact[id].x != x || contact[id].y != y) {
-			annibale_touch_post(ANNIBALE_TOUCH_MOVE, id, x, y);
+			pending[npending++] = (typeof(pending[0])){ ANNIBALE_TOUCH_MOVE, id, x, y };
 		}
 		contact[id].down = true;
 		contact[id].x = x;
@@ -324,9 +352,24 @@ goodix_report(const uint8_t *touches, uint32_t count)
 			if (++contact[id].missed >= 2) {
 				contact[id].down = false;
 				contact[id].missed = 0;
-				annibale_touch_post(ANNIBALE_TOUCH_UP, id, contact[id].x, contact[id].y);
+				pending[npending++] = (typeof(pending[0])){
+				    ANNIBALE_TOUCH_UP, id, contact[id].x, contact[id].y
+				};
 			}
 		}
+		if (contact[id].down && !fod_down) {
+			uint32_t px = 0, py = 0;
+
+			annibale_fp_norm_to_px(contact[id].x, contact[id].y, &px, &py);
+			if (annibale_fp_px_in_fod_box(px, py)) {
+				fod_down = true;
+			}
+		}
+	}
+	/* Drive GT9916K ATTN -> QFS4008 INTR2/TIC before waking annibale_fp via annibale_touch_post. */
+	goodix_sync_fod_attn(fod_down);
+	for (unsigned i = 0; i < npending; i++) {
+		annibale_touch_post(pending[i].type, pending[i].id, pending[i].x, pending[i].y);
 	}
 }
 
@@ -710,6 +753,7 @@ goodix_rest(void)
 			annibale_touch_post(ANNIBALE_TOUCH_UP, id, contact[id].x, contact[id].y);
 		}
 	}
+	goodix_sync_fod_attn(false);
 	while ((mode = mode_wanted()) != ANNIBALE_TOUCH_MODE_ON) {
 		uint32_t rung = __atomic_load_n(&int_rung, __ATOMIC_ACQUIRE);
 

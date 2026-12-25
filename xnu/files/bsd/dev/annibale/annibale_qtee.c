@@ -92,9 +92,10 @@ extern int annibale_ufs_part_read(const char *part_name, uint64_t offset, void *
 #define QTEE_ALIGN8(x)          (((x) + 7u) & ~7u)
 
 /* Page-aligned shared memory sizes (multiples of both 4 KB and 16 KB XNU pages). */
-#define QTEE_MSG_BUF_SIZE       16384u
+#define QTEE_MSG_BUF_SIZE       65536u
 #define QTEE_LISTENER_BUF_SIZE  65536u
-#define QTEE_MAX_CALLBACKS      256u
+#define QTEE_NUM_LISTENERS      4u
+#define QTEE_MAX_CALLBACKS      4096u
 #define QTEE_MAX_ARGS           16u
 
 struct qtee_msg_hdr {
@@ -144,8 +145,95 @@ struct qtee_listener {
 	bool active;
 };
 
-/* Include listeners (RPMB, persist ext4 VFS FS, TIME). */
+/* Include listeners (RPMB, persist ext4 VFS FS, TIME) and APFS overlay helpers. */
 #include "annibale_qtee_fs.inc"
+#include "annibale_qtee_persist.inc"
+
+/* ---- TIME listener (lid 0x0b, libdrmtime.so contract) ---- */
+
+static void
+qtee_unix_to_tm(uint64_t sec, int32_t tm_out[9])
+{
+	int64_t days = (int64_t)(sec / 86400ULL);
+	int32_t rem = (int32_t)(sec % 86400ULL);
+	int64_t z = days + 719468LL;
+	int64_t era = (z >= 0 ? z : z - 146096LL) / 146097LL;
+	uint32_t doe = (uint32_t)(z - era * 146097LL);
+	uint32_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+	int64_t y = (int64_t)yoe + era * 400LL;
+	uint32_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+	uint32_t mp = (5u * doy + 2u) / 153u;
+	uint32_t d = doy - (153u * mp + 2u) / 5u + 1u;
+	uint32_t m = mp < 10u ? mp + 3u : mp - 9u;
+	if (m <= 2u) {
+		y++;
+	}
+	bool leap = (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
+	uint32_t yday = (m >= 3u) ? (doy + (leap ? 60u : 59u)) : (doy - 306u);
+
+	tm_out[0] = rem % 60;
+	tm_out[1] = (rem / 60) % 60;
+	tm_out[2] = rem / 3600;
+	tm_out[3] = (int32_t)d;
+	tm_out[4] = (int32_t)(m - 1u);
+	tm_out[5] = (int32_t)(y - 1900);
+	tm_out[6] = (int32_t)((days + 4LL) % 7LL);
+	tm_out[7] = (int32_t)yday;
+	tm_out[8] = 0;
+}
+
+static void
+qtee_listener_dispatch_time(uint8_t *buf, size_t buf_len)
+{
+	uint32_t cmd = qtee_rd_u32(buf);
+	clock_sec_t sec = 0;
+	clock_nsec_t nsec = 0;
+
+	if (buf_len < 64u) {
+		return;
+	}
+	qtee_time_ops++;
+	clock_get_calendar_nanotime(&sec, &nsec);
+
+	switch (cmd) {
+	case 0x302u:
+		qtee_wr_u32(buf + 0, 0);
+		qtee_wr_u32(buf + 4, (uint32_t)sec);
+		qtee_wr_u32(buf + 8, 0);
+		qtee_wr_i32(buf + 12, 0);
+		return;
+	case 0x303u: {
+		int32_t tm[9];
+		qtee_unix_to_tm((uint64_t)sec, tm);
+		qtee_wr_u32(buf + 0, 0);
+		for (int i = 0; i < 9; i++) {
+			qtee_wr_i32(buf + 4 + i * 4, tm[i]);
+		}
+		qtee_wr_i32(buf + 40, 0);
+		return;
+	}
+	case 0x304u:
+		qtee_wr_u32(buf + 0, 0);
+		qtee_wr_u64(buf + 4, (uint64_t)sec * 1000ULL + (uint64_t)(nsec / 1000000u));
+		return;
+	case 0x305u:
+		qtee_wr_u32(buf + 0, 0);
+		qtee_wr_u32(buf + 4, (uint32_t)sec);
+		qtee_wr_u32(buf + 8, (uint32_t)nsec);
+		qtee_wr_i32(buf + 12, 0);
+		return;
+	case 0x306u:
+		qtee_wr_u32(buf + 0, 0);
+		qtee_wr_i32(buf + 4, 0);
+		return;
+	default:
+		qtee_wr_u32(buf + 0, 0);
+		qtee_wr_i32(buf + 4, -1);
+		return;
+	}
+}
+
+static bool qtee_dyn_region_map_info(uint16_t objid, uint64_t *pa_out, uint64_t *len_out, uint32_t *map_h_out);
 
 static LCK_GRP_DECLARE(qtee_lck_grp, "annibale-qtee");
 static LCK_MTX_DECLARE(qtee_lock, &qtee_lck_grp);
@@ -167,10 +255,11 @@ static uint64_t qtee_pfm_calls;
 static uint64_t qtee_pfm_ok;
 static uint64_t qtee_pfm_err;
 
-static struct qtee_listener qtee_listeners[3] = {
+static struct qtee_listener qtee_listeners[QTEE_NUM_LISTENERS] = {
 	{ .lid = 0x2000u, .name = "rpmb", .dispatch = qtee_listener_dispatch_rpmb },
 	{ .lid = 0x000au, .name = "fs",   .dispatch = qtee_listener_dispatch_fs },
 	{ .lid = 0x000bu, .name = "time", .dispatch = qtee_listener_dispatch_time },
+	{ .lid = 0x7000u, .name = "gpfs", .dispatch = qtee_listener_dispatch_gpfs },
 };
 
 SYSCTL_DECL(_kern_annibale);
@@ -186,6 +275,8 @@ SYSCTL_QUAD(_kern_annibale, OID_AUTO, qtee_rpmb_ops, CTLFLAG_RD | CTLFLAG_LOCKED
     &qtee_rpmb_ops, "QTEE RPMB listener operations");
 SYSCTL_QUAD(_kern_annibale, OID_AUTO, qtee_fs_ops, CTLFLAG_RD | CTLFLAG_LOCKED,
     &qtee_fs_ops, "QTEE FS listener operations");
+SYSCTL_QUAD(_kern_annibale, OID_AUTO, qtee_gpfs_ops, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &qtee_gpfs_ops, "QTEE GPFS listener operations");
 SYSCTL_QUAD(_kern_annibale, OID_AUTO, qtee_time_ops, CTLFLAG_RD | CTLFLAG_LOCKED,
     &qtee_time_ops, "QTEE TIME listener operations");
 
@@ -381,20 +472,33 @@ qtee_handle_inbound_cb(void)
 			uint32_t rgn_h = (uint32_t)cb->args[1].handle;
 			uint16_t rgn_idx = QTEE_HANDLE_OBJID(rgn_h);
 			if (!QTEE_HANDLE_IS_LOCAL(rgn_h) || QTEE_HANDLE_SRVR(rgn_h) != QTEE_MEM_RGN_SRVR_ID ||
-			    rgn_idx < 1u || rgn_idx > 3u) {
+			    rgn_idx < 1u) {
 				cb->result = QTEE_OBJ_ERR_BADOBJ;
 				return;
 			}
-			struct qtee_listener *l = &qtee_listeners[rgn_idx - 1u];
+			uint64_t rgn_pa = 0;
+			uint64_t rgn_len = 0;
+			uint32_t map_h = 0;
+			if (rgn_idx <= QTEE_NUM_LISTENERS) {
+				struct qtee_listener *l = &qtee_listeners[rgn_idx - 1u];
+				rgn_pa = l->shm.pa;
+				rgn_len = l->shm.size;
+				map_h = l->mem_map_handle;
+			} else {
+				if (!qtee_dyn_region_map_info(rgn_idx, &rgn_pa, &rgn_len, &map_h)) {
+					cb->result = QTEE_OBJ_ERR_BADOBJ;
+					return;
+				}
+			}
 			struct qtee_map_info info;
-			info.paddr = l->shm.pa;
-			info.len = l->shm.size;
+			info.paddr = rgn_pa;
+			info.len = rgn_len;
 			info.perms = QTEE_PERM_RW;
 			memcpy(qtee_out_shm.va + cb->args[0].b.offset, &info, sizeof(info));
-			cb->args[2].handle = (int32_t)l->mem_map_handle;
+			cb->args[2].handle = (int32_t)map_h;
 			cb->result = QTEE_OBJ_OK;
-			printf("qtee: cb MAP_REGION lid=%#x pa=%#llx sz=%zu -> map=%#x\n",
-			    l->lid, (unsigned long long)l->shm.pa, l->shm.size, l->mem_map_handle);
+			printf("qtee: cb MAP_REGION objid=%u pa=%#llx sz=%llu -> map=%#x\n",
+			    rgn_idx, (unsigned long long)rgn_pa, (unsigned long long)rgn_len, map_h);
 			return;
 		}
 		case 1u: /* YIELD */
@@ -423,7 +527,7 @@ qtee_handle_inbound_cb(void)
 		return;
 	}
 
-	if (srvr == QTEE_CBOBJ_SRVR_ID && objid >= 1u && objid <= 3u) {
+	if (srvr == QTEE_CBOBJ_SRVR_ID && objid >= 1u && objid <= QTEE_NUM_LISTENERS) {
 		struct qtee_listener *l = &qtee_listeners[objid - 1u];
 		if (op == 0u) {
 			FlushPoC_DcacheRegion((vm_offset_t)l->shm.va, l->shm.size);
@@ -661,8 +765,8 @@ annibale_qtee_init(void)
 		return env_err;
 	}
 
-	/* 2. Register QSEE listeners: RPMB (0x2000), FS (0x0a), TIME (0x0b). */
-	for (uint32_t i = 0; i < 3u; i++) {
+	/* 2. Register QSEE listeners: RPMB (0x2000), FS (0x0a), TIME (0x0b), GPFS (0x7000). */
+	for (uint32_t i = 0; i < QTEE_NUM_LISTENERS; i++) {
 		struct qtee_listener *l = &qtee_listeners[i];
 		if (l->active) {
 			continue;
@@ -881,4 +985,141 @@ out:
 		*res_out = r;
 	}
 	return r.owner;
+}
+
+int
+annibale_qtee_vfs_load_apfs(void)
+{
+	lck_mtx_lock(&qtee_persist_lock);
+	if (qtee_apfs_loaded) {
+		lck_mtx_unlock(&qtee_persist_lock);
+		return 0;
+	}
+	vfs_context_t ctx = vfs_context_kernel();
+	vnode_t dir_vp = NULLVP;
+	int err = vnode_lookup(QTEE_PERSIST_DIR_PATH, VNODE_LOOKUP_NOFOLLOW_ANY, &dir_vp, ctx);
+	if (err != 0) {
+		lck_mtx_unlock(&qtee_persist_lock);
+		return err;
+	}
+	bool is_dir = vnode_isdir(dir_vp);
+	vnode_put(dir_vp);
+	if (!is_dir) {
+		lck_mtx_unlock(&qtee_persist_lock);
+		return ENOTDIR;
+	}
+
+	lck_mtx_lock(&qtee_lock);
+	qtee_vfs_seed_from_persist();
+	lck_mtx_unlock(&qtee_lock);
+
+	qtee_apfs_load_pair(1, QTEE_PERSIST_OVL_A, QTEE_PERSIST_OVL_B, &qtee_lock);
+	qtee_apfs_load_pair(0, QTEE_PERSIST_SFS_A, QTEE_PERSIST_SFS_B, &qtee_lock);
+
+	lck_mtx_lock(&qtee_lock);
+	qtee_sfs_dirty = false;
+	qtee_ovl_dirty = false;
+	lck_mtx_unlock(&qtee_lock);
+	qtee_apfs_loaded = true;
+	lck_mtx_unlock(&qtee_persist_lock);
+	return 0;
+}
+
+int
+annibale_qtee_vfs_flush_apfs(void)
+{
+	int err = 0;
+
+	lck_mtx_lock(&qtee_persist_lock);
+	uint8_t *sfs_blob = NULL, *ovl_blob = NULL;
+	size_t sfs_len = 0, ovl_len = 0;
+	uint64_t next_sfs_gen = 0, next_ovl_gen = 0;
+
+	lck_mtx_lock(&qtee_lock);
+	if (qtee_sfs_dirty) {
+		next_sfs_gen = qtee_sfs_gen + 1u;
+		sfs_blob = qtee_vfs_serialize_tree_locked(0, next_sfs_gen, &sfs_len);
+		if (sfs_blob != NULL) {
+			qtee_sfs_dirty = false;
+		}
+	}
+	if (qtee_ovl_dirty) {
+		next_ovl_gen = qtee_ovl_gen + 1u;
+		ovl_blob = qtee_vfs_serialize_tree_locked(1, next_ovl_gen, &ovl_len);
+		if (ovl_blob != NULL) {
+			qtee_ovl_dirty = false;
+		}
+	}
+	lck_mtx_unlock(&qtee_lock);
+
+	if (sfs_blob != NULL) {
+		const char *dst = ((next_sfs_gen & 1u) != 0) ? QTEE_PERSIST_SFS_A : QTEE_PERSIST_SFS_B;
+		int we = qtee_apfs_write_blob(dst, sfs_blob, sfs_len);
+		kfree_data(sfs_blob, sfs_len);
+		lck_mtx_lock(&qtee_lock);
+		if (we == 0) {
+			qtee_sfs_gen = next_sfs_gen;
+		} else {
+			printf("qtee: apfs write %s (%zu B) failed: %d\n", dst, sfs_len, we);
+			qtee_sfs_dirty = true;
+			err = we;
+		}
+		lck_mtx_unlock(&qtee_lock);
+	}
+	if (ovl_blob != NULL) {
+		const char *dst = ((next_ovl_gen & 1u) != 0) ? QTEE_PERSIST_OVL_A : QTEE_PERSIST_OVL_B;
+		int we = qtee_apfs_write_blob(dst, ovl_blob, ovl_len);
+		kfree_data(ovl_blob, ovl_len);
+		lck_mtx_lock(&qtee_lock);
+		if (we == 0) {
+			qtee_ovl_gen = next_ovl_gen;
+		} else {
+			printf("qtee: apfs write %s (%zu B) failed: %d\n", dst, ovl_len, we);
+			qtee_ovl_dirty = true;
+			if (err == 0) {
+				err = we;
+			}
+		}
+		lck_mtx_unlock(&qtee_lock);
+	}
+	lck_mtx_unlock(&qtee_persist_lock);
+	return err;
+}
+
+bool
+annibale_qtee_vfs_has_bge_bins(void)
+{
+	static const char *const bins[4] = {
+		"/persist/fingerprint/meta/bge_00000000.dat",
+		"/persist/fingerprint/meta/bge_00000100.dat",
+		"/persist/fingerprint/meta/bge_00000200.dat",
+		"/persist/fingerprint/meta/bge_00000300.dat",
+	};
+	bool ok = true;
+
+	lck_mtx_lock(&qtee_lock);
+	for (uint32_t i = 0; i < 4u; i++) {
+		int idx = qtee_vfs_find(bins[i]);
+		if (idx < 0 || qtee_vfs_nodes[idx].is_dir || qtee_vfs_nodes[idx].size == 0) {
+			ok = false;
+			break;
+		}
+	}
+	lck_mtx_unlock(&qtee_lock);
+	return ok;
+}
+
+#include "annibale_qtee_compat.inc"
+
+static bool
+qtee_dyn_region_map_info(uint16_t objid, uint64_t *pa_out, uint64_t *len_out, uint32_t *map_h_out)
+{
+	struct qtee_dyn_region *dr = qtee_dyn_region_by_objid(objid);
+	if (dr == NULL) {
+		return false;
+	}
+	*pa_out = dr->shm.pa;
+	*len_out = dr->shm.size;
+	*map_h_out = dr->mem_map_handle;
+	return true;
 }

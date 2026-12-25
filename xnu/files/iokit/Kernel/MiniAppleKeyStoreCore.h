@@ -35,6 +35,7 @@ enum {
 	kMiniAKSStateNoPin          = 0x0002u,
 	kMiniAKSStateBeenUnlocked   = 0x0004u,
 	kMiniAKSStateThreshold      = 0x0008u,
+	kMiniAKSStateMesaToken      = 0x0010u,
 };
 
 enum {
@@ -47,6 +48,7 @@ enum {
 	kMiniAKSLockLocked          = 1u,
 	kMiniAKSLockLocking         = 2u,
 	kMiniAKSLockDisabled        = 3u,
+	kMiniAKSLockBioUnlocked     = 7u,
 };
 
 enum {
@@ -65,6 +67,7 @@ struct MiniAKSBag {
 	bool     locked;
 	bool     unlocked_since_boot;
 	bool     locking_pending;
+	bool     bio_unlocked;
 	uint32_t generation;
 	uint8_t  uuid[16];
 	uint8_t  salt[16];
@@ -76,6 +79,7 @@ struct MiniAKSBag {
 	uint32_t backoff_delay;
 	uint64_t backoff_until;
 	uint64_t lock_deadline;
+	uint64_t bio_unlock_deadline;
 };
 
 struct MiniAKSState {
@@ -565,6 +569,14 @@ mini_aks_refresh_timers(MiniAKSBag * bag, uint64_t now_sec)
 	if (bag->backoff_until != 0 && now_sec >= bag->backoff_until) {
 		bag->backoff_until = 0;
 	}
+	if (bag->bio_unlocked &&
+	    (!bag->has_passcode || !bag->locked || !bag->unlocked_since_boot ||
+	     now_sec >= bag->bio_unlock_deadline ||
+	     bag->backoff_until > now_sec ||
+	     (bag->max_unlock_attempts > 0 && bag->failed_attempts >= bag->max_unlock_attempts))) {
+		bag->bio_unlocked = false;
+		bag->bio_unlock_deadline = 0;
+	}
 }
 
 static inline uint64_t
@@ -599,6 +611,8 @@ static inline void
 mini_aks_set_bag_secret(MiniAKSBag * bag, const uint8_t * secret, size_t len,
     const MiniAKSCallbacks * cb, void * cb_ctx)
 {
+	bag->bio_unlocked = false;
+	bag->bio_unlock_deadline = 0;
 	if (secret == NULL || len == 0) {
 		bag->has_passcode = false;
 		bag->locked = false;
@@ -776,6 +790,8 @@ mini_aks_load_bag(MiniAKSState * st, const uint8_t * blob, size_t len, int32_t *
 	bag->backoff_delay = mini_aks_rd32le(blob + 96);
 	bag->locked = bag->has_passcode;
 	bag->unlocked_since_boot = !bag->has_passcode;
+	st->bags[0].bio_unlocked = false;
+	st->bags[0].bio_unlock_deadline = 0;
 	*out_handle = slot;
 	return kMiniAKSReturnSuccess;
 }
@@ -810,6 +826,8 @@ mini_aks_set_system(MiniAKSState * st, int32_t src_handle, int32_t target_uid,
 	if (src_handle != 0) {
 		MiniAKSBag next = *src;
 		next.in_use = true;
+		next.bio_unlocked = false;
+		next.bio_unlock_deadline = 0;
 		if (src->from_load) {
 			/* Restored from disk at boot: locked before first unlock if passcode is set. */
 			if (next.has_passcode && secret != NULL && secret_len > 0 &&
@@ -830,6 +848,9 @@ mini_aks_set_system(MiniAKSState * st, int32_t src_handle, int32_t target_uid,
 		}
 		st->bags[0] = next;
 		mini_aks_zero(&next, sizeof(next));
+	} else {
+		st->bags[0].bio_unlocked = false;
+		st->bags[0].bio_unlock_deadline = 0;
 	}
 	st->sys_loaded = true;
 	if (out_changed != NULL) {
@@ -855,6 +876,9 @@ mini_aks_compute_state_flags(MiniAKSBag * bag, uint64_t now_sec)
 	if (bag->max_unlock_attempts > 0 && bag->failed_attempts >= bag->max_unlock_attempts) {
 		flags |= kMiniAKSStateThreshold;
 	}
+	if (bag->bio_unlocked) {
+		flags |= kMiniAKSStateMesaToken;
+	}
 	return flags;
 }
 
@@ -865,6 +889,9 @@ mini_aks_compute_lock_state(MiniAKSBag * bag, uint64_t now_sec)
 	if (!bag->has_passcode) {
 		return kMiniAKSLockDisabled;
 	}
+	if (bag->bio_unlocked) {
+		return kMiniAKSLockBioUnlocked;
+	}
 	if (bag->locked) {
 		return kMiniAKSLockLocked;
 	}
@@ -872,6 +899,69 @@ mini_aks_compute_lock_state(MiniAKSBag * bag, uint64_t now_sec)
 		return kMiniAKSLockLocking;
 	}
 	return kMiniAKSLockUnlocked;
+}
+
+static inline bool
+mini_aks_can_use_biometry(MiniAKSState * st, uint64_t now_sec)
+{
+	if (st == NULL) {
+		return false;
+	}
+	MiniAKSBag * bag = &st->bags[0];
+	mini_aks_refresh_timers(bag, now_sec);
+	if (!bag->has_passcode || !bag->unlocked_since_boot) {
+		return false;
+	}
+	if (mini_aks_backoff_remaining(bag, now_sec) > 0) {
+		return false;
+	}
+	if (bag->max_unlock_attempts > 0 && bag->failed_attempts >= bag->max_unlock_attempts) {
+		return false;
+	}
+	return true;
+}
+
+static inline bool
+mini_aks_arm_bio_unlock(MiniAKSState * st, uint64_t now_sec, uint32_t ttl_sec, bool * out_changed)
+{
+	if (out_changed != NULL) {
+		*out_changed = false;
+	}
+	if (st == NULL || ttl_sec == 0 || !mini_aks_can_use_biometry(st, now_sec)) {
+		return false;
+	}
+	MiniAKSBag * bag = &st->bags[0];
+	if (!bag->locked && !bag->locking_pending) {
+		return false;
+	}
+	bag->locked = true;
+	bag->locking_pending = false;
+	bag->lock_deadline = 0;
+	bag->bio_unlocked = true;
+	bag->bio_unlock_deadline = now_sec + ttl_sec;
+	if (out_changed != NULL) {
+		*out_changed = true;
+	}
+	return true;
+}
+
+static inline void
+mini_aks_drop_bio_unlock(MiniAKSState * st, bool * out_changed)
+{
+	if (out_changed != NULL) {
+		*out_changed = false;
+	}
+	if (st == NULL) {
+		return;
+	}
+	bool was_armed = st->bags[0].bio_unlocked;
+	for (int32_t i = 0; i < kMiniAKSMaxBags; i++) {
+		st->bags[i].bio_unlocked = false;
+		st->bags[i].bio_unlock_deadline = 0;
+	}
+	if (out_changed != NULL) {
+		*out_changed = was_armed;
+	}
 }
 
 static inline int32_t
@@ -887,13 +977,16 @@ mini_aks_lock_device(MiniAKSState * st, int32_t handle, bool now, uint64_t now_s
 	if (!bag->has_passcode) {
 		return kMiniAKSReturnSuccess;
 	}
+	bool was_bio = bag->bio_unlocked;
+	bag->bio_unlocked = false;
+	bag->bio_unlock_deadline = 0;
 	if (now || bag->grace_period == 0) {
 		bool was_locked = bag->locked;
 		bag->locked = true;
 		bag->locking_pending = false;
 		bag->lock_deadline = 0;
 		if (out_changed != NULL) {
-			*out_changed = !was_locked;
+			*out_changed = !was_locked || was_bio;
 		}
 	} else if (!bag->locked) {
 		bag->locking_pending = true;
@@ -901,6 +994,8 @@ mini_aks_lock_device(MiniAKSState * st, int32_t handle, bool now, uint64_t now_s
 		if (out_changed != NULL) {
 			*out_changed = true;
 		}
+	} else if (was_bio && out_changed != NULL) {
+		*out_changed = true;
 	}
 	return kMiniAKSReturnSuccess;
 }
@@ -918,6 +1013,8 @@ mini_aks_unlock_device(MiniAKSState * st, int32_t handle, const uint8_t * secret
 	}
 	mini_aks_refresh_timers(bag, now_sec);
 	if (!bag->has_passcode) {
+		bag->bio_unlocked = false;
+		bag->bio_unlock_deadline = 0;
 		bag->locked = false;
 		bag->locking_pending = false;
 		bag->unlocked_since_boot = true;
@@ -926,8 +1023,24 @@ mini_aks_unlock_device(MiniAKSState * st, int32_t handle, const uint8_t * secret
 	if (mini_aks_backoff_remaining(bag, now_sec) > 0) {
 		return kMiniAKSReturnBusy;
 	}
+	if (len == 0 && bag->bio_unlocked) {
+		bag->bio_unlocked = false;
+		bag->bio_unlock_deadline = 0;
+		bag->locked = false;
+		bag->locking_pending = false;
+		bag->lock_deadline = 0;
+		bag->unlocked_since_boot = true;
+		bag->failed_attempts = 0;
+		bag->backoff_until = 0;
+		if (out_changed != NULL) {
+			*out_changed = true;
+		}
+		return kMiniAKSReturnSuccess;
+	}
 	if (mini_aks_check_bag_secret(bag, secret, len)) {
-		bool was_locked = bag->locked || bag->locking_pending || !bag->unlocked_since_boot;
+		bool was_locked = bag->locked || bag->locking_pending || !bag->unlocked_since_boot || bag->bio_unlocked;
+		bag->bio_unlocked = false;
+		bag->bio_unlock_deadline = 0;
 		bag->locked = false;
 		bag->locking_pending = false;
 		bag->lock_deadline = 0;
@@ -939,6 +1052,8 @@ mini_aks_unlock_device(MiniAKSState * st, int32_t handle, const uint8_t * secret
 		}
 		return kMiniAKSReturnSuccess;
 	}
+	bag->bio_unlocked = false;
+	bag->bio_unlock_deadline = 0;
 	bag->failed_attempts++;
 	uint32_t wait_sec = mini_aks_backoff_for_attempts(bag, bag->failed_attempts);
 	if (wait_sec > 0) {
@@ -994,6 +1109,8 @@ mini_aks_change_secret(MiniAKSState * st, int32_t handle,
 		return kMiniAKSReturnNotFound;
 	}
 	mini_aks_refresh_timers(cur, now_sec);
+	cur->bio_unlocked = false;
+	cur->bio_unlock_deadline = 0;
 	if (cur->has_passcode && mini_aks_backoff_remaining(cur, now_sec) > 0) {
 		return kMiniAKSReturnBusy;
 	}

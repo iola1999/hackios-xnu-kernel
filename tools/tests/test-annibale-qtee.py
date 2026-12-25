@@ -19,6 +19,8 @@ rpmb_wl = section("annibale_ufshc_rpmb.inc", "#define UPIU_QUERY_REQUEST", "stat
 rpmb_io = section("annibale_ufshc_rpmb.inc", "int\nufshc_rpmb_get_info(", "#endif /* _ANNIBALE_UFSHC_RPMB_INC_")
 hc_refusal_src = section("annibale_ufshc_rw.inc", "static const char *\nhc_refusal(", "static bool\nufshc_permitted(")
 qtee_fs_src = (ANN / "annibale_qtee_fs.inc").read_text()
+qtee_persist_src = (ANN / "annibale_qtee_persist.inc").read_text()
+qtee_time_src = section("annibale_qtee.c", "/* ---- TIME listener", "static bool qtee_dyn_region_map_info")
 qmi_codec_src = (
     section("annibale_qmi.c", "static inline void put_16(", "static inline uint32_t get_32(")
     + section("annibale_qmi.c", "size_t\nannibale_qmi_encode_msg(", "bool\nannibale_qmi_check_result(")
@@ -67,9 +69,19 @@ static int kernel_thread_start(void (*fn)(void *, wait_result_t), void *a, threa
 static void thread_deallocate(thread_t t) { (void)t; }
 
 static void *kalloc_data(size_t sz, int flags) {
-    return (flags & Z_ZERO) ? calloc(1, sz) : malloc(sz);
+    return (flags & Z_ZERO) ? calloc(1, sz ? sz : 1) : malloc(sz ? sz : 1);
 }
 static void kfree_data(void *p, size_t sz) { (void)sz; free(p); }
+#define ANNIBALE_FP_HOST_TEST 1
+static uint32_t crc32(uint32_t crc, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    crc = ~crc;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= p[i];
+        for (int b = 0; b < 8; b++) crc = (crc >> 1) ^ (0xedb88320u & (-(crc & 1u)));
+    }
+    return ~crc;
+}
 
 typedef uint64_t clock_sec_t;
 typedef uint32_t clock_nsec_t;
@@ -154,7 +166,7 @@ static int hc_place(struct hc_slot *s, const struct hc_cmd *c, uint32_t len) {
     s->ucd[UCD_RESPONSE] = UPIU_RESPONSE;
     return 0;
 }
-''' + rpmb_io + "\n" + qtee_fs_src + r'''
+''' + rpmb_io + "\n" + qtee_fs_src + "\n" + qtee_persist_src + "\n" + qtee_time_src + r'''
 
 /* Mock QRTR & QTEE for qteels_v01 wire test */
 struct annibale_qrtr_port { int dummy; };

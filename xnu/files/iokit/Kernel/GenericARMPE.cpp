@@ -285,6 +285,37 @@ publishTouchNode(void)
 	OSSafeReleaseNULL(io);
 }
 
+/*
+ * MobileGestalt's touch-id / DeviceSupportsMesa: a "mesa" node under /arm-io.
+ * Deliberately omits "mesaType" so DeviceMesaType stays 0 (SBAccessibilityMesaUnlockTrigger:
+ * one-touch lockscreen unlock without requiring a physical Home button press).
+ */
+static void
+publishMesaNode(void)
+{
+	uint32_t mesa = 0;
+
+	if (!PE_parse_boot_argn("mesa", &mesa, sizeof(mesa)) || mesa == 0) {
+		return;
+	}
+	IORegistryEntry * existing = IORegistryEntry::fromPath("/arm-io/mesa", gIODTPlane);
+	if (existing == NULL) {
+		IORegistryEntry * io = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+		IORegistryEntry * node = io != NULL ? new IORegistryEntry : NULL;
+
+		if (node != NULL && node->init()) {
+			static const char kMesaName[] = "mesa";
+			node->setName("mesa", gIODTPlane);
+			node->setName("mesa");
+			node->setProperty("name", (void *)kMesaName, sizeof(kMesaName));
+			node->attachToParent(io, gIODTPlane);
+		}
+		OSSafeReleaseNULL(node);
+		OSSafeReleaseNULL(io);
+	}
+	OSSafeReleaseNULL(existing);
+}
+
 static void
 publishDefaultsNode(IORegistryEntry * dtRoot)
 {
@@ -399,6 +430,7 @@ GenericARMPE::start(IOService * provider)
 	publishWifiAddress();
 	publishHapticsNode(provider);
 	publishTouchNode();
+	publishMesaNode();
 	publishDefaultsNode(provider);
 	/* BSD looks the platform expert up by class (IOSecureBSDRoot). */
 	registerService();

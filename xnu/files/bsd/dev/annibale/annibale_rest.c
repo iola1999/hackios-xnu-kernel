@@ -23,6 +23,7 @@
 
 extern void annibale_haptic_panel(void);        /* annibale_haptic.c */
 extern void annibale_nfc_panel(bool on);        /* annibale_nfc.c */
+extern void annibale_fp_panel(bool on);         /* annibale_fp.c */
 extern bool annibale_ufs_at_rest(void);         /* annibale_ufshc_power.inc */
 extern int  annibale_battery_external(void);    /* annibale_battery_state.c */
 extern bool loader_live_usb_rests(void);        /* osfmk/arm64/loader_return.c */
@@ -42,6 +43,7 @@ annibale_panel_power(bool on)
 	}
 	annibale_haptic_panel();
 	annibale_nfc_panel(on);
+	annibale_fp_panel(on);
 }
 
 bool

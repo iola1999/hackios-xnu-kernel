@@ -1,21 +1,17 @@
 /*
- * annibale_qtee_fs.inc - QTEE QSEE listeners:
- *   - lid 0x2000 (RPMB): bridges to native UFS W-LUN 0xC4 (annibale_ufshc_rpmb.inc)
- *   - lid 0x000a (FS):   in-memory VFS seeded read-only from UFS persist /data/pfm
- *   - lid 0x000b (TIME): UTC/calendar clock from XNU platform time
- *
+ * annibale_qtee_fs.inc - QTEE QSEE listeners (RPMB 0x2000, FS 0x0a, GPFS 0x7000, TIME 0x0b).
  * Included by annibale_qtee.c to keep translation units under 1200 lines.
  */
 
 #ifndef _ANNIBALE_QTEE_FS_INC_
 #define _ANNIBALE_QTEE_FS_INC_
 
-#define QTEE_VFS_MAX_NODES      96u
+#define QTEE_VFS_MAX_NODES      512u
 #define QTEE_VFS_MAX_FDS        32u
 #define QTEE_VFS_MAX_DIRS       16u
 #define QTEE_VFS_PATH_MAX       256u
-#define QTEE_VFS_MAX_FILE_SIZE  (256u * 1024u)
-#define QTEE_VFS_MAX_TOTAL_MEM  (2u * 1024u * 1024u)
+#define QTEE_VFS_MAX_FILE_SIZE  (2u * 1024u * 1024u)
+#define QTEE_VFS_MAX_TOTAL_MEM  (16u * 1024u * 1024u)
 #define QTEE_FS_MAX_IO          20000u
 
 /* Linux/Android open(2) flags used by QTEE libdrmfs requests. */
@@ -59,7 +55,10 @@ static bool qtee_vfs_seeded;
 
 static uint64_t qtee_rpmb_ops;
 static uint64_t qtee_fs_ops;
+static uint64_t qtee_gpfs_ops;
 static uint64_t qtee_time_ops;
+
+static void qtee_vfs_note_mutation(const char *norm_path, int node_idx, bool is_unlink);
 
 static inline uint32_t
 qtee_rd_u32(const uint8_t *p)
@@ -165,7 +164,9 @@ qtee_vfs_ensure_dir(const char *norm_path)
 	size_t len = strlen(norm_path);
 	int idx;
 
-	if (len == 0 || len >= sizeof(cur)) {
+	if (len == 0 || len >= sizeof(cur) ||
+	    (strncmp(norm_path, "/data/vendor/fpdump", 19) == 0 &&
+	    (norm_path[19] == '/' || norm_path[19] == '\0'))) {
 		return -1;
 	}
 	strlcpy(cur, norm_path, sizeof(cur));
@@ -207,7 +208,9 @@ qtee_vfs_create_file(const char *norm_path, const uint8_t *initial, size_t initi
 	char parent[QTEE_VFS_PATH_MAX];
 	int idx = qtee_vfs_find(norm_path);
 
-	if (initial_len > QTEE_VFS_MAX_FILE_SIZE) {
+	if (initial_len > QTEE_VFS_MAX_FILE_SIZE ||
+	    (strncmp(norm_path, "/data/vendor/fpdump", 19) == 0 &&
+	    (norm_path[19] == '/' || norm_path[19] == '\0'))) {
 		return -1;
 	}
 	if (idx >= 0) {
@@ -505,6 +508,8 @@ qtee_vfs_seed_from_persist(void)
 	qtee_vfs_seeded = true;
 	(void)qtee_vfs_ensure_dir("/persist/data/pfm/licenses");
 	(void)qtee_vfs_ensure_dir("/persist/secnvm");
+	(void)qtee_vfs_ensure_dir("/persist/fingerprint");
+	(void)qtee_vfs_ensure_dir("/data/vendor/fingerprint_ios");
 
 	if (annibale_ufs_part_read("persist", 0, sb_buf, sizeof(sb_buf)) != 0) {
 		printf("qtee: persist partition unreadable; starting with empty VFS\n");
@@ -536,6 +541,14 @@ qtee_vfs_seed_from_persist(void)
 	uint32_t secnvm_ino = qtee_ext4_lookup_child(&sb, 2u, "secnvm");
 	if (secnvm_ino != 0) {
 		qtee_ext4_import_dir(&sb, secnvm_ino, "/persist/secnvm", 0, &imported);
+	}
+	uint32_t fp_ino = qtee_ext4_lookup_child(&sb, 2u, "fingerprint");
+	if (fp_ino != 0) {
+		qtee_ext4_import_dir(&sb, fp_ino, "/persist/fingerprint", 0, &imported);
+	}
+	uint32_t qtifp_ino = qtee_ext4_lookup_child(&sb, 2u, "qti_fp");
+	if (qtifp_ino != 0) {
+		qtee_ext4_import_dir(&sb, qtifp_ino, "/persist/qti_fp", 0, &imported);
 	}
 	printf("qtee: seeded VFS from persist ext4: %u files (%zu bytes)\n", imported, qtee_vfs_total_bytes);
 }
@@ -569,30 +582,41 @@ qtee_listener_dispatch_fs(uint8_t *buf, size_t buf_len)
 	qtee_fs_ops++;
 
 	switch (cmd) {
-	case 514u: { /* open */
+	case 514u:   /* open */
+	case 515u:   /* openat */
+	case 518u: { /* creat */
 		char raw[QTEE_VFS_PATH_MAX];
-		uint32_t flags = qtee_rd_u32(buf + 0x104);
-		memcpy(raw, buf + 4, sizeof(raw) - 1);
+		size_t path_off = (cmd == 515u) ? 8u : 4u;
+		uint32_t flags = (cmd == 518u) ?
+		    (QTEE_LINUX_O_CREAT | QTEE_LINUX_O_WRONLY | QTEE_LINUX_O_TRUNC) :
+		    qtee_rd_u32(buf + ((cmd == 515u) ? 0x108u : 0x104u));
+		memcpy(raw, buf + path_off, sizeof(raw) - 1);
 		raw[sizeof(raw) - 1] = '\0';
 		qtee_vfs_norm_path(raw, path, sizeof(path));
 
 		int nidx = qtee_vfs_find(path);
+		bool created = false;
 		if (nidx < 0 && (flags & QTEE_LINUX_O_CREAT) != 0) {
 			nidx = qtee_vfs_create_file(path, NULL, 0);
+			created = (nidx >= 0);
 		} else if (nidx >= 0 && (flags & QTEE_LINUX_O_CREAT) != 0 && (flags & QTEE_LINUX_O_EXCL) != 0) {
 			qtee_fs_last_errno = EEXIST;
-			qtee_wr_u32(buf, 514u);
+			qtee_wr_u32(buf, cmd);
 			qtee_wr_i32(buf + 4, -1);
 			return;
 		}
 		if (nidx < 0 || qtee_vfs_nodes[nidx].is_dir) {
 			qtee_fs_last_errno = (nidx < 0) ? ENOENT : EISDIR;
-			qtee_wr_u32(buf, 514u);
+			qtee_wr_u32(buf, cmd);
 			qtee_wr_i32(buf + 4, -1);
 			return;
 		}
 		if ((flags & QTEE_LINUX_O_TRUNC) != 0) {
 			qtee_vfs_nodes[nidx].size = 0;
+			created = true;
+		}
+		if (created) {
+			qtee_vfs_note_mutation(path, nidx, false);
 		}
 		int fd = -1;
 		for (uint32_t i = 0; i < QTEE_VFS_MAX_FDS; i++) {
@@ -609,8 +633,21 @@ qtee_listener_dispatch_fs(uint8_t *buf, size_t buf_len)
 		if (fd < 0) {
 			qtee_fs_last_errno = EMFILE;
 		}
-		qtee_wr_u32(buf, 514u);
+		qtee_wr_u32(buf, cmd);
 		qtee_wr_i32(buf + 4, fd);
+		return;
+	}
+	case 517u: { /* fcntl */
+		int32_t fd = (int32_t)qtee_rd_u32(buf + 4);
+		int32_t fcmd = (int32_t)qtee_rd_u32(buf + 8);
+		int32_t ret = -1;
+		if (fd >= 1 && (uint32_t)fd <= QTEE_VFS_MAX_FDS && qtee_vfs_fds[fd - 1].used) {
+			ret = (fcmd == 3) ? (int32_t)qtee_vfs_fds[fd - 1].flags : 0;
+		} else {
+			qtee_fs_last_errno = EBADF;
+		}
+		qtee_wr_u32(buf, 517u);
+		qtee_wr_i32(buf + 4, ret);
 		return;
 	}
 	case 519u: { /* read */
@@ -698,6 +735,7 @@ qtee_listener_dispatch_fs(uint8_t *buf, size_t buf_len)
 				n->size = f->offset;
 			}
 		}
+		qtee_vfs_note_mutation(n->path, (int)f->node_idx, false);
 		qtee_wr_u32(buf, 520u);
 		qtee_wr_i32(buf + 4, (int32_t)count);
 		return;
@@ -739,20 +777,42 @@ qtee_listener_dispatch_fs(uint8_t *buf, size_t buf_len)
 		qtee_wr_i32(buf + 4, ret);
 		return;
 	}
+	case 516u:   /* unlinkat */
 	case 524u:   /* unlink */
-	case 525u: { /* rmdir */
+	case 525u:   /* rmdir */
+	case 531u: { /* remove */
 		char raw[QTEE_VFS_PATH_MAX];
-		memcpy(raw, buf + 4, sizeof(raw) - 1);
+		size_t path_off = (cmd == 516u) ? 8u : 4u;
+		memcpy(raw, buf + path_off, sizeof(raw) - 1);
 		raw[sizeof(raw) - 1] = '\0';
 		qtee_vfs_norm_path(raw, path, sizeof(path));
 		int idx = qtee_vfs_find(path);
 		int32_t ret = -1;
+		if (idx >= 0 && qtee_vfs_nodes[idx].is_dir) {
+			size_t plen = strlen(path);
+			bool has_child = false;
+			for (uint32_t i = 0; i < QTEE_VFS_MAX_NODES; i++) {
+				if (qtee_vfs_nodes[i].used && i != (uint32_t)idx &&
+				    strncmp(qtee_vfs_nodes[i].path, path, plen) == 0 &&
+				    qtee_vfs_nodes[i].path[plen] == '/') {
+					has_child = true;
+					break;
+				}
+			}
+			if (has_child) {
+				qtee_fs_last_errno = ENOTEMPTY;
+				qtee_wr_u32(buf, cmd);
+				qtee_wr_i32(buf + 4, -1);
+				return;
+			}
+		}
 		if (idx >= 0) {
 			if (qtee_vfs_nodes[idx].data != NULL) {
 				kfree_data(qtee_vfs_nodes[idx].data, qtee_vfs_nodes[idx].cap);
 				qtee_vfs_total_bytes -= qtee_vfs_nodes[idx].cap;
 			}
 			bzero(&qtee_vfs_nodes[idx], sizeof(qtee_vfs_nodes[idx]));
+			qtee_vfs_note_mutation(path, idx, true);
 			ret = 0;
 		} else {
 			qtee_fs_last_errno = ENOENT;
@@ -793,6 +853,9 @@ qtee_listener_dispatch_fs(uint8_t *buf, size_t buf_len)
 		raw[sizeof(raw) - 1] = '\0';
 		qtee_vfs_norm_path(raw, path, sizeof(path));
 		int idx = qtee_vfs_ensure_dir(path);
+		if (idx >= 0) {
+			qtee_vfs_note_mutation(path, idx, false);
+		}
 		qtee_wr_u32(buf, 528u);
 		qtee_wr_i32(buf + 4, idx >= 0 ? 0 : -1);
 		return;
@@ -805,6 +868,25 @@ qtee_listener_dispatch_fs(uint8_t *buf, size_t buf_len)
 		int idx = qtee_vfs_find(path);
 		qtee_wr_u32(buf, 529u);
 		qtee_wr_i32(buf + 4, (idx >= 0 && qtee_vfs_nodes[idx].is_dir) ? 1 : 0);
+		return;
+	}
+	case 530u: { /* telldir */
+		char raw[QTEE_VFS_PATH_MAX];
+		memcpy(raw, buf + 4, sizeof(raw) - 1);
+		raw[sizeof(raw) - 1] = '\0';
+		qtee_vfs_norm_path(raw, path, sizeof(path));
+		int idx = qtee_vfs_find(path);
+		if (idx < 0 || !qtee_vfs_nodes[idx].is_dir) {
+			qtee_fs_last_errno = ENOENT;
+		}
+		qtee_wr_u32(buf, 530u);
+		qtee_wr_i32(buf + 4, (idx >= 0 && qtee_vfs_nodes[idx].is_dir) ? 0 : -1);
+		return;
+	}
+	case 532u:   /* chown_chmod */
+	case 533u: { /* chmod */
+		qtee_wr_u32(buf, cmd);
+		qtee_wr_i32(buf + 4, 0);
 		return;
 	}
 	case 534u: { /* sync */
@@ -832,12 +914,22 @@ qtee_listener_dispatch_fs(uint8_t *buf, size_t buf_len)
 				bzero(&qtee_vfs_nodes[dst], sizeof(qtee_vfs_nodes[dst]));
 			}
 			strlcpy(qtee_vfs_nodes[src].path, path2, sizeof(qtee_vfs_nodes[src].path));
+			qtee_vfs_note_mutation(path, -1, true);
+			qtee_vfs_note_mutation(path2, src, false);
 			ret = 0;
 		} else {
 			qtee_fs_last_errno = ENOENT;
 		}
 		qtee_wr_u32(buf, 535u);
 		qtee_wr_i32(buf + 4, ret);
+		return;
+	}
+	case 536u: { /* file_get_partition_free_size */
+		uint64_t free_b = (qtee_vfs_total_bytes < QTEE_VFS_MAX_TOTAL_MEM) ?
+		    (uint64_t)(QTEE_VFS_MAX_TOTAL_MEM - qtee_vfs_total_bytes) : 0ULL;
+		qtee_wr_u32(buf, 536u);
+		qtee_wr_u64(buf + 4, free_b);
+		qtee_wr_i32(buf + 12, 0);
 		return;
 	}
 	case 537u: { /* opendir */
@@ -1089,92 +1181,6 @@ qtee_listener_dispatch_rpmb(uint8_t *buf, size_t buf_len)
 	}
 	default:
 		printf("qtee: rpmb listener unhandled cmd=%u\n", cmd);
-		qtee_wr_i32(buf + 4, -1);
-		return;
-	}
-}
-
-/* ---- TIME listener (lid 0x0b, libdrmtime.so contract) ---- */
-
-static void
-qtee_unix_to_tm(uint64_t sec, int32_t tm_out[9])
-{
-	/* Civil date from Unix days (Howard Hinnant's algorithm). */
-	int64_t days = (int64_t)(sec / 86400ULL);
-	int32_t rem = (int32_t)(sec % 86400ULL);
-	int64_t z = days + 719468LL;
-	int64_t era = (z >= 0 ? z : z - 146096LL) / 146097LL;
-	uint32_t doe = (uint32_t)(z - era * 146097LL);
-	uint32_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
-	int64_t y = (int64_t)yoe + era * 400LL;
-	uint32_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
-	uint32_t mp = (5u * doy + 2u) / 153u;
-	uint32_t d = doy - (153u * mp + 2u) / 5u + 1u;
-	uint32_t m = mp < 10u ? mp + 3u : mp - 9u;
-	if (m <= 2u) {
-		y++;
-	}
-
-	bool leap = (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
-	uint32_t yday = (m >= 3u) ? (doy + (leap ? 60u : 59u)) : (doy - 306u);
-
-	tm_out[0] = rem % 60;           /* tm_sec */
-	tm_out[1] = (rem / 60) % 60;    /* tm_min */
-	tm_out[2] = rem / 3600;         /* tm_hour */
-	tm_out[3] = (int32_t)d;         /* tm_mday */
-	tm_out[4] = (int32_t)(m - 1u);  /* tm_mon (0..11) */
-	tm_out[5] = (int32_t)(y - 1900);/* tm_year */
-	tm_out[6] = (int32_t)((days + 4LL) % 7LL); /* tm_wday (1970-01-01 = Thu) */
-	tm_out[7] = (int32_t)yday;      /* tm_yday (0..365 from Jan 1) */
-	tm_out[8] = 0;                  /* tm_isdst */
-}
-
-static void
-qtee_listener_dispatch_time(uint8_t *buf, size_t buf_len)
-{
-	uint32_t cmd = qtee_rd_u32(buf);
-	clock_sec_t sec = 0;
-	clock_nsec_t nsec = 0;
-
-	if (buf_len < 64u) {
-		return;
-	}
-	qtee_time_ops++;
-	clock_get_calendar_nanotime(&sec, &nsec);
-
-	switch (cmd) {
-	case 0x302u: /* time_getutcsec */
-		qtee_wr_u32(buf + 0, 0);
-		qtee_wr_u32(buf + 4, (uint32_t)sec);
-		qtee_wr_u32(buf + 8, 0);
-		qtee_wr_i32(buf + 12, 0);
-		return;
-	case 0x303u: { /* time_getsystime */
-		int32_t tm[9];
-		qtee_unix_to_tm((uint64_t)sec, tm);
-		qtee_wr_u32(buf + 0, 0);
-		for (int i = 0; i < 9; i++) {
-			qtee_wr_i32(buf + 4 + i * 4, tm[i]);
-		}
-		qtee_wr_i32(buf + 40, 0);
-		return;
-	}
-	case 0x304u: /* time_gettimems */
-		qtee_wr_u32(buf + 0, 0);
-		qtee_wr_u64(buf + 4, (uint64_t)sec * 1000ULL + (uint64_t)(nsec / 1000000u));
-		return;
-	case 0x305u: /* time_gethlosutc */
-		qtee_wr_u32(buf + 0, 0);
-		qtee_wr_u32(buf + 4, (uint32_t)sec);
-		qtee_wr_u32(buf + 8, (uint32_t)nsec);
-		qtee_wr_i32(buf + 12, 0);
-		return;
-	case 0x306u: /* time_end */
-		qtee_wr_u32(buf + 0, 0);
-		qtee_wr_i32(buf + 4, 0);
-		return;
-	default:
-		qtee_wr_u32(buf + 0, 0);
 		qtee_wr_i32(buf + 4, -1);
 		return;
 	}
