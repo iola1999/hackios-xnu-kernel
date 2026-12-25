@@ -60,10 +60,14 @@ extern int annibale_ufs_part_read(const char *part_name, uint64_t offset, void *
 #define QTEE_UID_APPLOADER      3u
 #define QTEE_UID_REG_LISTENER   87u
 #define QTEE_UID_CPFM           119u
+#define QTEE_UID_NFC_SEC        0x108u
 
 #define QTEE_APPLOADER_OP_EMBED 2u
 #define QTEE_CPFM_OP_CHECK_SEC  4u
 #define QTEE_CPFM_OP_CHECK_FIDS 7u
+#define QTEE_NFC_SEC_OP_CHECK      1u
+#define QTEE_NFC_SEC_DEV_ID        0x506u
+#define QTEE_NFC_SEC_ERR_NOT_FOUND 10 /* Mink Object_ERROR_USERBASE: peripheral 0x506 not in TZ secure table (nxp-nci.ko:0x4ac) */
 
 #define QTEE_OBJ_OK             0
 #define QTEE_OBJ_ERR_INVALID    2
@@ -106,7 +110,7 @@ union qtee_tz_arg {
 	} b;
 	int32_t handle;
 	uint64_t raw;
-};
+} __attribute__((packed, aligned(4)));
 
 struct qtee_cb_req {
 	int32_t result;
@@ -457,6 +461,7 @@ struct qtee_buf_arg {
 	void *ptr;
 	size_t size;
 	size_t out_len;
+	size_t raw_len;
 };
 
 static int
@@ -499,6 +504,8 @@ qtee_invoke(uint32_t obj, uint32_t op,
 		if (off + bo[i].size > qtee_in_shm.size) {
 			return E2BIG;
 		}
+		bo[i].out_len = 0;
+		bo[i].raw_len = 0;
 		args[idx].b.offset = (uint32_t)off;
 		args[idx].b.size = (uint32_t)bo[i].size;
 		off += QTEE_ALIGN8(bo[i].size);
@@ -562,9 +569,10 @@ qtee_invoke(uint32_t obj, uint32_t op,
 		uint32_t ai = n_bi + i;
 		uint32_t roff = args[ai].b.offset;
 		uint32_t rlen = args[ai].b.size;
-		if (roff + rlen > qtee_in_shm.size) {
+		if (roff > qtee_in_shm.size || rlen > qtee_in_shm.size - roff) {
 			return EPROTO;
 		}
+		bo[i].raw_len = (size_t)rlen;
 		size_t copy_len = MIN((size_t)rlen, bo[i].size);
 		if (copy_len > 0 && bo[i].ptr != NULL) {
 			memcpy(bo[i].ptr, qtee_in_shm.va + roff, copy_len);
@@ -594,6 +602,45 @@ qtee_client_env_open(uint32_t uid, uint32_t *obj_out)
 	return 0;
 }
 
+/*
+ * Step 1 of QTEE setup: ShmBridge buffers + persistent root clientEnv.
+ * Must be called with qtee_lock held. Deliberately omits qtee_vfs_seed_from_persist()
+ * so standalone callers (such as NFC N0 ownership check) do not depend on UFS /persist.
+ */
+static int
+qtee_ensure_client_env_locked(void)
+{
+	if (qtee_in_shm.va == NULL && qtee_out_shm.va == NULL) {
+		qtee_shm_enable();
+	}
+	if (qtee_in_shm.va == NULL && qtee_shm_alloc(&qtee_in_shm, QTEE_MSG_BUF_SIZE) != 0) {
+		printf("qtee: failed to allocate in shared buffer\n");
+		return ENOMEM;
+	}
+	if (qtee_out_shm.va == NULL && qtee_shm_alloc(&qtee_out_shm, QTEE_MSG_BUF_SIZE) != 0) {
+		printf("qtee: failed to allocate out shared buffer\n");
+		return ENOMEM;
+	}
+
+	/* Obtain root clientEnv (try op=5 REG_WITH_CREDENTIALS, fall back to op=2). */
+	if (qtee_client_env == QTEE_OBJ_NULL) {
+		uint32_t cred = QTEE_OBJ_NULL;
+		int32_t res = -1;
+		int e = qtee_invoke(QTEE_OBJ_ROOT, QTEE_ROOT_OP_REG_CRED,
+		    NULL, 0, NULL, 0, &cred, 1, &qtee_client_env, 1, &res);
+		if (e == 0 && res == QTEE_OBJ_ERR_INVALID) {
+			e = qtee_invoke(QTEE_OBJ_ROOT, QTEE_ROOT_OP_REG_LEGACY,
+			    NULL, 0, NULL, 0, &cred, 1, &qtee_client_env, 1, &res);
+		}
+		if (e != 0 || res != QTEE_OBJ_OK || qtee_client_env == QTEE_OBJ_NULL) {
+			printf("qtee: root clientEnv open failed (e=%d res=%d)\n", e, res);
+			return e != 0 ? e : EIO;
+		}
+		printf("qtee: clientEnv opened (handle=%u shm_mode=%d)\n", qtee_client_env, qtee_shm_mode);
+	}
+	return 0;
+}
+
 /* ---- Public initialization & CPFM API ---- */
 
 int
@@ -606,32 +653,12 @@ annibale_qtee_init(void)
 	}
 
 	qtee_vfs_seed_from_persist();
-	if (qtee_in_shm.va == NULL) {
-		qtee_shm_enable();
-		if (qtee_shm_alloc(&qtee_in_shm, QTEE_MSG_BUF_SIZE) != 0 ||
-		    qtee_shm_alloc(&qtee_out_shm, QTEE_MSG_BUF_SIZE) != 0) {
-			printf("qtee: failed to allocate in/out shared buffers\n");
-			lck_mtx_unlock(&qtee_lock);
-			return ENOMEM;
-		}
-	}
 
-	/* 1. Obtain root clientEnv (try op=5 REG_WITH_CREDENTIALS, fall back to op=2). */
-	if (qtee_client_env == QTEE_OBJ_NULL) {
-		uint32_t cred = QTEE_OBJ_NULL;
-		int32_t res = -1;
-		int e = qtee_invoke(QTEE_OBJ_ROOT, QTEE_ROOT_OP_REG_CRED,
-		    NULL, 0, NULL, 0, &cred, 1, &qtee_client_env, 1, &res);
-		if (e == 0 && res == QTEE_OBJ_ERR_INVALID) {
-			e = qtee_invoke(QTEE_OBJ_ROOT, QTEE_ROOT_OP_REG_LEGACY,
-			    NULL, 0, NULL, 0, &cred, 1, &qtee_client_env, 1, &res);
-		}
-		if (e != 0 || res != QTEE_OBJ_OK || qtee_client_env == QTEE_OBJ_NULL) {
-			printf("qtee: root clientEnv open failed (e=%d res=%d)\n", e, res);
-			lck_mtx_unlock(&qtee_lock);
-			return EIO;
-		}
-		printf("qtee: clientEnv opened (handle=%u shm_mode=%d)\n", qtee_client_env, qtee_shm_mode);
+	/* 1. Ensure ShmBridge buffers and persistent root clientEnv are open. */
+	int env_err = qtee_ensure_client_env_locked();
+	if (env_err != 0) {
+		lck_mtx_unlock(&qtee_lock);
+		return env_err;
 	}
 
 	/* 2. Register QSEE listeners: RPMB (0x2000), FS (0x0a), TIME (0x0b). */
@@ -766,4 +793,92 @@ annibale_qtee_pfm_check(bool is_secure, const uint8_t *req, size_t req_len,
 	    op, e, res, qtee_rpmb_ops, qtee_fs_ops, qtee_time_ops);
 	lck_mtx_unlock(&qtee_lock);
 	return e != 0 ? -e : (res != 0 ? res : -EIO);
+}
+
+enum annibale_qtee_nfc_owner
+annibale_qtee_nfc_secure_check(struct annibale_qtee_nfc_result *res_out)
+{
+	struct annibale_qtee_nfc_result r = {
+		.owner = ANNIBALE_QTEE_NFC_UNKNOWN,
+		.transport_err = 0,
+		.open_res = -1,
+		.invoke_res = -1,
+		.raw_len = 0,
+		.sec_state = 0xffffffffu,
+	};
+	uint32_t sec_obj = QTEE_OBJ_NULL;
+
+	lck_mtx_lock(&qtee_lock);
+
+	int env_err = qtee_ensure_client_env_locked();
+	if (env_err != 0) {
+		r.transport_err = env_err;
+		goto out;
+	}
+
+	uint32_t uid_le = QTEE_UID_NFC_SEC;
+	struct qtee_buf_arg bi_uid = { .ptr = &uid_le, .size = sizeof(uid_le) };
+	int32_t open_res = -1;
+	int e = qtee_invoke(qtee_client_env, QTEE_CLIENTENV_OP_OPEN,
+	    &bi_uid, 1, NULL, 0, NULL, 0, &sec_obj, 1, &open_res);
+	r.transport_err = e;
+	r.open_res = open_res;
+	if (e != 0 || open_res != QTEE_OBJ_OK || sec_obj == QTEE_OBJ_NULL) {
+		goto out;
+	}
+
+	uint32_t dev_le = QTEE_NFC_SEC_DEV_ID;
+	uint8_t sec_byte = 0xffu;
+	struct qtee_buf_arg bi_dev = { .ptr = &dev_le, .size = sizeof(dev_le) };
+	struct qtee_buf_arg bo_sec = { .ptr = &sec_byte, .size = sizeof(sec_byte), .out_len = 0, .raw_len = 0 };
+	int32_t invoke_res = -1;
+	e = qtee_invoke(sec_obj, QTEE_NFC_SEC_OP_CHECK,
+	    &bi_dev, 1, &bo_sec, 1, NULL, 0, NULL, 0, &invoke_res);
+	r.transport_err = e;
+	r.invoke_res = invoke_res;
+	r.raw_len = (uint32_t)bo_sec.raw_len;
+	if (e == 0 && invoke_res == QTEE_OBJ_OK && bo_sec.out_len == 1u) {
+		r.sec_state = (uint32_t)sec_byte;
+	}
+
+	/*
+	 * Fail-closed policy matched to factory K90 nxp-nci.ko (0x334..0x500):
+	 *   - (0, 0, 0, raw_len=1, sec_state=0) -> AP
+	 *   - (0, 0, 0, raw_len=1, sec_state=1) -> SECURE
+	 *   - (0, 0, 10, ...) -> AP (nxp-nci.ko:0x4ac: secure_peripheral_not_found=1;
+	 *     verified live on K90 Round 1: obj=11 op=1 -> res=10)
+	 *   - All other outcomes (incl. open_res=12, other invoke_res, raw_len!=1
+	 *     when invoke_res==0, transport_err!=0) stay fail-closed UNKNOWN.
+	 */
+	if (r.transport_err == 0 && r.open_res == QTEE_OBJ_OK) {
+		if (r.invoke_res == QTEE_OBJ_OK && r.raw_len == 1u) {
+			if (r.sec_state == 0u) {
+				r.owner = ANNIBALE_QTEE_NFC_AP;
+			} else if (r.sec_state == 1u) {
+				r.owner = ANNIBALE_QTEE_NFC_SECURE;
+			}
+		} else if (r.invoke_res == QTEE_NFC_SEC_ERR_NOT_FOUND) {
+			r.owner = ANNIBALE_QTEE_NFC_AP;
+		}
+	}
+
+out:
+	/* Always release transient sec_obj; never release persistent qtee_client_env. */
+	if (sec_obj != QTEE_OBJ_NULL) {
+		int32_t rel_res = 0;
+		int rel_err = qtee_invoke(sec_obj, QTEE_OP_RELEASE,
+		    NULL, 0, NULL, 0, NULL, 0, NULL, 0, &rel_res);
+		if (rel_err != 0 || rel_res != QTEE_OBJ_OK) {
+			printf("qtee: nfc sec_obj=%u release failed (e=%d res=%d)\n",
+			    sec_obj, rel_err, rel_res);
+		}
+	}
+	printf("qtee: nfc_secure_check owner=%u (transport_err=%d open_res=%d invoke_res=%d raw_len=%u sec_state=%#x)\n",
+	    (unsigned)r.owner, r.transport_err, r.open_res, r.invoke_res, r.raw_len, r.sec_state);
+	lck_mtx_unlock(&qtee_lock);
+
+	if (res_out != NULL) {
+		*res_out = r;
+	}
+	return r.owner;
 }

@@ -255,6 +255,7 @@ static void annibale_wifi_quiesce(void) { }
 static void annibale_haptic_quiesce(void) { }
 static void annibale_torch_quiesce(void) { }
 static void annibale_ir_quiesce(void) { }
+static void annibale_nfc_quiesce(void) { }
 static bool annibale_camera_return_quiesce(void) { return !named("camera_unquiesced"); }
 static bool annibale_modem_return_quiesce(void) { return true; }
 static void MiniIOMobileFramebufferPowerOff(void) { display_calls++; }

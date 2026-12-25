@@ -40,6 +40,7 @@ enum annibale_busy {
 	ANNIBALE_BUSY_SOCCP,            /* (until it has been seen asleep) */
 	ANNIBALE_BUSY_MODEM,            /* it starts on the processors' votes */
 	ANNIBALE_BUSY_INFRARED,
+	ANNIBALE_BUSY_NFC,
 	ANNIBALE_BUSY_STORAGE,
 	ANNIBALE_BUSY_CABLE,
 	ANNIBALE_BUSY_VOTES,            /* a power request is on its way */

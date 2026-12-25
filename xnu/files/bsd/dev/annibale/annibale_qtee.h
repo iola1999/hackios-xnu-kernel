@@ -24,4 +24,27 @@ bool annibale_qtee_ready(void);
 int annibale_qtee_pfm_check(bool is_secure, const uint8_t *req, size_t req_len,
     uint8_t *resp_out, size_t resp_cap, size_t *resp_len_out);
 
+enum annibale_qtee_nfc_owner {
+	ANNIBALE_QTEE_NFC_UNKNOWN = 0,
+	ANNIBALE_QTEE_NFC_AP = 1,
+	ANNIBALE_QTEE_NFC_SECURE = 2,
+};
+
+struct annibale_qtee_nfc_result {
+	enum annibale_qtee_nfc_owner owner;
+	int32_t  transport_err;
+	int32_t  open_res;
+	int32_t  invoke_res;
+	uint32_t raw_len;
+	uint32_t sec_state;
+};
+
+/*
+ * Read-only N0 NFC security-zone ownership query (UID 0x108, op 1, dev 0x506).
+ * Decoupled from /persist VFS seeding and QSEE listeners. Strictly fail-closed:
+ * only (transport_err==0, open_res==0, invoke_res==0, raw_len==1, sec_state==0)
+ * returns ANNIBALE_QTEE_NFC_AP.
+ */
+enum annibale_qtee_nfc_owner annibale_qtee_nfc_secure_check(struct annibale_qtee_nfc_result *res_out);
+
 #endif /* _ANNIBALE_QTEE_H_ */

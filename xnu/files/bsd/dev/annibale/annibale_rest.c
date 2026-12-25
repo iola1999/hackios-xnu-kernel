@@ -22,6 +22,7 @@
 #define BEAT_MS         250u
 
 extern void annibale_haptic_panel(void);        /* annibale_haptic.c */
+extern void annibale_nfc_panel(bool on);        /* annibale_nfc.c */
 extern bool annibale_ufs_at_rest(void);         /* annibale_ufshc_power.inc */
 extern int  annibale_battery_external(void);    /* annibale_battery_state.c */
 extern bool loader_live_usb_rests(void);        /* osfmk/arm64/loader_return.c */
@@ -40,6 +41,7 @@ annibale_panel_power(bool on)
 		thread_wakeup((event_t)&panel_off);
 	}
 	annibale_haptic_panel();
+	annibale_nfc_panel(on);
 }
 
 bool
@@ -144,7 +146,7 @@ annibale_rest_line(char *text, size_t size)
 {
 	static const char *const names[ANNIBALE_BUSY_KINDS] = {
 		"display", "gpu", "camera", "video", "pcie", "speaker", "microphone", "ipa", "bluetooth", "soccp",
-		"modem", "infrared", "storage", "cable", "votes",
+		"modem", "infrared", "nfc", "storage", "cable", "votes",
 	};
 	size_t n;
 

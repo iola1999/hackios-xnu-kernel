@@ -62,6 +62,8 @@ extern void annibale_wifi_quiesce(void);
 extern void annibale_haptic_quiesce(void);
 extern void annibale_torch_quiesce(void);
 extern void annibale_ir_quiesce(void);
+extern void annibale_nfc_stop(void);
+extern void annibale_nfc_quiesce(void);
 extern bool annibale_iris_return_quiesce(void);
 extern bool annibale_camera_return_quiesce(void);
 extern void annibale_modem_stop(void);
@@ -915,6 +917,7 @@ loader_return(void)
 	annibale_haptic_quiesce();      /* or the PMIC's haptics block of the other phone, if it was configured */
 	annibale_torch_quiesce();       /* or the other phone's, lit on its PMIC's flash module */
 	annibale_ir_quiesce();          /* the infrared LED, if a frame was on its way */
+	annibale_nfc_quiesce();         /* the NFC I2C pins, if borrowed by an interrupted transaction */
 	loader_log_puts(" display");
 	bool display_quiesced = cpus_stopped;
 	if (cpus_stopped) {
@@ -999,6 +1002,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 		annibale_var_save_on_return();   /* the data volume kept, while the system is still whole */
 		annibale_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
 		annibale_modem_stop();
+		annibale_nfc_stop();
 	}
 	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number() &&
 	    cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
@@ -1044,6 +1048,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		annibale_var_save_on_return();
 		annibale_wifi_stop();
 		annibale_modem_stop();
+		annibale_nfc_stop();
 		loader_return();
 	}
 	clock_interval_to_deadline(annibale_usb_in_use() ? 100 : 1000, NSEC_PER_MSEC, &deadline);
