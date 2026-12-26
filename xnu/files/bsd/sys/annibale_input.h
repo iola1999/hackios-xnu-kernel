@@ -98,6 +98,7 @@ void annibale_net_init(void);            /* en0, if there is something to carry 
 void annibale_bt_probe_init(void);       /* boot-arg bt_probe=1: the control sockets BlueTool looks for, answered with a log only */
 void annibale_cpufreq_init(void);       /* ... on annibale: cpufreq=1 a governor, 2 a report, 3 the ceiling (bsd/dev/annibale_cpufreq.c) */
 void annibale_cpufreq_touch(void);      /* a touch: the governor's boost */
+void annibale_cpufreq_fingerprint(bool active);
 void annibale_touch_stacks(void);       /* a touch-down: kern.annibale.touch_stacks (annibale_threads.c) */
 void annibale_cpufreq_stats(uint32_t mhz[2], int32_t tenths[2]); /* current cluster clocks and sensor maxima; 0/-10000 unknown */
 bool annibale_gpu_temperature(int32_t *tenths); /* the hottest GPU sensor; false without cpufreq=N or a valid reading */

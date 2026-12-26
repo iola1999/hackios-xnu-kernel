@@ -162,6 +162,7 @@ static uint32_t ui_quantum_expiries;
 static uint64_t wi_min_boost_abs, wi_max_boost_abs, wi_overrun_abs, wi_wake_gap_abs, wi_run_gap_abs;
 static uint64_t push_gap_abs, push_hold_abs;
 static uint64_t wi_rush_until;                  /* a frame takes long: the rush clock, at most until then; 0: none */
+static uint64_t fp_work_until;
 /*
  * The last two frames of each interactive kind of work interval (render server, client, HID
  * delivery, compositor). Only frames that follow one another within wi_run_gap_abs raise the
@@ -917,10 +918,11 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 		uint32_t ui_q = os_atomic_xchg(&ui_quantum_expiries, 0, relaxed);
 		bool wi_boost = now < os_atomic_load(&wi_boost_until, relaxed);
 		bool overrun_boost = now < os_atomic_load(&wi_overrun_until, relaxed) || ui_q >= 2;
-		bool rush = now < os_atomic_load(&wi_rush_until, relaxed);
+		bool fingerprint = now < os_atomic_load(&fp_work_until, relaxed);
+		bool rush = now < os_atomic_load(&wi_rush_until, relaxed) || fingerprint;
 		uint64_t touched = os_atomic_load(&touch_at, relaxed);
 		uint32_t boosts = (touched != 0 && now - touched < boost_abs ? 1 : 0) |
-		    (wi_boost ? 2 : 0) | (overrun_boost || rush ? 4 : 0);
+		    (wi_boost ? 2 : 0) | (overrun_boost || rush ? 4 : 0) | (fingerprint ? 8 : 0);
 		for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
 			__typeof__(perf_domain[0]) *pd = &perf_domain[d];
 			int32_t t = 0, per[TSENS_SENSORS];
@@ -1019,6 +1021,24 @@ annibale_cpufreq_stats(uint32_t mhz[2], int32_t tenths[2])
 		mhz[d] = pd->ours && pd->known ? (pd->khz[pd->now] + 500) / 1000 : 0;
 		tenths[d] = pd->ours && pd->known ? pd->prev : NO_READING;
 	}
+}
+
+/* Serialized sensor work starts before the first touch. Bound the request even
+ * if the firmware stalls. The governor still applies thermal and battery caps. */
+void
+annibale_cpufreq_fingerprint(bool active)
+{
+	if (!governing) {
+		return;
+	}
+	uint64_t until = 0;
+	if (active) {
+		uint64_t duration;
+		nanoseconds_to_absolutetime(2ULL * NSEC_PER_SEC, &duration);
+		until = mach_absolute_time() + duration;
+	}
+	os_atomic_store(&fp_work_until, until, relaxed);
+	thread_wakeup((event_t)&touch_at);
 }
 
 /* A touch (annibale_input.c's touch_post()): the governor raises the level now rather than at its next tick. */

@@ -506,8 +506,28 @@ int main(void)
     annibale_cpufreq_init();
     busy_now = 1000;
     annibale_cpufreq_touch();
+    annibale_cpufreq_fingerprint(true);
     run(50);
     assert(sets == 0 && wakeups == 0);
+
+    /* A sensor transaction ends independently of the display's frame and touch timers. */
+    reset(1);
+    annibale_cpufreq_init();
+    run(6);
+    annibale_cpufreq_fingerprint(true);
+    run(1);
+    assert(now_mhz() == 2438 && touch_at == 0 && !wi_rush_until);
+    annibale_cpufreq_fingerprint(false);
+    run(1);
+    assert(now_mhz() == 1017);
+    annibale_cpufreq_fingerprint(true);
+    run(41);
+    assert(now_mhz() == 1017);
+    annibale_cpufreq_fingerprint(true);
+    temp_now = 950;
+    run(1);
+    assert(now_mhz() == 1017);
+    annibale_cpufreq_fingerprint(false);
 
     /* late frames, cpufreq_overrun=0: the ceiling at once, for as long as they come */
     reset(1);

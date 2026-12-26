@@ -74,6 +74,114 @@ static int ufshc_rpmb_spi(void *b, size_t l) { (void)b; (void)l; return -1; }
 #include "annibale_fp_hw.inc"
 #include "annibale_fp_km.inc"
 
+#define FP_ENROLLEE_ID_STR "501"
+static struct fp_id_store saved_ids;
+static uint64_t fp_authenticator_id;
+static int read_error, write_error, flush_error, transport_error, retrieve_status, delete_status;
+static unsigned deletes, writes, invalidations;
+static uint8_t reply[144];
+
+static void MiniAppleKeyStoreDropBioUnlock(void) { invalidations++; }
+static void MiniAppleCredentialManagerClearAllBiometry(void) { invalidations++; }
+static int annibale_qtee_vfs_flush_apfs(void) { return flush_error; }
+
+static int
+fp_apfs_rw_exact(const char *path, bool write_mode, void *buf, size_t size)
+{
+	assert(strcmp(path, FP_IDENTITIES_FILE_PATH) == 0 && size == sizeof(saved_ids));
+	if (write_mode) {
+		if (write_error) return write_error;
+		writes++;
+		memcpy(&saved_ids, buf, size);
+	} else {
+		if (read_error) return read_error;
+		memcpy(buf, &saved_ids, size);
+	}
+	return 0;
+}
+
+static int
+fp_ta_cmd(uint32_t cmd, void *req, size_t len, void *rsp, size_t size, int32_t *status)
+{
+	if (cmd == QFP_CMD_RETRIEVE_ENROLLEE_VER) {
+		assert(len == 48 && size == sizeof(reply));
+		memcpy(rsp, reply, size);
+		*status = retrieve_status;
+	} else {
+		assert(cmd == QFP_CMD_DELETE_FINGER_VER && len == 64);
+		assert(strcmp((char *)req + 45, "2") == 0);
+		deletes++;
+		*status = delete_status;
+	}
+	return transport_error;
+}
+
+#include "annibale_fp_ids.inc"
+
+static void
+test_preserve_existing_identity(void)
+{
+	read_error = EIO;
+	assert(fp_ids_load_once() == EIO && !fp_ids_loaded);
+	read_error = 0;
+	assert(fp_ids_load_once() == EIO && !fp_ids_loaded);
+	read_error = ENOENT;
+	assert(fp_ids_load_once() == 0);
+	assert(fp_verify_enrollee(&fp_ids, NULL, NULL) == 0 && !writes);
+	struct fp_id_store next = fp_ids;
+	next.items[0] = (struct annibale_fp_identity_rec){ .uid = 501, .slot_id = 1, .uuid = { 1 } };
+	next.count = 1;
+	reply[136] = 1;
+	reply[56] = '1';
+	assert(fp_commit_ids(&next) == 0 && writes == 1);
+	struct fp_id_store first = saved_ids;
+	retrieve_status = -1;
+	assert(fp_verify_enrollee(&fp_ids, NULL, NULL) != 0);
+	retrieve_status = 0;
+	reply[136] = 0;
+	assert(fp_verify_enrollee(&fp_ids, NULL, NULL) == ESTALE);
+	reply[136] = 6;
+	assert(fp_verify_enrollee(&fp_ids, NULL, NULL) == EPROTO);
+	reply[136] = 2;
+	reply[72] = '1';
+	assert(fp_verify_enrollee(&fp_ids, NULL, NULL) == EPROTO);
+	reply[72] = '2';
+	assert(fp_verify_enrollee(&fp_ids, NULL, NULL) == ESTALE);
+	assert(!memcmp(&fp_ids, &first, sizeof(first)) && writes == 1);
+	next.items[1] = (struct annibale_fp_identity_rec){ .uid = 501, .slot_id = 2, .uuid = { 1 } };
+	next.count = 2;
+	assert(fp_commit_ids(&next) == EINVAL && writes == 1);
+	next.items[1].uuid[0] = 2;
+	assert(fp_commit_ids(&next) == 0 && writes == 2);
+	struct annibale_fp_delete_req dr = { .mode = ANNIBALE_FP_DELETE_BY_UUID, .uid = 502, .uuid = { 2 } };
+	assert(fp_delete_ids(&dr) == ENOENT && !deletes);
+	dr.uid = 501;
+	delete_status = -1;
+	assert(fp_delete_ids(&dr) == EIO && deletes == 1);
+	delete_status = 0;
+	transport_error = ETIMEDOUT;
+	assert(fp_delete_ids(&dr) == ETIMEDOUT && deletes == 2);
+	transport_error = 0;
+	assert(fp_delete_ids(&dr) == ESTALE);
+	reply[136] = 1;
+	reply[56] = '2';
+	assert(fp_delete_ids(&dr) == ESTALE);
+	reply[56] = '1';
+	flush_error = EIO;
+	assert(fp_delete_ids(&dr) == EIO);
+	flush_error = 0;
+	write_error = ENOSPC;
+	assert(fp_delete_ids(&dr) == ENOSPC);
+	assert(!memcmp(&fp_ids, &next, sizeof(next)) && !memcmp(&saved_ids, &next, sizeof(next)) && writes == 2);
+	write_error = 0;
+	invalidations = 0;
+	assert(fp_delete_ids(&dr) == 0 && writes == 3 && invalidations == 2);
+	assert(!memcmp(&saved_ids, &first, sizeof(first)));
+	fp_ids_loaded = false;
+	read_error = 0;
+	assert(fp_ids_load_once() == 0 && !memcmp(&fp_ids, &first, sizeof(first)));
+}
+
 /* Mock split-firmware segments for qtee_split_mbn_populate test. */
 static uint8_t mock_b02[128];
 static uint8_t mock_b03[64];
@@ -486,13 +594,71 @@ test_fod_box_scaling(void)
 	assert(!annibale_fp_px_in_fod_box(578u, 1999u + 21u));
 }
 
+static void
+test_csi_telemetry_and_retry_classification(void)
+{
+	/* 1. debug_lite ptype=0x05 (plen=163) ultrasonic CSI scan packet decoding */
+	uint8_t pkt[163] = { 0 };
+	struct fp_dl_csi_metrics m;
+	assert(!fp_parse_dl_csi_pkt(pkt, sizeof(pkt), &m));
+
+	pkt[0] = 0x5fu;
+	pkt[1] = 0x05u;
+	pkt[2] = 163u;
+	pkt[3] = 0u;
+	pkt[10] = 0x7cu; pkt[11] = 0x01u; /* dur_ms = 380 */
+	pkt[15] = 0x11u;                  /* aod_pass=1, iq_pass=1 */
+	fp_put_le32(pkt + 16, 78500u);    /* iq_x1e5 = 0.78500 */
+	pkt[20] = 88u;                    /* area_pct = 88% */
+	pkt[24] = (uint8_t)31;            /* temp_c = 31C */
+	fp_put_le32(pkt + 44, 91200u);    /* bg_x1e5 */
+	pkt[80] = 0u;                     /* rej_kind = ok */
+	pkt[156] = 124u;                  /* px_mean */
+	pkt[157] = 39u;                   /* px_std */
+	assert(fp_parse_dl_csi_pkt(pkt, sizeof(pkt), &m) && m.valid);
+	assert(m.dur_ms == 380u && m.aod_pass == 1u && m.iq_pass == 1u);
+	assert(m.iq_x1e5 == 78500u && m.area_pct == 88u && m.temp_c == 31);
+	assert(m.bg_x1e5 == 91200u && m.rej_kind == 0u && m.px_mean == 124u && m.px_std == 39u);
+	assert(!fp_parse_dl_csi_pkt(pkt, 162u, &m));
+
+	/* 2. Enroll held-finger retry & early-lift classification */
+	assert(fp_enroll_should_retry_held(-2, -3, true, 0u, 4u));
+	assert(fp_enroll_should_retry_held(-2, -125, true, 1u, 4u));
+	assert(fp_enroll_should_retry_held(-2, -2, true, 2u, 4u));
+	assert(!fp_enroll_should_retry_held(-2, -3, true, 3u, 4u));  /* max_tries reached */
+	assert(!fp_enroll_should_retry_held(-2, -3, false, 0u, 4u)); /* finger lifted */
+	assert(!fp_enroll_should_retry_held(-2, -29, true, 0u, 4u)); /* duplicate region must lift */
+	assert(!fp_enroll_should_retry_held(2, 0, true, 0u, 4u));    /* accepted step */
+
+	assert(fp_enroll_effective_code(2, 0, false, 200ULL) == 2);
+	assert(fp_enroll_effective_code(-2, -3, false, 260ULL) == -16); /* mid-scan early lift -> ScanTooShort */
+	assert(fp_enroll_effective_code(-2, -29, false, 260ULL) == -29);
+	assert(fp_enroll_effective_code(-2, -3, false, 650ULL) == -3);  /* held >= 420 ms -> genuine partial */
+	assert(fp_enroll_effective_code(-2, -3, true, 280ULL) == -3);
+
+	/* 3. Identify HLOS retry & mres[319] genuine mismatch discriminator (0x15f4a0) */
+	assert(fp_match_should_retry_held(-1, 0, true, 0u, 4u));     /* low-area landing frame -> retry */
+	assert(fp_match_should_retry_held(-1, -5, true, 1u, 4u));    /* marginal IQ landing frame -> retry */
+	assert(fp_match_should_retry_held(0, 0, true, 0u, 4u));
+	assert(!fp_match_should_retry_held(-1, -123, true, 0u, 4u)); /* full-area high-IQ wrong finger -> stop */
+	assert(!fp_match_should_retry_held(1, 0, true, 0u, 4u));     /* matched -> stop */
+
+	assert(fp_match_effective_status(0, 1, 0) == 1);
+	assert(fp_match_effective_status(0, -1, -123) == -1);        /* counts toward lockout */
+	assert(fp_match_effective_status(0, -1, 0) == 0);            /* partial landing tap, no strike */
+	assert(fp_match_effective_status(0, -1, -5) == 0);
+	assert(fp_match_effective_status(-7, 1, 0) == 0);
+}
+
 int
 main(void)
 {
+	test_preserve_existing_identity();
 	test_split_mbn_assembly();
 	test_qtee_vfs_cow_and_sfs_persistence();
 	test_keymint_cbor_and_authtoken();
 	test_fod_box_scaling();
+	test_csi_telemetry_and_retry_classification();
 	return 0;
 }
 """

@@ -49,6 +49,7 @@ static bool goodix_command(uint8_t command, uint16_t data, unsigned bytes)
     case 0x91: assert(data == 1 && bytes == 1); tell('C'); return true;
     case 0xa6: assert(data == 0xefff && bytes == 2); tell('G'); return true;
     case 0x84: assert(bytes == 0); tell('S'); return true;
+    case 0xd2: assert(data == 5 && bytes == 1); return true;
     }
     assert(command == 0xc0); return true;
 }
@@ -131,9 +132,8 @@ int main(void)
 with tempfile.TemporaryDirectory(prefix="goodix-rest-") as directory:
     source, binary = Path(directory) / "check.c", Path(directory) / "check"
     source.write_text(FIXTURE + "\n".join([
-        part("#define GOODIX_CMD_SLEEP", "#define GOODIX_CMD_HIGH_RATE"),
-        "#define GOODIX_CMD_HIGH_RATE 0xc0",
-        part("/* Xiaomi GT9916K THP firmware", "/* What has been seen so far"),
+        part("#define GOODIX_CMD_SLEEP", "static bool\ngoodix_command("),
+        part("static void\ngoodix_sync_fod_attn(", "/* What has been seen so far"),
         part("static void\nint_rang(void)", "static void\nint_arrived("),
         part("static uint32_t mode_asked", "#define GOODIX_ACTIVE_POLL_US"),
         part("/* The chip saw something", "/*\n * Idle look interval"),

@@ -505,7 +505,11 @@ fp_apfs_rw_exact(const char *path, bool write_mode, void *buf, size_t len)
 {
 	vfs_context_t ctx = vfs_context_kernel();
 	vnode_t vp = NULLVP;
-	int flags = write_mode ? (FWRITE | O_NONBLOCK | O_CREAT | O_TRUNC) : (FREAD | O_NONBLOCK);
+	/* IO_UNIT protects the fixed-size index only if opening it has not already truncated it. */
+	int flags = write_mode ? (FWRITE | O_NONBLOCK | O_CREAT) : (FREAD | O_NONBLOCK);
+	if (write_mode && strcmp(path, FP_IDENTITIES_FILE_PATH) != 0) {
+		flags |= O_TRUNC;
+	}
 	int err = vnode_open(path, flags, 0600, VNODE_LOOKUP_NOFOLLOW_ANY, &vp, ctx);
 	if (err != 0) {
 		return err;
@@ -740,38 +744,6 @@ fp_gk_mint_auth_token(uint64_t challenge, bool allow_reenroll_on_fail,
 	return (err == 0 && st == 0) ? 0 : (err != 0 ? err : EPROTO);
 }
 
-static bool fp_ids_loaded;
-static struct fp_id_store fp_ids;
-
-static void
-fp_ids_load_once(void)
-{
-	if (fp_ids_loaded) {
-		return;
-	}
-	struct fp_id_store disk = {};
-	if (fp_apfs_rw_exact(FP_IDENTITIES_FILE_PATH, false, &disk, sizeof(disk)) == 0 &&
-	    disk.magic == FP_ID_RECORD_MAGIC && disk.count <= ANNIBALE_FP_MAX_IDENTITIES &&
-	    crc32(0u, &disk, offsetof(struct fp_id_store, crc)) == disk.crc) {
-		fp_ids = disk;
-	} else {
-		bzero(&fp_ids, sizeof(fp_ids));
-		fp_ids.magic = FP_ID_RECORD_MAGIC;
-	}
-	fp_ids_loaded = true;
-}
-
-static int
-fp_ids_save(void)
-{
-	fp_ids.magic = FP_ID_RECORD_MAGIC;
-	if (fp_ids.count > ANNIBALE_FP_MAX_IDENTITIES) {
-		fp_ids.count = ANNIBALE_FP_MAX_IDENTITIES;
-	}
-	fp_ids.crc = crc32(0u, &fp_ids, offsetof(struct fp_id_store, crc));
-	return fp_apfs_rw_exact(FP_IDENTITIES_FILE_PATH, true, &fp_ids, sizeof(fp_ids));
-}
-
 /* Verify caller is Apple's signed /usr/libexec/biometrickitd with applemesa entitlement. */
 static bool
 fp_caller_is_biometrickitd(void)
@@ -906,12 +878,12 @@ fp_ensure_bge_ready(struct annibale_qtee_compat_app *ta, const volatile uint32_t
 
 	fp_run_load_bge_bins(ta, &bge_st, &bge_prog, &bge_iters);
 	bool has_bins = annibale_qtee_vfs_has_bge_bins();
-	printf("annibale-fp: load_bge_bins st=%d prog=%u iters=%u has_bins=%d\n",
+	fp_klog("load_bge_bins st=%d prog=%u iters=%u has_bins=%d\n",
 	    bge_st, bge_prog, bge_iters, has_bins ? 1 : 0);
 
 	if (!has_bins) {
 		if (os_atomic_load(fod_down_ptr, acquire) != 0) {
-			printf("annibale-fp: bge_calib deferred (finger on FOD)\n");
+			fp_klog("bge_calib deferred (finger on FOD)\n");
 		} else {
 			uint8_t *creq = kalloc_data(288u, Z_WAITOK | Z_ZERO);
 			uint8_t *crsp = kalloc_data(280u, Z_WAITOK | Z_ZERO);
@@ -947,11 +919,11 @@ fp_ensure_bge_ready(struct annibale_qtee_compat_app *ta, const volatile uint32_t
 					memcpy(creq + 20u, crsp + 12u, 268u);
 				}
 				has_bins = annibale_qtee_vfs_has_bge_bins();
-				printf("annibale-fp: bge_calib st=%d prog=%u iters=%u saved=%d\n",
+				fp_klog("bge_calib st=%d prog=%u iters=%u saved=%d\n",
 				    cst, cprog, citers, has_bins ? 1 : 0);
 				if (has_bins) {
 					fp_run_load_bge_bins(ta, &bge_st, &bge_prog, &bge_iters);
-					printf("annibale-fp: reload_bge_bins st=%d prog=%u iters=%u\n",
+					fp_klog("reload_bge_bins st=%d prog=%u iters=%u\n",
 					    bge_st, bge_prog, bge_iters);
 				}
 			}
@@ -964,11 +936,53 @@ fp_ensure_bge_ready(struct annibale_qtee_compat_app *ta, const volatile uint32_t
 	}
 }
 
-/* Pull fingerpr_ann debug_lite TLV stream (cmd 367 v3: req=32, rsp=20+24500 <= 24576) and print sg_error_info records. */
+/*
+ * Run per-tap WOF / air-reference lifecycle command (cmds 362..365 v1: req=28, rsp=292,
+ * verified at 0x206ec0..0x207730 & qword_5FACD8 / dword_5FACE4 @ 0x5facd8).
+ * TapFinal (365) / IdentifyFinal (363) execute QFP_AirImageCapture on bare glass when flags bit 2 == 0.
+ */
+static void
+fp_run_tap_hook(struct annibale_qtee_compat_app *ta, uint32_t cmd_id, uint32_t flags)
+{
+	if (ta == NULL || ta->obj == 0 || cmd_id == 0) {
+		return;
+	}
+	uint8_t req[28] = { 0 };
+	uint8_t *rsp = kalloc_data(296u, Z_WAITOK | Z_ZERO);
+	if (rsp == NULL) {
+		return;
+	}
+	fp_put_le32(req + 0u, cmd_id);
+	fp_put_le32(req + 4u, 1u);
+	fp_put_le32(req + 12u, flags);
+	(void)annibale_qtee_compat_send(ta, req, sizeof(req), rsp, 292u);
+	kfree_data(rsp, 296u);
+}
+
+static void
+fp_run_touch_up(struct annibale_qtee_compat_app *ta, uint32_t touch_id, uint32_t px, uint32_t py)
+{
+	if (ta == NULL || ta->obj == 0) {
+		return;
+	}
+	uint8_t *treq = kalloc_data(5136u, Z_WAITOK | Z_ZERO);
+	if (treq == NULL) {
+		return;
+	}
+	uint8_t trsp[16] = { 0 };
+	fp_put_le32(treq + 0u, QFP_CMD_SET_TOUCHINFO_EVENT_VER);
+	fp_put_le32(treq + 4u, 1u);
+	fp_put_le32(treq + 12u, 1u);
+	fp_pack_touch_event(treq + 16u, touch_id, 0u, px, py, fp_now_ms());
+	(void)annibale_qtee_compat_send(ta, treq, 5136u, trsp, sizeof(trsp));
+	kfree_data(treq, 5136u);
+}
+
+/* Pull fingerpr_ann debug_lite TLV stream (cmd 367 v3: max_pay=65300 > 65280 ring cap, req+rsp <= 65536). */
 static void
 fp_log_ta_diag(struct annibale_qtee_compat_app *ta, const char *tag)
 {
-	const size_t max_pay = 24500u;
+	const size_t max_pay = 65300u;
 	const size_t rsp_sz = 20u + max_pay;
 	uint8_t *rsp = kalloc_data(rsp_sz, Z_WAITOK | Z_ZERO);
 	if (rsp == NULL) {
@@ -985,27 +999,40 @@ fp_log_ta_diag(struct annibale_qtee_compat_app *ta, const char *tag)
 		out_len = (uint32_t)max_pay;
 	}
 	const uint8_t *pay = rsp + 20u;
-	uint32_t off = 0, errs = 0, pkts = 0;
+	uint32_t off = 0, errs = 0, pkts = 0, csis = 0;
+	uint8_t ptype_hist[8] = { 0 };
 	while (off + 4u <= out_len && pay[off] == 0x5fu) {
 		uint8_t ptype = pay[off + 1u];
 		uint16_t plen = (uint16_t)pay[off + 2u] | ((uint16_t)pay[off + 3u] << 8);
 		if (plen < 4u || off + plen > out_len) {
 			break;
 		}
+		if (pkts < 8u) {
+			ptype_hist[pkts] = ptype;
+		}
 		pkts++;
-		if (ptype == 0x12u && plen >= 65u && errs < 16u) {
+		struct fp_dl_csi_metrics csi;
+		if (ptype == 0x05u && csis < 4u && fp_parse_dl_csi_pkt(pay + off, plen, &csi)) {
+			fp_klog("ta_csi[%s] iq=%u area=%u%% bg=%u temp=%dC dur=%ums pass=%u/%u rej=%u px=%u/%u\n",
+			    tag, csi.iq_x1e5, (unsigned)csi.area_pct, csi.bg_x1e5, (int)csi.temp_c,
+			    (unsigned)csi.dur_ms, (unsigned)csi.aod_pass, (unsigned)csi.iq_pass,
+			    (unsigned)csi.rej_kind, (unsigned)csi.px_mean, (unsigned)csi.px_std);
+			csis++;
+		} else if (ptype == 0x12u && plen >= 65u && errs < 16u) {
 			uint16_t line = (uint16_t)pay[off + 15u] | ((uint16_t)pay[off + 16u] << 8);
 			uint64_t code = fp_le64(pay + off + 17u);
 			char fn[40];
 			memcpy(fn, pay + off + 25u, 39u);
 			fn[39] = '\0';
-			printf("annibale-fp: ta_err[%s] fn=%s line=%u code=%#llx\n",
+			fp_klog("ta_err[%s] fn=%s line=%u code=%#llx\n",
 			    tag, fn, (unsigned)line, (unsigned long long)code);
 			errs++;
 		}
 		off += plen;
 	}
-	printf("annibale-fp: ta_diag[%s] st=%d bytes=%u pkts=%u errs=%u\n", tag, st, out_len, pkts, errs);
+	fp_klog("ta_diag[%s] st=%d bytes=%u pkts=%u csis=%u errs=%u p0=%#x/%#x/%#x/%#x\n",
+	    tag, st, out_len, pkts, csis, errs,
+	    ptype_hist[0], ptype_hist[1], ptype_hist[2], ptype_hist[3]);
 	kfree_data(rsp, rsp_sz);
 }
 

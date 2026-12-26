@@ -127,6 +127,9 @@ qtee_vfs_norm_path(const char *raw, char *out, size_t out_cap)
 		snprintf(tmp, sizeof(tmp), "/persist/data/pfm%s", p + 16);
 	} else if (strncmp(p, "/data/pfm", 9) == 0 && (p[9] == '/' || p[9] == '\0')) {
 		snprintf(tmp, sizeof(tmp), "/persist/data/pfm%s", p + 9);
+	} else if (strncmp(p, "/data/vendor/fpdump/qfs4008/aline_mlut", 38) == 0 &&
+	    (p[38] == '/' || p[38] == '\0')) {
+		snprintf(tmp, sizeof(tmp), "/persist/fingerprint/aline_mlut%s", p + 38);
 	} else if (p[0] != '/') {
 		snprintf(tmp, sizeof(tmp), "/persist/%s", p);
 	} else {
@@ -508,7 +511,7 @@ qtee_vfs_seed_from_persist(void)
 	qtee_vfs_seeded = true;
 	(void)qtee_vfs_ensure_dir("/persist/data/pfm/licenses");
 	(void)qtee_vfs_ensure_dir("/persist/secnvm");
-	(void)qtee_vfs_ensure_dir("/persist/fingerprint");
+	(void)qtee_vfs_ensure_dir("/persist/fingerprint/aline_mlut");
 	(void)qtee_vfs_ensure_dir("/data/vendor/fingerprint_ios");
 
 	if (annibale_ufs_part_read("persist", 0, sb_buf, sizeof(sb_buf)) != 0) {

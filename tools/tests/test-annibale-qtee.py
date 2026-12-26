@@ -403,6 +403,29 @@ static void test_fs_and_time_listeners(void) {
     qtee_wr_u32(buf, 0x304u);
     qtee_listener_dispatch_time(buf, sizeof(buf));
     assert(qtee_rd_u64(buf + 4) == mock_sec * 1000ULL + 123ULL);
+
+    /* QFS4008 aline_mlut maps into /persist/fingerprint/aline_mlut while raw fpdump stays blocked */
+    qtee_ovl_dirty = false;
+    memset(buf, 0, sizeof(buf));
+    qtee_wr_u32(buf, 514u);
+    strcpy((char *)(buf + 4), "/data/vendor/fpdump/qfs4008/aline_mlut/aline_bin.dat");
+    qtee_wr_u32(buf + 0x104, QTEE_LINUX_O_CREAT | QTEE_LINUX_O_RDWR);
+    qtee_listener_dispatch_fs(buf, sizeof(buf));
+    int32_t mlut_fd = (int32_t)qtee_rd_u32(buf + 4);
+    assert(mlut_fd >= 1);
+    assert(qtee_vfs_find("/persist/fingerprint/aline_mlut/aline_bin.dat") >= 0);
+    assert(qtee_ovl_dirty);
+    memset(buf, 0, sizeof(buf));
+    qtee_wr_u32(buf, 521u);
+    qtee_wr_u32(buf + 4, (uint32_t)mlut_fd);
+    qtee_listener_dispatch_fs(buf, sizeof(buf));
+
+    memset(buf, 0, sizeof(buf));
+    qtee_wr_u32(buf, 514u);
+    strcpy((char *)(buf + 4), "/data/vendor/fpdump/qfs4008/raw_frame.bin");
+    qtee_wr_u32(buf + 0x104, QTEE_LINUX_O_CREAT | QTEE_LINUX_O_RDWR);
+    qtee_listener_dispatch_fs(buf, sizeof(buf));
+    assert((int32_t)qtee_rd_u32(buf + 4) == -1);
 }
 
 static void test_qteels_wire(void) {

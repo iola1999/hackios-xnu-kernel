@@ -18,6 +18,7 @@
 #include <miscfs/devfs/devfs.h>
 #include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
+#include <stdarg.h>
 #include <sys/annibale_fp.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_rpmh.h>
@@ -28,6 +29,7 @@
 #include <sys/mount.h>
 #include <sys/proc.h>
 #include <sys/proc_internal.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
@@ -43,34 +45,6 @@ extern bool MiniAppleKeyStoreArmBioUnlock(uint32_t ttl_sec);
 extern void MiniAppleKeyStoreDropBioUnlock(void);
 extern bool MiniAppleCredentialManagerGrantBiometry(const uint8_t *ext_buf, size_t ext_len);
 extern void MiniAppleCredentialManagerClearAllBiometry(void);
-
-/* fingerpr_ann TA command IDs (verified against tz_app_cmd_handler @ 0x7ec). */
-#define QFP_CMD_CLOSE_FRAMEWORK         116u
-#define QFP_CMD_IDENTIFY_CAPTURE_VER    300u
-#define QFP_CMD_ENROLL_BEGIN_VER        301u
-#define QFP_CMD_SET_CONFIG_VALUE_VER    303u
-#define QFP_CMD_GET_CONFIG_VALUE_VER    304u
-#define QFP_CMD_GENERATE_CHALLENGE      309u
-#define QFP_CMD_REVOKE_CHALLENGE        310u
-#define QFP_CMD_VERIFY_AUTH_TOKEN       312u
-#define QFP_CMD_ENROLL_CAPTURE_VER      322u
-#define QFP_CMD_ENROLL_COMMIT_VER       323u
-#define QFP_CMD_ENROLL_CANCEL_VER       324u
-#define QFP_CMD_RETRIEVE_ENROLLEE_VER   325u
-#define QFP_CMD_DELETE_ENROLLEE_VER     326u
-#define QFP_CMD_DELETE_FINGER_VER       327u
-#define QFP_CMD_CALIB_AND_TEST_VER      335u
-#define QFP_CMD_PRE_ENROLL_VER          336u
-#define QFP_CMD_VERIFY_ENROLL_VER       338u
-#define QFP_CMD_POST_ENROLL_VER         339u
-#define QFP_CMD_SET_STORAGE_PATH_VER    340u
-#define QFP_CMD_SET_ENC_KEY_VER         342u
-#define QFP_CMD_SET_FD_MODE_VER         350u
-#define QFP_CMD_SET_TOUCHINFO_EVENT_VER 358u
-#define QFP_CMD_IDENTIFY_CANCEL_VER     360u
-#define QFP_CMD_GET_ADD_LOGGING_VER     367u
-#define QFP_CMD_OPEN_FRAMEWORK_VER      379u
-#define QFP_CMD_LOAD_BGE_BINS_VER       384u
 
 #include "annibale_fp_hw.inc"
 #include "annibale_fp_km.inc"
@@ -96,10 +70,12 @@ static int32_t fp_last_ta_status;
 static int32_t fp_last_errno;
 static uint32_t fp_active_op;
 static uint32_t fp_touch_id_seq;
+static uint32_t fp_pending_final_cmd;
 
 struct fp_enroll_ctx {
 	bool     active;
 	bool     need_lift;
+	uint8_t  last_rem;
 	uint32_t slot_id;
 	uint32_t initial_steps;
 	uint64_t challenge;
@@ -121,21 +97,6 @@ fp_ta_cmd(uint32_t cmd_id, void *req, size_t req_len, void *rsp, size_t rsp_len,
 }
 
 static void
-fp_send_touch_up(uint32_t touch_id, uint32_t px, uint32_t py)
-{
-	uint8_t *treq = kalloc_data(5136u, Z_WAITOK | Z_ZERO);
-	if (treq == NULL) {
-		return;
-	}
-	uint8_t trsp[16] = { 0 };
-	fp_put_le32(treq + 4u, 1u);
-	fp_put_le32(treq + 12u, 1u);
-	fp_pack_touch_event(treq + 16u, touch_id, 0u, px, py, fp_now_ms());
-	(void)fp_ta_cmd(QFP_CMD_SET_TOUCHINFO_EVENT_VER, treq, 5136u, trsp, sizeof(trsp), NULL);
-	kfree_data(treq, 5136u);
-}
-
-static void
 fp_session_power_off(void)
 {
 	if (fp_fw_opened && fp_ta.obj != 0) {
@@ -148,6 +109,7 @@ fp_session_power_off(void)
 		}
 		(void)fp_ta_cmd(QFP_CMD_CLOSE_FRAMEWORK, req, sizeof(req), rsp, sizeof(rsp), NULL);
 	}
+	fp_pending_final_cmd = 0;
 	fp_fw_opened = false;
 	(void)annibale_qtee_vfs_flush_apfs();
 	fp_hw_power_off();
@@ -162,99 +124,20 @@ fp_ta_teardown(void)
 	}
 }
 
-/* Retrieve enrolled finger_ids[5][16] and authenticator_id from fingerpr_ann (cmd 325) and sync fp_ids. */
-static int
-fp_sync_ta_enrollee(uint32_t *ta_count_out, int32_t *ta_st_out)
-{
-	uint8_t req[48] = { 0 };
-	uint8_t rsp[144] = { 0 };
-	int32_t st = -1;
-
-	fp_ids_load_once();
-	fp_put_le32(req + 4, 1u);
-	strlcpy((char *)(req + 8), FP_ENROLLEE_ID_STR, 37u);
-	int err = fp_ta_cmd(QFP_CMD_RETRIEVE_ENROLLEE_VER, req, sizeof(req), rsp, sizeof(rsp), &st);
-	if (ta_st_out != NULL) {
-		*ta_st_out = st;
-	}
-	if (err != 0) {
-		return err;
-	}
-	if (st != 0) {
-		/* Enrollee not yet in TA database -> 0 enrolled templates. */
-		fp_authenticator_id = 0;
-		if (ta_count_out != NULL) *ta_count_out = 0;
-		if (fp_ids.count != 0) {
-			fp_ids.count = 0;
-			bzero(fp_ids.items, sizeof(fp_ids.items));
-			(void)fp_ids_save();
-		}
-		return 0;
-	}
-
-	const uint8_t *info = rsp + 8u;
-	fp_authenticator_id = fp_le64(info + 40u);
-	uint8_t fcnt = info[128];
-	uint32_t present_mask = 0;
-	uint32_t valid_ta = 0;
-	for (uint32_t i = 0; i < 5u && i < fcnt; i++) {
-		const char *fid = (const char *)(info + 48u + (size_t)i * 16u);
-		if (fid[0] >= '1' && fid[0] <= '5' && fid[1] == '\0') {
-			uint32_t slot = (uint32_t)(fid[0] - '0');
-			present_mask |= (1u << slot);
-			valid_ta++;
-		}
-	}
-	if (ta_count_out != NULL) {
-		*ta_count_out = valid_ta;
-	}
-
-	/* Prune metadata entries missing in TA and synthesize UUIDs for TA slots missing metadata. */
-	bool dirty = false;
-	uint32_t out_n = 0;
-	uint32_t have_mask = 0;
-	for (uint32_t i = 0; i < fp_ids.count; i++) {
-		uint32_t sl = fp_ids.items[i].slot_id;
-		if (sl >= 1u && sl <= 5u && (present_mask & (1u << sl)) != 0 && (have_mask & (1u << sl)) == 0) {
-			have_mask |= (1u << sl);
-			if (out_n != i) {
-				fp_ids.items[out_n] = fp_ids.items[i];
-				dirty = true;
-			}
-			out_n++;
-		} else {
-			dirty = true;
-		}
-	}
-	for (uint32_t sl = 1u; sl <= 5u && out_n < ANNIBALE_FP_MAX_IDENTITIES; sl++) {
-		if ((present_mask & (1u << sl)) != 0 && (have_mask & (1u << sl)) == 0) {
-			struct annibale_fp_identity_rec *rec = &fp_ids.items[out_n++];
-			bzero(rec, sizeof(*rec));
-			rec->slot_id = sl;
-			rec->uid = FP_IOS_GK_UID;
-			read_random(rec->uuid, sizeof(rec->uuid));
-			rec->uuid[6] = (rec->uuid[6] & 0x0fu) | 0x40u;
-			rec->uuid[8] = (rec->uuid[8] & 0x3fu) | 0x80u;
-			snprintf(rec->name, sizeof(rec->name), "Finger %u", sl);
-			dirty = true;
-		}
-	}
-	if (fp_ids.count != out_n) {
-		fp_ids.count = out_n;
-		dirty = true;
-	}
-	if (dirty) {
-		(void)fp_ids_save();
-	}
-	return 0;
-}
+#include "annibale_fp_ids.inc"
 
 /* Bring up QFS4008 rails, fingerpr_ann framework, BGE bins, keymaster64 encapsulated key, and iOS SFS path. */
 static int
 fp_ensure_session_ready(struct annibale_fp_probe_res *probe_out)
 {
-	(void)annibale_qtee_vfs_load_apfs();
-	int err = fp_hw_power_on();
+	int err = annibale_qtee_vfs_load_apfs();
+	if (err == 0) {
+		err = fp_ids_load_once();
+	}
+	if (err != 0) {
+		return err;
+	}
+	err = fp_hw_power_on();
 	if (err != 0) {
 		return err;
 	}
@@ -309,7 +192,7 @@ fp_ensure_session_ready(struct annibale_fp_probe_res *probe_out)
 		if (err != 0) {
 			kfree_data(oreq, 1036u);
 			kfree_data(orsp, 160u);
-			printf("annibale-fp: open_framework failed (err=%d st=%d)\n", err, open_st);
+			fp_klog("open_framework failed (err=%d st=%d)\n", err, open_st);
 			annibale_qtee_compat_close(&fp_ta);
 			return err;
 		}
@@ -327,7 +210,7 @@ fp_ensure_session_ready(struct annibale_fp_probe_res *probe_out)
 			    tc_st == 0) {
 				tcfg_rsp[260] = '\0';
 				(void)fp_parse_teav_aoi((const char *)(tcfg_rsp + 5u));
-				printf("annibale-fp: TEAV=%s aoi=(%u,%u)-(%u,%u)\n",
+				fp_klog("TEAV=%s aoi=(%u,%u)-(%u,%u)\n",
 				    (const char *)(tcfg_rsp + 5u), fp_aoi_x0, fp_aoi_y0, fp_aoi_x1, fp_aoi_y1);
 			}
 			kfree_data(tcfg_rsp, 264u);
@@ -396,12 +279,15 @@ fp_ensure_session_ready(struct annibale_fp_probe_res *probe_out)
 
 	uint32_t ta_cnt = 0;
 	int32_t ret_st = 0;
-	err = fp_sync_ta_enrollee(&ta_cnt, &ret_st);
+	err = fp_verify_enrollee(&fp_ids, &ta_cnt, &ret_st);
 	if (probe_out != NULL) {
 		probe_out->retrieve_status = ret_st;
 		probe_out->authenticator_id = fp_authenticator_id;
 		probe_out->ta_finger_count = ta_cnt;
 		probe_out->synced_identities = fp_ids.count;
+	}
+	if (err != 0) {
+		fp_session_power_off();
 	}
 	return err;
 }
@@ -457,6 +343,7 @@ annibale_fp_panel(bool on)
 		os_atomic_store(&fp_fod_down, 0u, release);
 		os_atomic_add(&fp_cancel_gen, 1u, seq_cst);
 		wakeup(&fp_wait_chan);
+		wakeup(&fp_settle_chan);
 		MiniAppleKeyStoreDropBioUnlock();
 		MiniAppleCredentialManagerClearAllBiometry();
 		if (os_atomic_load(&fp_hw_powered, acquire) != 0) {
@@ -497,6 +384,7 @@ fp_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused 
 {
 	os_atomic_add(&fp_cancel_gen, 1u, seq_cst);
 	wakeup(&fp_wait_chan);
+	wakeup(&fp_settle_chan);
 
 	lck_mtx_lock(&fp_lock);
 	(void)fp_acquire_op_locked(ANNIBALE_FP_OP_IDLE, NULL);
@@ -514,6 +402,9 @@ fp_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused 
 static int
 fp_ioctl_enroll_begin(struct annibale_fp_enroll_begin *eb)
 {
+	if (eb->uid != 0 && eb->uid != FP_IOS_GK_UID) {
+		return EINVAL;
+	}
 	int err = fp_ensure_session_ready(NULL);
 	if (err != 0) {
 		return err;
@@ -523,13 +414,15 @@ fp_ioctl_enroll_begin(struct annibale_fp_enroll_begin *eb)
 		fp_put_le32(creq + 4, 1u);
 		(void)fp_ta_cmd(QFP_CMD_ENROLL_CANCEL_VER, creq, sizeof(creq), crsp, sizeof(crsp), NULL);
 		bzero(&fp_enroll, sizeof(fp_enroll));
+		fp_pending_final_cmd = 0;
 	}
 
 	uint32_t used_mask = 0;
 	for (uint32_t i = 0; i < fp_ids.count; i++) {
-		if (fp_ids.items[i].slot_id >= 1u && fp_ids.items[i].slot_id <= 5u) {
-			used_mask |= (1u << fp_ids.items[i].slot_id);
+		if (memcmp(fp_ids.items[i].uuid, eb->uuid, sizeof(eb->uuid)) == 0) {
+			return EEXIST;
 		}
+		used_mask |= 1u << fp_ids.items[i].slot_id;
 	}
 	uint32_t free_slot = 0;
 	for (uint32_t sl = 1u; sl <= ANNIBALE_FP_MAX_IDENTITIES; sl++) {
@@ -583,8 +476,10 @@ fp_ioctl_enroll_begin(struct annibale_fp_enroll_begin *eb)
 	}
 
 	bzero(&fp_enroll, sizeof(fp_enroll));
+	fp_pending_final_cmd = 0;
 	fp_enroll.active = true;
 	fp_enroll.need_lift = false;
+	fp_enroll.last_rem = 16u;
 	fp_enroll.slot_id = free_slot;
 	fp_enroll.challenge = challenge;
 	fp_enroll.pending.slot_id = free_slot;
@@ -603,7 +498,7 @@ fp_ioctl_enroll_begin(struct annibale_fp_enroll_begin *eb)
 		snprintf(fp_enroll.pending.name, sizeof(fp_enroll.pending.name), "Finger %u", free_slot);
 	}
 	eb->slot_id_out = free_slot;
-	printf("annibale-fp: enroll_begin slot=%u uid=%u\n", free_slot, fp_enroll.pending.uid);
+	fp_klog("enroll_begin slot=%u uid=%u\n", free_slot, fp_enroll.pending.uid);
 	return 0;
 }
 
@@ -622,12 +517,25 @@ fp_ioctl_enroll_step(struct annibale_fp_enroll_step *es, uint32_t cancel_snap)
 			}
 			fp_enroll.need_lift = false;
 		}
+		if (fp_pending_final_cmd != 0 && os_atomic_load(&fp_fod_down, acquire) == 0) {
+			fp_run_tap_hook(&fp_ta, fp_pending_final_cmd, 0u);
+			fp_pending_final_cmd = 0;
+		}
 		err = fp_wait_fod_state(true, es->timeout_ms, cancel_snap);
 		if (err != 0) {
 			return err;
 		}
 	}
-	err = fp_settle_fod_impl(35u, cancel_snap, &fp_lock, &fp_cancel_gen, &fp_stopping);
+	err = fp_settle_fod_contact(140u, 240u, cancel_snap, &fp_lock, &fp_cancel_gen, &fp_stopping);
+	if (err == EAGAIN) {
+		fp_enroll.need_lift = true;
+		es->ta_status = 0;
+		es->capture_code = -16;
+		es->steps_remaining = fp_enroll.last_rem;
+		es->total_steps = fp_enroll.initial_steps != 0 ? fp_enroll.initial_steps : 16u;
+		fp_klog("enroll_short settle lift rem=%u/%u\n", es->steps_remaining, es->total_steps);
+		return 0;
+	}
 	if (err != 0) {
 		return err;
 	}
@@ -641,21 +549,21 @@ fp_ioctl_enroll_step(struct annibale_fp_enroll_step *es, uint32_t cancel_snap)
 	uint32_t touch_id = 0, px = 0, py = 0;
 	int32_t st = -1;
 	int8_t cap_code = 0, sub_code = 0;
-	uint8_t pct = 0, rem = 0;
+	uint8_t pct = 0, rem = fp_enroll.last_rem;
 	unsigned steps_run = 0;
-	/* Retry up to 3 scans within one sustained press if finger pad is still held down after cap == -2. */
-	for (unsigned hold_try = 0; hold_try < 3u; hold_try++) {
+	for (unsigned hold_try = 0; hold_try < 4u; hold_try++) {
 		if (hold_try > 0 &&
-		    fp_settle_fod_impl(25u, cancel_snap, &fp_lock, &fp_cancel_gen, &fp_stopping) != 0) {
+		    fp_settle_fod_impl(40u, cancel_snap, &fp_lock, &fp_cancel_gen, &fp_stopping) != 0) {
 			break;
 		}
+		fp_run_tap_hook(&fp_ta, QFP_CMD_ENROLL_TAP_INIT_VER, 0u);
 		touch_id = ++fp_touch_id_seq;
 		px = os_atomic_load(&fp_fod_px, relaxed);
 		py = os_atomic_load(&fp_fod_py, relaxed);
 		bool tried_inject = false;
 		for (unsigned step = 0; step < 64u; step++) {
 			if (os_atomic_load(&fp_cancel_gen, acquire) != cancel_snap) {
-				fp_send_touch_up(touch_id, px, py);
+				fp_run_touch_up(&fp_ta, touch_id, px, py);
 				kfree_data(crsp, 276u);
 				return ECANCELED;
 			}
@@ -692,24 +600,33 @@ fp_ioctl_enroll_step(struct annibale_fp_enroll_step *es, uint32_t cancel_snap)
 				break;
 			}
 		}
-		fp_send_touch_up(touch_id, px, py);
-		if (err == 0 && st == 0 && cap_code < 0) {
-			const uint8_t *dl = crsp + 20u;
-			printf("annibale-fp: enroll_rej try=%u steps=%u px=(%u,%u) cap=%d sub=%d dl=%02x%02x%02x%02x:%02x%02x%02x%02x\n",
-			    hold_try, steps_run, px, py, (int)cap_code, (int)sub_code,
-			    dl[0], dl[1], dl[2], dl[3], dl[16], dl[17], dl[18], dl[19]);
-			if (cap_code == -2 && hold_try < 2u && os_atomic_load(&fp_fod_down, acquire) != 0) {
-				continue;
+		fp_run_touch_up(&fp_ta, touch_id, px, py);
+		fp_pending_final_cmd = QFP_CMD_ENROLL_TAP_FINAL_VER;
+		bool down_after = (os_atomic_load(&fp_fod_down, acquire) != 0);
+		if (err == 0 && st == 0) {
+			if (cap_code < 0) {
+				fp_klog("enroll_rej try=%u steps=%u px=(%u,%u) down=%u cap=%d sub=%d\n",
+				    hold_try, steps_run, px, py, down_after ? 1u : 0u, (int)cap_code, (int)sub_code);
+				fp_log_ta_diag(&fp_ta, "enroll_rej");
+				if (fp_enroll_should_retry_held(cap_code, sub_code, down_after, hold_try, 4u)) {
+					continue;
+				}
+			} else {
+				fp_enroll.last_rem = rem;
+				fp_log_ta_diag(&fp_ta, "enroll_ok");
 			}
-			fp_log_ta_diag(&fp_ta, "enroll_rej");
 		}
 		break;
 	}
 	kfree_data(crsp, 276u);
 
+	bool down_end = (os_atomic_load(&fp_fod_down, acquire) != 0);
+	uint64_t down_ms = os_atomic_load(&fp_fod_down_ms, relaxed);
+	uint64_t now_ms = fp_now_ms();
+	uint64_t hold_ms = (down_ms != 0 && now_ms >= down_ms) ? (now_ms - down_ms) : 0ULL;
 	fp_enroll.need_lift = true;
 	es->ta_status = st;
-	es->capture_code = (int32_t)cap_code;
+	es->capture_code = fp_enroll_effective_code(cap_code, sub_code, down_end, hold_ms);
 	es->steps_remaining = rem;
 	es->total_steps = fp_enroll.initial_steps != 0 ? fp_enroll.initial_steps : 16u;
 	es->done = 0;
@@ -732,23 +649,27 @@ fp_ioctl_enroll_step(struct annibale_fp_enroll_step *es, uint32_t cancel_snap)
 		uint8_t ereq[8] = { 0 }, ersp[12] = { 0 };
 		fp_put_le32(ereq + 4, 1u);
 		(void)fp_ta_cmd(QFP_CMD_POST_ENROLL_VER, ereq, sizeof(ereq), ersp, sizeof(ersp), NULL);
-		(void)annibale_qtee_vfs_flush_apfs();
-
 		if (err == 0 && mst == 0) {
-			if (fp_ids.count < ANNIBALE_FP_MAX_IDENTITIES) {
-				fp_ids.items[fp_ids.count++] = fp_enroll.pending;
-				(void)fp_ids_save();
+			struct fp_id_store next = fp_ids;
+			if (next.count >= ANNIBALE_FP_MAX_IDENTITIES) {
+				err = ENOSPC;
+			} else {
+				next.items[next.count++] = fp_enroll.pending;
+				err = fp_commit_ids(&next);
 			}
-			(void)fp_sync_ta_enrollee(NULL, NULL);
-			MiniAppleKeyStoreDropBioUnlock();
-			MiniAppleCredentialManagerClearAllBiometry();
-			es->done = 1u;
-			es->committed = 1u;
+			if (err == 0) {
+				es->done = 1u;
+				es->committed = 1u;
+			}
+		} else if (err == 0) {
+			err = EIO;
 		}
 		bzero(&fp_enroll, sizeof(fp_enroll));
+		fp_pending_final_cmd = 0;
 	}
-	printf("annibale-fp: enroll_step st=%d cap=%d sub=%d pct=%u rem=%u/%u done=%u\n",
-	    es->ta_status, es->capture_code, (int)sub_code, pct, es->steps_remaining, es->total_steps, es->done);
+	fp_klog("enroll_step st=%d cap=%d sub=%d hold=%llums pct=%u rem=%u/%u done=%u\n",
+	    es->ta_status, es->capture_code, (int)sub_code, (unsigned long long)hold_ms,
+	    pct, es->steps_remaining, es->total_steps, es->done);
 	return err;
 }
 
@@ -762,12 +683,14 @@ fp_ioctl_match(struct annibale_fp_match_req *mr, bool caller_is_bkd, uint32_t ca
 	if ((mr->for_unlock != 0 || mr->for_credential_set != 0) && !caller_is_bkd) {
 		return EPERM;
 	}
-	(void)annibale_qtee_vfs_load_apfs();
-	fp_ids_load_once();
+	int err = fp_ids_load_once();
+	if (err != 0) {
+		return err;
+	}
 	if (fp_ids.count == 0 && !fp_fw_opened) {
 		return ENOENT;
 	}
-	int err = fp_ensure_session_ready(NULL);
+	err = fp_ensure_session_ready(NULL);
 	if (err != 0) {
 		return err;
 	}
@@ -783,7 +706,7 @@ fp_ioctl_match(struct annibale_fp_match_req *mr, bool caller_is_bkd, uint32_t ca
 			return werr;
 		}
 	}
-	err = fp_settle_fod_impl(35u, cancel_snap, &fp_lock, &fp_cancel_gen, &fp_stopping);
+	err = fp_settle_fod_contact(125u, 220u, cancel_snap, &fp_lock, &fp_cancel_gen, &fp_stopping);
 	if (err != 0) {
 		return err;
 	}
@@ -795,14 +718,15 @@ fp_ioctl_match(struct annibale_fp_match_req *mr, bool caller_is_bkd, uint32_t ca
 	}
 
 	uint32_t touch_id = 0, px = 0, py = 0;
-	int32_t st = -1;
-	int32_t match_st = 0;
+	int32_t st = -1, match_st = 0;
+	int8_t hlos_code_319 = 0;
 	char matched_fid[16] = { 0 };
-	for (unsigned hold_try = 0; hold_try < 3u; hold_try++) {
+	for (unsigned hold_try = 0; hold_try < 4u; hold_try++) {
 		if (hold_try > 0 &&
-		    fp_settle_fod_impl(25u, cancel_snap, &fp_lock, &fp_cancel_gen, &fp_stopping) != 0) {
+		    fp_settle_fod_impl(40u, cancel_snap, &fp_lock, &fp_cancel_gen, &fp_stopping) != 0) {
 			break;
 		}
+		fp_run_tap_hook(&fp_ta, QFP_CMD_IDENTIFY_INIT_VER, 0u);
 		touch_id = ++fp_touch_id_seq;
 		px = os_atomic_load(&fp_fod_px, relaxed);
 		py = os_atomic_load(&fp_fod_py, relaxed);
@@ -811,7 +735,7 @@ fp_ioctl_match(struct annibale_fp_match_req *mr, bool caller_is_bkd, uint32_t ca
 				uint8_t xreq[8] = { 0 }, xrsp[12] = { 0 };
 				fp_put_le32(xreq + 4, 1u);
 				(void)fp_ta_cmd(QFP_CMD_IDENTIFY_CANCEL_VER, xreq, sizeof(xreq), xrsp, sizeof(xrsp), NULL);
-				fp_send_touch_up(touch_id, px, py);
+				fp_run_touch_up(&fp_ta, touch_id, px, py);
 				kfree_data(irsp, 1016u);
 				return ECANCELED;
 			}
@@ -833,6 +757,7 @@ fp_ioctl_match(struct annibale_fp_match_req *mr, bool caller_is_bkd, uint32_t ca
 			}
 			const uint8_t *mres = irsp + 8u;
 			match_st = (int32_t)fp_le32(mres + 0);
+			hlos_code_319 = (int8_t)mres[319];
 			uint32_t cont = fp_le32(mres + 388u);
 			if (match_st == 1) {
 				memcpy(matched_fid, mres + 41u, 15u);
@@ -843,10 +768,14 @@ fp_ioctl_match(struct annibale_fp_match_req *mr, bool caller_is_bkd, uint32_t ca
 				break;
 			}
 		}
-		fp_send_touch_up(touch_id, px, py);
-		if (err == 0 && st == 0 && (match_st == 0 || match_st == -2 || match_st == -100) &&
-		    os_atomic_load(&fp_fod_down, acquire) != 0) {
-			continue;
+		fp_run_touch_up(&fp_ta, touch_id, px, py);
+		fp_pending_final_cmd = QFP_CMD_IDENTIFY_FINAL_VER;
+		bool down_after = (os_atomic_load(&fp_fod_down, acquire) != 0);
+		if (err == 0 && st == 0) {
+			fp_log_ta_diag(&fp_ta, match_st == 1 ? "match_ok" : "match_no");
+			if (fp_match_should_retry_held(match_st, hlos_code_319, down_after, hold_try, 4u)) {
+				continue;
+			}
 		}
 		break;
 	}
@@ -857,9 +786,9 @@ fp_ioctl_match(struct annibale_fp_match_req *mr, bool caller_is_bkd, uint32_t ca
 		return err;
 	}
 	if (st != 0 || match_st != 1) {
-		/* fingerpr_ann 0x111608: match_st == -1 is an actual mismatch; 0/-2/-100 are partial/early-lift. */
-		mr->match_status = (st == 0 && match_st == -1) ? -1 : 0;
-		printf("annibale-fp: match no-hit st=%d mres=%d\n", st, match_st);
+		mr->match_status = fp_match_effective_status(st, match_st, hlos_code_319);
+		fp_klog("match no-hit st=%d mres=%d c319=%d eff=%d\n",
+		    st, match_st, (int)hlos_code_319, mr->match_status);
 		return 0;
 	}
 
@@ -895,55 +824,8 @@ fp_ioctl_match(struct annibale_fp_match_req *mr, bool caller_is_bkd, uint32_t ca
 			}
 		}
 	}
-	printf("annibale-fp: match slot=%u unlock=%u acm=%u\n", slot, mr->bio_unlock_armed, mr->acm_granted);
+	fp_klog("match slot=%u unlock=%u acm=%u\n", slot, mr->bio_unlock_armed, mr->acm_granted);
 	return 0;
-}
-
-static int
-fp_ioctl_delete(struct annibale_fp_delete_req *dr)
-{
-	int err = fp_ensure_session_ready(NULL);
-	if (err != 0) {
-		return err;
-	}
-	int32_t st = 0;
-
-	if (dr->mode == ANNIBALE_FP_DELETE_ALL) {
-		uint8_t req[48] = { 0 }, rsp[12] = { 0 };
-		fp_put_le32(req + 4, 1u);
-		strlcpy((char *)(req + 8), FP_ENROLLEE_ID_STR, 37u);
-		err = fp_ta_cmd(QFP_CMD_DELETE_ENROLLEE_VER, req, sizeof(req), rsp, sizeof(rsp), &st);
-		fp_ids.count = 0;
-		bzero(fp_ids.items, sizeof(fp_ids.items));
-	} else {
-		for (uint32_t i = 0; i < fp_ids.count;) {
-			const struct annibale_fp_identity_rec *it = &fp_ids.items[i];
-			bool match = (dr->mode == ANNIBALE_FP_DELETE_BY_UUID && memcmp(it->uuid, dr->uuid, 16u) == 0) ||
-			    (dr->mode == ANNIBALE_FP_DELETE_BY_SLOT && it->slot_id == dr->slot_id) ||
-			    (dr->mode == ANNIBALE_FP_DELETE_ALL_UID && it->uid == dr->uid);
-			if (!match) {
-				i++;
-				continue;
-			}
-			uint8_t req[64] = { 0 }, rsp[12] = { 0 };
-			fp_put_le32(req + 4, 1u);
-			strlcpy((char *)(req + 8), FP_ENROLLEE_ID_STR, 37u);
-			snprintf((char *)(req + 45), 16u, "%u", it->slot_id);
-			err = fp_ta_cmd(QFP_CMD_DELETE_FINGER_VER, req, sizeof(req), rsp, sizeof(rsp), &st);
-			for (uint32_t j = i + 1u; j < fp_ids.count; j++) {
-				fp_ids.items[j - 1u] = fp_ids.items[j];
-			}
-			fp_ids.count--;
-		}
-	}
-
-	dr->ta_status = st;
-	(void)annibale_qtee_vfs_flush_apfs();
-	(void)fp_ids_save();
-	(void)fp_sync_ta_enrollee(NULL, NULL);
-	MiniAppleKeyStoreDropBioUnlock();
-	MiniAppleCredentialManagerClearAllBiometry();
-	return err;
 }
 
 static int
@@ -1017,6 +899,7 @@ fp_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, _
 	if (command == ANNIBALE_FP_IOC_CANCEL) {
 		os_atomic_add(&fp_cancel_gen, 1u, seq_cst);
 		wakeup(&fp_wait_chan);
+		wakeup(&fp_settle_chan);
 		lck_mtx_lock(&fp_lock);
 		if (!fp_op_busy && (fp_enroll.active || os_atomic_load(&fp_hw_powered, acquire) != 0)) {
 			fp_op_busy = true;
@@ -1053,6 +936,12 @@ fp_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, _
 		return err;
 	}
 
+	const struct annibale_fp_match_req *mreq = (command == ANNIBALE_FP_IOC_MATCH) ?
+	    (const struct annibale_fp_match_req *)raw : NULL;
+	bool interactive = caller_is_bkd && fp_interactive_command(command, raw);
+	if (interactive) {
+		annibale_cpufreq_fingerprint(true);
+	}
 	switch (command) {
 	case ANNIBALE_FP_IOC_PROBE: {
 		struct annibale_fp_probe_res pr = {};
@@ -1066,13 +955,12 @@ fp_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, _
 	case ANNIBALE_FP_IOC_LIST: {
 		struct annibale_fp_list *lst = (struct annibale_fp_list *)raw;
 		bzero(lst, sizeof(*lst));
-		(void)annibale_qtee_vfs_load_apfs();
-		fp_ids_load_once();
-		if (fp_fw_opened) {
-			(void)fp_sync_ta_enrollee(NULL, NULL);
+		err = fp_ids_load_once();
+		if (err != 0) {
+			break;
 		}
 		lst->count = fp_ids.count;
-		memcpy(lst->items, fp_ids.items, sizeof(lst->items));
+		memcpy(lst->items, fp_ids.items, lst->count * sizeof(lst->items[0]));
 		break;
 	}
 	case ANNIBALE_FP_IOC_ENROLL_BEGIN:
@@ -1085,9 +973,17 @@ fp_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, _
 		err = fp_ioctl_match((struct annibale_fp_match_req *)raw, caller_is_bkd, cancel_snap);
 		break;
 	case ANNIBALE_FP_IOC_DELETE:
-		err = fp_ioctl_delete((struct annibale_fp_delete_req *)raw);
+		err = fp_enroll.active ? EBUSY : fp_ensure_session_ready(NULL);
+		if (err == 0) {
+			err = fp_delete_ids((struct annibale_fp_delete_req *)raw);
+		}
 		break;
 	case ANNIBALE_FP_IOC_WAIT_FINGER: {
+		if (fp_fw_opened && fp_pending_final_cmd != 0 &&
+		    os_atomic_load(&fp_fod_down, acquire) == 0) {
+			fp_run_tap_hook(&fp_ta, fp_pending_final_cmd, 0u);
+			fp_pending_final_cmd = 0;
+		}
 		uint32_t timeout_ms = *(uint32_t *)raw;
 		err = fp_wait_fod_state(true, timeout_ms, cancel_snap);
 		*(uint32_t *)raw = (err == 0) ? 1u : 0u;
@@ -1098,20 +994,26 @@ fp_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, _
 		break;
 	}
 
+	if (interactive) {
+		fp_log_work_clock(op_kind);
+		annibale_cpufreq_fingerprint(false);
+	}
 	fp_last_errno = err;
-	const struct annibale_fp_match_req *mreq = (command == ANNIBALE_FP_IOC_MATCH) ?
-	    (const struct annibale_fp_match_req *)raw : NULL;
 	bool match_done = (mreq != NULL) && mreq->wait_finger != 2u &&
 	    (!caller_is_bkd || (mreq->for_unlock != 0 && mreq->match_status == 1));
-	bool power_down_now = (os_atomic_load(&fp_panel_state, acquire) == 0) ||
+	bool power_down_now = (err == ECANCELED) || (os_atomic_load(&fp_panel_state, acquire) == 0) ||
+	    (err != 0 && command == ANNIBALE_FP_IOC_ENROLL_BEGIN && !fp_enroll.active) ||
 	    (!fp_enroll.active && (command == ANNIBALE_FP_IOC_PROBE ||
 	    command == ANNIBALE_FP_IOC_TOKEN_TEST || match_done ||
 	    command == ANNIBALE_FP_IOC_DELETE || command == ANNIBALE_FP_IOC_ENROLL_STEP));
-	if (power_down_now && os_atomic_load(&fp_hw_powered, acquire) != 0) {
-		fp_session_power_off();
-	}
-
+	/* A cancellation received during warm-up leaves shutdown to the busy owner. */
 	lck_mtx_lock(&fp_lock);
+	power_down_now |= os_atomic_load(&fp_cancel_gen, acquire) != cancel_snap;
+	if (power_down_now && os_atomic_load(&fp_hw_powered, acquire) != 0) {
+		lck_mtx_unlock(&fp_lock);
+		fp_session_power_off();
+		lck_mtx_lock(&fp_lock);
+	}
 	fp_release_op_locked();
 	lck_mtx_unlock(&fp_lock);
 	return err;
@@ -1163,6 +1065,7 @@ annibale_fp_stop(void)
 	fp_stopping = true;
 	os_atomic_add(&fp_cancel_gen, 1u, seq_cst);
 	wakeup(&fp_wait_chan);
+	wakeup(&fp_settle_chan);
 
 	lck_mtx_lock(&fp_lock);
 	struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000000L };

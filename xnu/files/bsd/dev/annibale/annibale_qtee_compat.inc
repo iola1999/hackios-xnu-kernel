@@ -406,7 +406,7 @@ annibale_qtee_compat_send(const struct annibale_qtee_compat_app *app,
     const void *req, size_t req_len, void *rsp, size_t rsp_len)
 {
 	if (app == NULL || app->obj == QTEE_OBJ_NULL || req == NULL || rsp == NULL ||
-	    req_len == 0 || rsp_len == 0 || req_len > 24576u || rsp_len > 24576u) {
+	    req_len == 0 || rsp_len == 0 || req_len > 32768u || rsp_len > 69632u) {
 		return EINVAL;
 	}
 

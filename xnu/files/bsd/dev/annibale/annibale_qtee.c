@@ -92,7 +92,7 @@ extern int annibale_ufs_part_read(const char *part_name, uint64_t offset, void *
 #define QTEE_ALIGN8(x)          (((x) + 7u) & ~7u)
 
 /* Page-aligned shared memory sizes (multiples of both 4 KB and 16 KB XNU pages). */
-#define QTEE_MSG_BUF_SIZE       65536u
+#define QTEE_MSG_BUF_SIZE       131072u
 #define QTEE_LISTENER_BUF_SIZE  65536u
 #define QTEE_NUM_LISTENERS      4u
 #define QTEE_MAX_CALLBACKS      4096u

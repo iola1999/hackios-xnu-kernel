@@ -136,7 +136,122 @@ fp_pack_touch_event(void *dst, uint32_t touch_id, uint32_t state,
 	memcpy(dst, &ev, sizeof(ev));
 }
 
+/* Decoded fingerpr_ann debug_lite ptype=0x05 (plen=163) ultrasonic CSI scan telemetry (0x1e4c50). */
+struct fp_dl_csi_metrics {
+	bool     valid;
+	uint16_t dur_ms;
+	uint8_t  aod_pass;
+	uint8_t  iq_pass;
+	uint32_t iq_x1e5;
+	uint8_t  area_pct;
+	int8_t   temp_c;
+	uint32_t bg_x1e5;
+	uint8_t  rej_kind;
+	uint8_t  px_mean;
+	uint8_t  px_std;
+};
+
+static inline bool
+fp_parse_dl_csi_pkt(const uint8_t *pkt, size_t plen, struct fp_dl_csi_metrics *out)
+{
+	if (out == NULL) {
+		return false;
+	}
+	bzero(out, sizeof(*out));
+	if (pkt == NULL || plen < 163u || pkt[0] != 0x5fu || pkt[1] != 0x05u) {
+		return false;
+	}
+	uint16_t decl = (uint16_t)pkt[2] | ((uint16_t)pkt[3] << 8);
+	if (decl < 163u || decl > plen) {
+		return false;
+	}
+	out->valid    = true;
+	out->dur_ms   = (uint16_t)pkt[10] | ((uint16_t)pkt[11] << 8);
+	out->aod_pass = pkt[15] & 0x0fu;
+	out->iq_pass  = pkt[15] >> 4;
+	memcpy(&out->iq_x1e5, pkt + 16, sizeof(uint32_t));
+	out->area_pct = pkt[20];
+	out->temp_c   = (int8_t)pkt[24];
+	memcpy(&out->bg_x1e5, pkt + 44, sizeof(uint32_t));
+	out->rej_kind = pkt[80];
+	out->px_mean  = pkt[156];
+	out->px_std   = pkt[157];
+	return true;
+}
+
+/*
+ * In active display-on mode (FD mode 0), fingerpr_ann csi_enroll_inject (0x15dd48)
+ * always emits cont=0 and delegates held-finger retry to HLOS. Keep sampling while
+ * the finger stays pressed inside FOD unless sub_code == -29 (0xE3 duplicate region,
+ * where the user must lift and shift finger pose).
+ */
+static inline bool
+fp_enroll_should_retry_held(int8_t cap_code, int8_t sub_code, bool fod_down,
+    unsigned hold_try, unsigned max_tries)
+{
+	return fod_down && (hold_try + 1u < max_tries) && (cap_code < 0) && (sub_code != -29);
+}
+
+/*
+ * Map mid-scan early lifts (< 420 ms total hold with finger already off FOD) to -16
+ * (kBKStatusScanTooShort = 78) instead of -3 (kBKStatusCapturePartial = 86), since
+ * lifting partway through a ~380 ms ultrasonic superframe burst scans bare air.
+ */
+static inline int32_t
+fp_enroll_effective_code(int8_t cap_code, int8_t sub_code, bool fod_down_after,
+    uint64_t hold_ms)
+{
+	if (cap_code >= 0) {
+		return (int32_t)cap_code;
+	}
+	if (!fod_down_after && hold_ms < 420ULL && sub_code != -29) {
+		return -16;
+	}
+	return (sub_code < 0) ? (int32_t)sub_code : (int32_t)cap_code;
+}
+
+/*
+ * fingerpr_ann csi_reset_match_status_for_hlos (0x15f4a0) sets mres[0] = -1 both on
+ * low-area landing frames (mres[319] == 0) and on genuine mismatches where area_pass==1
+ * and IQ >= param(3235) (mres[319] == -123 / 0x85; marginal IQ sets -5).
+ */
+static inline bool
+fp_match_should_retry_held(int32_t match_st, int8_t hlos_code_319, bool fod_down,
+    unsigned hold_try, unsigned max_tries)
+{
+	if (!fod_down || hold_try + 1u >= max_tries || match_st == 1) {
+		return false;
+	}
+	if (match_st == -1 && hlos_code_319 == -123) {
+		return false;
+	}
+	return true;
+}
+
+static inline int32_t
+fp_match_effective_status(int32_t ta_st, int32_t match_st, int8_t hlos_code_319)
+{
+	if (ta_st != 0) {
+		return 0;
+	}
+	if (match_st == 1) {
+		return 1;
+	}
+	if (match_st == -1 && hlos_code_319 == -123) {
+		return -1;
+	}
+	return 0;
+}
+
 #ifndef ANNIBALE_FP_HOST_TEST
+
+#define FP_LOG_RING_CAP         16384u
+
+static LCK_GRP_DECLARE(fp_log_lck_grp, "annibale-fp-log");
+static LCK_SPIN_DECLARE(fp_log_lck, &fp_log_lck_grp);
+static char fp_log_ring[FP_LOG_RING_CAP];
+static uint32_t fp_log_head;
+static uint32_t fp_log_used;
 
 static vm_offset_t fp_gpio85_page;
 static vm_offset_t fp_gpio164_page;
@@ -147,8 +262,100 @@ static uint32_t fp_fod_fingers_mask;
 static uint32_t fp_fod_down;
 static uint32_t fp_fod_px;
 static uint32_t fp_fod_py;
+static uint64_t fp_fod_down_ms;
 static uint32_t fp_fod_seq;
 static uint32_t fp_wait_chan;
+static uint32_t fp_settle_chan;
+
+static uint64_t
+fp_now_ms(void)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return (ns / 1000000ULL) + 1ULL;
+}
+
+static void __attribute__((format(printf, 1, 2)))
+fp_klog(const char *fmt, ...)
+{
+	char body[208];
+	char line[240];
+	va_list ap;
+
+	va_start(ap, fmt);
+	(void)vsnprintf(body, sizeof(body), fmt, ap);
+	va_end(ap);
+
+	int n = snprintf(line, sizeof(line), "[%llums] %s",
+	    (unsigned long long)fp_now_ms(), body);
+	if (n <= 0) {
+		return;
+	}
+	size_t len = MIN((size_t)n, sizeof(line) - 1u);
+	lck_spin_lock(&fp_log_lck);
+	for (size_t i = 0; i < len; i++) {
+		fp_log_ring[fp_log_head] = line[i];
+		fp_log_head = (fp_log_head + 1u) % FP_LOG_RING_CAP;
+		if (fp_log_used < FP_LOG_RING_CAP) {
+			fp_log_used++;
+		}
+	}
+	lck_spin_unlock(&fp_log_lck);
+	printf("annibale-fp: %s", body);
+}
+
+static bool
+fp_interactive_command(u_long command, const void *data)
+{
+	if (command == ANNIBALE_FP_IOC_MATCH) {
+		const struct annibale_fp_match_req *req = data;
+		return req->wait_finger == 0 || req->wait_finger == 2u;
+	}
+	return command == ANNIBALE_FP_IOC_ENROLL_BEGIN || (command == ANNIBALE_FP_IOC_ENROLL_STEP &&
+	       ((const struct annibale_fp_enroll_step *)data)->wait_finger == 0);
+}
+
+static void
+fp_log_work_clock(uint32_t kind)
+{
+	uint32_t mhz[2];
+	int32_t tenths[2];
+	annibale_cpufreq_stats(mhz, tenths);
+	fp_klog("work op=%u end_mhz=%u/%u\n", kind, mhz[0], mhz[1]);
+}
+
+SYSCTL_DECL(_kern_annibale);
+
+static int
+fp_log_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	char *snap = kalloc_data(FP_LOG_RING_CAP + 1u, Z_WAITOK | Z_ZERO);
+	if (snap == NULL) {
+		return ENOMEM;
+	}
+	lck_spin_lock(&fp_log_lck);
+	uint32_t used = fp_log_used;
+	uint32_t start = (fp_log_head + FP_LOG_RING_CAP - used) % FP_LOG_RING_CAP;
+	if (req->oldptr != USER_ADDR_NULL && req->oldlen > 0 && used + 1u > req->oldlen) {
+		uint32_t trim = (used + 1u) - (uint32_t)req->oldlen;
+		start = (start + trim) % FP_LOG_RING_CAP;
+		used -= trim;
+	}
+	for (uint32_t i = 0; i < used; i++) {
+		snap[i] = fp_log_ring[(start + i) % FP_LOG_RING_CAP];
+	}
+	snap[used] = '\0';
+	lck_spin_unlock(&fp_log_lck);
+
+	int err = (used == 0) ? SYSCTL_OUT(req, "(empty)", sizeof("(empty)")) :
+	    SYSCTL_OUT(req, snap, used + 1u);
+	kfree_data(snap, FP_LOG_RING_CAP + 1u);
+	return err;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fp_log, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, fp_log_sysctl, "A", "Touch ID QFS4008 diagnostic ring log");
 
 static inline uint32_t
 fp_mmio_rd(vm_offset_t addr)
@@ -233,7 +440,7 @@ fp_hw_power_on(void)
 		return err;
 	}
 	if (!annibale_rpmh_regulator("ldob16", 3300u, true, ANNIBALE_RPMH_MODE_HPM)) {
-		printf("annibale-fp: RPMh ldob16 3.3V enable failed\n");
+		fp_klog("RPMh ldob16 3.3V enable failed\n");
 		return EIO;
 	}
 	delay_for_interval(2, NSEC_PER_MSEC);
@@ -246,7 +453,7 @@ fp_hw_power_on(void)
 
 	fp_hw_arm_ipc_latch();
 	os_atomic_store(&fp_hw_powered, 1u, release);
-	printf("annibale-fp: sensor powered on (ldob16=3.3V gpio164=%#x/%#x gpio85=%#x/%#x)\n",
+	fp_klog("sensor powered on (ldob16=3.3V gpio164=%#x/%#x gpio85=%#x/%#x)\n",
 	    fp_mmio_rd(fp_gpio164_page + FP_PIN_CFG_OFF),
 	    fp_mmio_rd(fp_gpio164_page + FP_PIN_IO_OFF),
 	    fp_mmio_rd(fp_gpio85_page + FP_PIN_CFG_OFF),
@@ -267,7 +474,7 @@ fp_hw_power_off(void)
 	delay_for_interval(2, NSEC_PER_MSEC);
 	(void)annibale_rpmh_regulator("ldob16", 0u, false, ANNIBALE_RPMH_MODE_NONE);
 	os_atomic_store(&fp_hw_powered, 0u, release);
-	printf("annibale-fp: sensor powered off\n");
+	fp_klog("sensor powered off\n");
 }
 
 /* Lockless emergency quiesce from loader_return() after secondary CPUs stop. */
@@ -278,14 +485,6 @@ fp_hw_quiesce_raw(void)
 		fp_mmio_wr(fp_gpio164_page + FP_PIN_IO_OFF, 0u);
 		os_atomic_store(&fp_hw_powered, 0u, release);
 	}
-}
-
-static uint64_t
-fp_now_ms(void)
-{
-	uint64_t ns = 0;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	return (ns / 1000000ULL) + 1ULL;
 }
 
 void
@@ -311,10 +510,16 @@ annibale_fp_notify_touch(uint32_t type, uint32_t finger, uint32_t x_norm, uint32
 	}
 	uint32_t was_down = os_atomic_load(&fp_fod_down, relaxed);
 	uint32_t now_down = (new_mask != 0) ? 1u : 0u;
+	if (was_down == 0 && now_down != 0) {
+		os_atomic_store(&fp_fod_down_ms, fp_now_ms(), relaxed);
+	}
 	os_atomic_store(&fp_fod_down, now_down, release);
 	if (was_down != now_down) {
 		os_atomic_add(&fp_fod_seq, 1u, seq_cst);
 		wakeup(&fp_wait_chan);
+		if (now_down == 0) {
+			wakeup(&fp_settle_chan);
+		}
 	}
 }
 
@@ -353,33 +558,136 @@ fp_wait_fod_impl(bool want_down, uint32_t timeout_ms, uint32_t cancel_snap,
 	}
 }
 
-/* Allow the finger pad to flatten on the glass before starting a ~400 ms ultrasonic SBI burst. */
+/* Allow the finger pad to flatten on the glass before starting a ~380 ms ultrasonic SBI burst. */
 static int
 fp_settle_fod_impl(uint32_t settle_ms, uint32_t cancel_snap,
     lck_mtx_t *lock, uint32_t *cancel_gen, const bool *stopping)
 {
 	if (os_atomic_load(&fp_fod_down, acquire) == 0) {
-		return 0;
+		return EAGAIN;
 	}
-	lck_mtx_lock(lock);
-	if (*stopping || os_atomic_load(cancel_gen, acquire) != cancel_snap ||
-	    os_atomic_load(&fp_panel_state, acquire) == 0) {
+	uint64_t deadline = 0;
+	clock_interval_to_deadline(settle_ms, NSEC_PER_MSEC, &deadline);
+	for (;;) {
+		if (*stopping || os_atomic_load(cancel_gen, acquire) != cancel_snap ||
+		    os_atomic_load(&fp_panel_state, acquire) == 0) {
+			return ECANCELED;
+		}
+		if (os_atomic_load(&fp_fod_down, acquire) == 0) {
+			return EAGAIN;
+		}
+		uint64_t now = mach_absolute_time();
+		if (now >= deadline) {
+			return 0;
+		}
+		lck_mtx_lock(lock);
+		if (os_atomic_load(cancel_gen, acquire) != cancel_snap) {
+			lck_mtx_unlock(lock);
+			return ECANCELED;
+		}
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 15000000L }; /* 15 ms slice */
+		int merr = msleep(&fp_settle_chan, lock, PZERO | PCATCH, "annibale-fp-settle", &ts);
 		lck_mtx_unlock(lock);
-		return ECANCELED;
+		if (merr == EINTR || merr == ERESTART) {
+			return EINTR;
+		}
 	}
-	struct timespec ts = { .tv_sec = 0, .tv_nsec = (long)settle_ms * 1000000L };
-	int merr = msleep(&fp_wait_chan, lock, PZERO | PCATCH, "annibale-fp-settle", &ts);
-	lck_mtx_unlock(lock);
-	if (merr == EINTR || merr == ERESTART) {
-		return EINTR;
-	}
-	if (*stopping || os_atomic_load(cancel_gen, acquire) != cancel_snap ||
-	    os_atomic_load(&fp_panel_state, acquire) == 0) {
-		return ECANCELED;
-	}
-	return (os_atomic_load(&fp_fod_down, acquire) != 0) ? 0 : EAGAIN;
 }
 
+/*
+ * Wait until the finger has been in contact for at least min_age_ms AND its touch
+ * centroid shifts <= 8 px across a 30 ms slice (bounded by max_wait_ms), so the first
+ * ultrasonic capture runs after the finger pad finishes rolling onto the glass.
+ */
+static int
+fp_settle_fod_contact(uint32_t min_age_ms, uint32_t max_wait_ms, uint32_t cancel_snap,
+    lck_mtx_t *lock, uint32_t *cancel_gen, const bool *stopping)
+{
+	if (os_atomic_load(&fp_fod_down, acquire) == 0) {
+		return EAGAIN;
+	}
+	uint64_t enter_ms = fp_now_ms();
+	uint64_t down_ms = os_atomic_load(&fp_fod_down_ms, relaxed);
+	if (down_ms == 0 || down_ms > enter_ms) {
+		down_ms = enter_ms;
+	}
+	uint32_t prev_px = os_atomic_load(&fp_fod_px, relaxed);
+	uint32_t prev_py = os_atomic_load(&fp_fod_py, relaxed);
+
+	for (;;) {
+		if (*stopping || os_atomic_load(cancel_gen, acquire) != cancel_snap ||
+		    os_atomic_load(&fp_panel_state, acquire) == 0) {
+			return ECANCELED;
+		}
+		if (os_atomic_load(&fp_fod_down, acquire) == 0) {
+			return EAGAIN;
+		}
+		uint64_t now_ms = fp_now_ms();
+		if (now_ms - enter_ms >= (uint64_t)max_wait_ms) {
+			return 0;
+		}
+		lck_mtx_lock(lock);
+		if (os_atomic_load(cancel_gen, acquire) != cancel_snap) {
+			lck_mtx_unlock(lock);
+			return ECANCELED;
+		}
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 30000000L }; /* 30 ms slice */
+		int merr = msleep(&fp_settle_chan, lock, PZERO | PCATCH, "annibale-fp-contact", &ts);
+		lck_mtx_unlock(lock);
+		if (merr == EINTR || merr == ERESTART) {
+			return EINTR;
+		}
+		if (os_atomic_load(&fp_fod_down, acquire) == 0) {
+			return EAGAIN;
+		}
+		uint32_t cur_px = os_atomic_load(&fp_fod_px, relaxed);
+		uint32_t cur_py = os_atomic_load(&fp_fod_py, relaxed);
+		int32_t dx = (int32_t)cur_px - (int32_t)prev_px;
+		int32_t dy = (int32_t)cur_py - (int32_t)prev_py;
+		prev_px = cur_px;
+		prev_py = cur_py;
+		now_ms = fp_now_ms();
+		if ((now_ms - down_ms >= (uint64_t)min_age_ms) &&
+		    (dx * dx + dy * dy <= 64)) {
+			return 0;
+		}
+	}
+}
+
+#else /* ANNIBALE_FP_HOST_TEST */
+#define fp_klog(...) printf(__VA_ARGS__)
 #endif /* !ANNIBALE_FP_HOST_TEST */
+
+/* fingerpr_ann TA command IDs (verified against tz_app_cmd_handler @ 0x7ec). */
+#define QFP_CMD_CLOSE_FRAMEWORK         116u
+#define QFP_CMD_IDENTIFY_CAPTURE_VER    300u
+#define QFP_CMD_ENROLL_BEGIN_VER        301u
+#define QFP_CMD_SET_CONFIG_VALUE_VER    303u
+#define QFP_CMD_GET_CONFIG_VALUE_VER    304u
+#define QFP_CMD_GENERATE_CHALLENGE      309u
+#define QFP_CMD_REVOKE_CHALLENGE        310u
+#define QFP_CMD_VERIFY_AUTH_TOKEN       312u
+#define QFP_CMD_ENROLL_CAPTURE_VER      322u
+#define QFP_CMD_ENROLL_COMMIT_VER       323u
+#define QFP_CMD_ENROLL_CANCEL_VER       324u
+#define QFP_CMD_RETRIEVE_ENROLLEE_VER   325u
+#define QFP_CMD_DELETE_ENROLLEE_VER     326u
+#define QFP_CMD_DELETE_FINGER_VER       327u
+#define QFP_CMD_CALIB_AND_TEST_VER      335u
+#define QFP_CMD_PRE_ENROLL_VER          336u
+#define QFP_CMD_VERIFY_ENROLL_VER       338u
+#define QFP_CMD_POST_ENROLL_VER         339u
+#define QFP_CMD_SET_STORAGE_PATH_VER    340u
+#define QFP_CMD_SET_ENC_KEY_VER         342u
+#define QFP_CMD_SET_FD_MODE_VER         350u
+#define QFP_CMD_SET_TOUCHINFO_EVENT_VER 358u
+#define QFP_CMD_IDENTIFY_CANCEL_VER     360u
+#define QFP_CMD_IDENTIFY_INIT_VER       362u
+#define QFP_CMD_IDENTIFY_FINAL_VER      363u
+#define QFP_CMD_ENROLL_TAP_INIT_VER     364u
+#define QFP_CMD_ENROLL_TAP_FINAL_VER    365u
+#define QFP_CMD_GET_ADD_LOGGING_VER     367u
+#define QFP_CMD_OPEN_FRAMEWORK_VER      379u
+#define QFP_CMD_LOAD_BGE_BINS_VER       384u
 
 #endif /* _ANNIBALE_FP_HW_INC_ */
